@@ -159,18 +159,26 @@ model on the next prompt.
 
 ## Model reminders
 
-While unfinished work remains, the extension periodically appends a compact,
-hidden reminder immediately before an LLM call. The reminder contains only the
-current revision and complete key/status list—not task subjects, descriptions,
-or dependency payloads—and asks the model to reconcile changed progress before
-its final response. It is context-only and is not written to the session, so
-reminders do not accumulate in conversation history.
+While unfinished work remains, the extension periodically adds a compact,
+hidden reminder before the next LLM call. It contains only the current revision
+and complete key/status list—not task subjects, descriptions, or dependency
+payloads—and asks the model to reconcile changed progress before its final
+response.
+
+Each reminder is saved as a hidden session message and replayed in place like
+other messages. This keeps the input before subsequent reasoning unchanged on
+models that bind saved reasoning to its original prompt. Reminders use a small
+amount of session and prompt space until normal compaction removes them. They
+never start a new model call or get removed from history when the plan changes
+or reminders are disabled.
 
 The default interval is every three LLM calls. The counter resets after a
 successful `todo` write, session or branch restoration, an injected exact
 checkpoint, or a reminder-setting change. No reminder is sent for an empty or
 fully completed plan. Use `/99settings` to select Off, every call, or an interval
-of 2, 3, 5, 8, 10, or 20 calls.
+of 2, 3, 5, 8, 10, or 20 calls. Reminders between tool turns require Pi's
+actionable `turn_end` hook; on hosts with a notification-only `turn_end`,
+they can only be sent at the start of a new prompt.
 
 ## Rendering
 

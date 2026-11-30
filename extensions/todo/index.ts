@@ -32,7 +32,7 @@ import {
 } from "./state.ts";
 
 const WIDGET_KEY = "pi-todo-widget";
-const TODO_REMINDER_CONTEXT_TYPE = "pi-todo-reminder";
+const TODO_REMINDER_CUSTOM_TYPE = "pi-todo-reminder";
 
 export interface TodoExtensionDependencies {
   loadConfig?: () => TodoConfig;
@@ -351,6 +351,20 @@ export default function todoExtension(
   let contextCheckpointNeeded = false;
   let llmCallsSinceReminder = 0;
 
+  const remindersEnabled = () => config.reminderInterval > 0
+    && getTodoTasks(state).some((task) => task.status !== "completed");
+
+  const takeReminderForNextCall = () => {
+    if (!remindersEnabled() || llmCallsSinceReminder + 1 < config.reminderInterval) return;
+    // The upcoming call carries the reminder and should leave the count at zero.
+    llmCallsSinceReminder = -1;
+    return {
+      customType: TODO_REMINDER_CUSTOM_TYPE,
+      content: formatTodoReminder(state),
+      display: false,
+    };
+  };
+
   const clearWidget = (): void => {
     if (widgetRegistered && uiContext?.hasUI) {
       try {
@@ -532,32 +546,20 @@ export default function todoExtension(
 
   pi.on("session_start", async (_event, ctx) => restore(ctx));
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
-  pi.on("context", (event) => {
-    const messages = event.messages.filter((message) =>
-      !(message.role === "custom" && message.customType === TODO_REMINDER_CONTEXT_TYPE)
-    );
-    const tasks = getTodoTasks(state);
-    const hasUnfinishedTasks = tasks.some((task) => task.status !== "completed");
-    if (config.reminderInterval === 0 || !hasUnfinishedTasks) {
-      llmCallsSinceReminder = 0;
-      return messages.length === event.messages.length ? undefined : { messages };
+  pi.on("turn_start", () => {
+    llmCallsSinceReminder = remindersEnabled()
+      ? Math.min(config.reminderInterval, llmCallsSinceReminder + 1)
+      : 0;
+  });
+  // The actionable boundary commits drafts after all tool results and before
+  // the next request. Old Pi hosts only notify; don't send a transient fallback.
+  pi.on("turn_end", (event, ctx) => {
+    if (!Array.isArray(event.entries) || event.outcome !== "completed") return;
+    if (!event.continue && event.toolResults.length === 0 && !ctx.hasPendingMessages()) return;
+    const reminder = takeReminderForNextCall();
+    if (reminder) {
+      return { entries: [...event.entries, { type: "custom_message", ...reminder }] };
     }
-
-    llmCallsSinceReminder += 1;
-    if (llmCallsSinceReminder < config.reminderInterval) {
-      return messages.length === event.messages.length ? undefined : { messages };
-    }
-
-    llmCallsSinceReminder = 0;
-    return {
-      messages: [...messages, {
-        role: "custom",
-        customType: TODO_REMINDER_CONTEXT_TYPE,
-        content: formatTodoReminder(state),
-        display: false,
-        timestamp: Date.now(),
-      }],
-    };
   });
   pi.on("session_compact", async (event, ctx) => {
     const checkpoint = cloneTodoState(state);
@@ -591,7 +593,11 @@ export default function todoExtension(
       state = cloneTodoState(details);
       updateWidget();
     }
-    if (!details && !contextCheckpointNeeded) return;
+    if (!details && !contextCheckpointNeeded) {
+      const message = takeReminderForNextCall();
+      if (message) return { message };
+      return;
+    }
 
     contextCheckpointNeeded = false;
     llmCallsSinceReminder = 0;
