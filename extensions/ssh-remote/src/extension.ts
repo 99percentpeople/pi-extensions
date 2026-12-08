@@ -85,7 +85,7 @@ const HEALTH_CHECK_TIMEOUT_SECONDS = 5;
 const BACKGROUND_TASK_CONTROL_PROTOCOL_VERSION = 2;
 export const AI_SSH_PASSWORD_PROMPT_TIMEOUT_MS = 60_000;
 export const SSH_ENVIRONMENT_EVENT = "ssh-remote:environment";
-const SSH_ENVIRONMENT_CONTEXT_TYPE = "ssh-remote-environment";
+const SSH_ENVIRONMENT_SECTION = "ssh-remote-environment";
 const AI_CONTROL_TOOL_NAMES = [
   "ssh_connect",
   "ssh_exit",
@@ -2280,12 +2280,10 @@ export function createSshRemoteExtension(
       };
     });
 
-    pi.on("context", (event, ctx) => {
-      const messages = event.messages.filter((message) =>
-        !(message.role === "custom" && message.customType === SSH_ENVIRONMENT_CONTEXT_TYPE)
-      );
+    // Snapshot the workspace once per agent run. Appending a custom message in
+    // the context hook moves it on every tool continuation and breaks replay.
+    pi.on("before_agent_start", (event, ctx) => {
       let content: string | undefined;
-      let details: Record<string, unknown> | undefined;
       if (runtime.kind === "active") {
         const shellGuidance =
           runtime.session.remotePlatform === "windows"
@@ -2296,35 +2294,36 @@ export function createSshRemoteExtension(
                 ? "The bash tool and user ! commands execute POSIX sh syntax."
                 : "The bash tool and user ! commands execute Bash syntax.";
         content =
-          `SSH Remote workspace context (authoritative): ${formatRemoteLocation(runtime.session)} `
+          `SSH Remote workspace context (authoritative at the start of this run): ${formatRemoteLocation(runtime.session)} `
           + `(${runtime.session.remotePlatform}/${runtime.session.remoteShell}). `
           + "The read, write, edit, bash, optional grep/find/ls, workspace-file providers, and user ! commands operate on this remote workspace. "
           + `${shellGuidance} Pi's local cwd (${ctx.cwd}) is only the local session anchor; do not treat it as the project filesystem.`;
-        details = { kind: "active", session: runtime.session };
       } else if (runtime.kind === "failed") {
         content =
           `SSH Remote workspace is unavailable: ${runtime.error}. `
           + "Workspace tools fail closed and must not fall back to Pi's local cwd. Reconnect or explicitly exit SSH before continuing with local files.";
-        details = { kind: "failed", error: runtime.error, intent: runtime.intent };
       } else if (runtime.kind === "connecting") {
         content =
           `SSH Remote is still connecting to ${runtime.intent.target}. `
           + "Do not use workspace tools until the connection finishes.";
-        details = { kind: "connecting", intent: runtime.intent };
       }
-      if (!content) {
-        return messages.length === event.messages.length ? undefined : { messages };
+      // Subsequent SSH tool results describe the live environment without
+      // rewriting this snapshot (including a switch back to the local cwd).
+      if (content) {
+        content += " Later ssh_connect, ssh_cd, ssh_exit and ssh_status results supersede this initial workspace snapshot.";
       }
-      return {
-        messages: [...messages, {
-          role: "custom",
-          customType: SSH_ENVIRONMENT_CONTEXT_TYPE,
-          content,
-          display: false,
-          details,
-          timestamp: Date.now(),
-        }],
-      };
+      if (event.systemPromptOptions?.sections) {
+        if (content) {
+          event.systemPromptOptions.sections[SSH_ENVIRONMENT_SECTION] = content;
+        } else {
+          delete event.systemPromptOptions.sections[SSH_ENVIRONMENT_SECTION];
+        }
+        return;
+      }
+      // Compatibility with Pi versions exposing only the legacy string prompt.
+      if (content) {
+        return { systemPrompt: `${event.systemPrompt}\n\n${content}` };
+      }
     });
 
   };

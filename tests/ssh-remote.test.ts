@@ -5006,6 +5006,14 @@ function createExtensionHarness(options: HarnessOptions = {}) {
     statuses,
     themeCalls,
     emit,
+    async beginAgentRun(sections: Record<string, string> = {}) {
+      const result = await emit("before_agent_start", {
+        systemPrompt: "Base system prompt",
+        systemPromptOptions: { sections },
+      });
+      assert.equal(result, undefined);
+      return sections;
+    },
     getSessionName: () => sessionName,
     getActiveTools: () => [...activeTools],
     getShutdowns: () => shutdowns,
@@ -6072,6 +6080,7 @@ test("ssh-cd updates the virtual remote cwd and persists it without reconnecting
   const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
   createSshRemoteExtension({
     platform: "linux",
+    loadConfig: () => ({ ...DEFAULT_SSH_REMOTE_CONFIG, aiControlTools: true }),
     createClient: (options) => {
       const client = new FakeSshClient(options);
       clients.push(client);
@@ -6098,7 +6107,21 @@ test("ssh-cd updates the virtual remote cwd and persists it without reconnecting
   })(harness.pi);
   await harness.emit("session_start", { reason: "startup" });
 
-  await harness.commands.get("ssh-cd").handler("src", harness.ctx);
+  const sections = await harness.beginAgentRun({ "another-extension": "keep" });
+  const initialSnapshot = sections["ssh-remote-environment"];
+  assert.match(initialSnapshot ?? "", /devbox:\/srv\/project/);
+  assert.equal(sections["another-extension"], "keep");
+  const history = [{ role: "user", content: "change directory", timestamp: 1 }];
+  assert.equal(await harness.emit("context", { messages: history }), undefined);
+
+  const changed = await harness.tools.get("ssh_cd").execute(
+    "ssh-cd-ai", { path: "src" }, undefined, undefined, harness.ctx,
+  );
+  assert.match(changed.content[0].text, /devbox:\/srv\/project\/src/);
+  const continuation = [...history, { role: "toolResult", content: changed.content, timestamp: 2 }];
+  assert.equal(await harness.emit("context", { messages: continuation }), undefined);
+  assert.equal(sections["ssh-remote-environment"], initialSnapshot,
+    "tool continuations must preserve the run-start snapshot");
   assert.equal(clients.length, 1, "changing cwd must reuse the SSH connection");
   assert.equal(findSshSessionState(harness.entries)?.remoteCwd, "/srv/project/src");
   assert.match(harness.getSessionName() ?? "", /devbox:\/srv\/project\/src/);
@@ -6127,10 +6150,16 @@ test("ssh-cd updates the virtual remote cwd and persists it without reconnecting
     "SSH devbox:/srv/project/src",
   );
 
-  const context = await harness.emit("context", { messages: [] }) as {
-    messages: Array<{ content: string }>;
-  };
-  assert.match(context.messages.at(-1)?.content ?? "", /devbox:\/srv\/project\/src/);
+  const nextSections = await harness.beginAgentRun();
+  assert.match(nextSections["ssh-remote-environment"] ?? "", /devbox:\/srv\/project\/src/);
+  const exited = await harness.tools.get("ssh_exit").execute(
+    "ssh-exit-ai", {}, undefined, undefined, harness.ctx,
+  );
+  assert.match(exited.content[0].text, /Local workspace active/);
+  assert.match(nextSections["ssh-remote-environment"] ?? "", /devbox:\/srv\/project\/src/);
+  assert.equal(await harness.emit("context", { messages: continuation }), undefined);
+  assert.deepEqual(await harness.beginAgentRun(), {});
+  await harness.emit("session_shutdown", { reason: "quit" });
 });
 
 test("ssh-cd treats absolute paths as remote and preserves cwd on failure", async () => {
@@ -6756,12 +6785,11 @@ test("extension persists, routes, prompts, and restores an SSH workspace", async
   assert.equal(result.content[0].text, "remote contents\n");
   assert.ok(clients[0].calls.some((call) => call.command.includes("/home/deploy/notes.txt")));
 
-  const context = await harness.emit("context", { messages: [] }) as {
-    messages: Array<{ role: string; content: string }>;
-  };
-  assert.match(context.messages.at(-1)?.content ?? "", /devbox:\/srv\/project/);
-  assert.match(context.messages.at(-1)?.content ?? "", /authoritative/);
-  assert.match(context.messages.at(-1)?.content ?? "", /local cwd \(\/local\/project\).*only the local session anchor/);
+  const sections = await harness.beginAgentRun();
+  const environmentMessage = sections["ssh-remote-environment"] ?? "";
+  assert.match(environmentMessage, /devbox:\/srv\/project/);
+  assert.match(environmentMessage, /authoritative/);
+  assert.match(environmentMessage, /local cwd \(\/local\/project\).*only the local session anchor/);
 
   await harness.emit("session_shutdown", { reason: "quit" });
   assert.equal(clients[0].disposed, true);
@@ -6826,10 +6854,8 @@ test("extension routes Windows workspaces through PowerShell without exposing lo
   assert.ok(writeCall);
   assert.doesNotMatch(writeCall.command, /windows value/);
 
-  const context = await harness.emit("context", { messages: [] }) as {
-    messages: Array<{ role: string; content: string }>;
-  };
-  const environmentMessage = context.messages.at(-1)?.content ?? "";
+  const sections = await harness.beginAgentRun();
+  const environmentMessage = sections["ssh-remote-environment"] ?? "";
   assert.match(environmentMessage, /winbox:C:\\Users\\Admin/);
   assert.match(environmentMessage, /PowerShell syntax, not Bash syntax/);
   assert.doesNotMatch(environmentMessage, /compatible|bg_\*|codex_image/);
@@ -7161,10 +7187,8 @@ test("ash-only sh sessions survive resume", async () => {
   );
   assert.equal(findSshSessionState(harness.entries)?.remoteShell, "sh");
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Connected");
-  const context = await harness.emit("context", { messages: [] }) as {
-    messages: Array<{ content: string }>;
-  };
-  const environmentMessage = context.messages.at(-1)?.content ?? "";
+  const sections = await harness.beginAgentRun();
+  const environmentMessage = sections["ssh-remote-environment"] ?? "";
   assert.match(environmentMessage, /POSIX sh syntax/);
   assert.doesNotMatch(environmentMessage, /execute Bash syntax/);
   await harness.emit("session_shutdown", { reason: "quit" });
