@@ -79,7 +79,7 @@
     },
     "extensions/ssh-remote": {
       "name": "@99percentpeople/pi-ssh-remote",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.4",
         "@99percentpeople/pi-workspace-files": "0.1.1",

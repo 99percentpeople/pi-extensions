@@ -480,7 +480,9 @@ a warning; missing `pwsh` or `powershell` falls back to the other PowerShell.
 
 The Pi tool remains named `bash` for compatibility, but commands use the
 selected remote syntax. The model context and `!`/`!!` commands follow that
-same shell.
+same shell. The model receives a workspace snapshot at the start of each
+agent run; subsequent SSH control tool results report changes without rewriting
+previous messages during tool continuations.
 
 Unix commands use a non-login shell. This avoids replaying `/etc/profile` for
 every operation—most notably, OpenWrt no longer prints `/etc/banner` before
