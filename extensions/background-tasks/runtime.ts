@@ -43,6 +43,11 @@ export const terminalIO: {
   output: process.stdout,
 };
 
+// Pi 1.8+ hands Git Bash and other Windows bash.exe the command through this
+// environment variable instead of appending it to args. Keep in sync with
+// SHELL_COMMAND_ENV_VAR exported by @earendil-works/pi-coding-agent 1.8+.
+const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
 export const BACKGROUND_SEND_SIGNALS: readonly BackgroundSignal[] = Object.freeze([
   "SIGABRT", "SIGALRM", "SIGBREAK", "SIGBUS", "SIGCHLD", "SIGCONT",
   "SIGFPE", "SIGHUP", "SIGILL", "SIGINT", "SIGIO", "SIGIOT",
@@ -78,8 +83,18 @@ function defaultShellResolver(
   const prefix = settings?.getShellCommandPrefix();
   const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
   const shell = getShellConfig(settings?.getShellPath());
+  // Widen the transport type: pi typings before 1.8 only know "argv" | "stdin".
+  const commandTransport: string | undefined = shell.commandTransport;
 
-  if (shell.commandTransport === "stdin") {
+  if (commandTransport === "env") {
+    return {
+      file: shell.shell,
+      args: [...shell.args],
+      env: { ...process.env, [SHELL_COMMAND_ENV_VAR]: resolvedCommand },
+    };
+  }
+
+  if (commandTransport === "stdin") {
     if (interactive) {
       throw new Error(
         "The configured legacy WSL bash transport cannot start PTY background tasks. " +
