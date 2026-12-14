@@ -3,7 +3,18 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { initTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  initTheme,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import todoExtension, {
   DEFAULT_TODO_CONFIG,
   loadTodoConfig,
@@ -507,11 +518,12 @@ test("todo extension renders a collapsible read-only list above the editor", asy
   );
   assert.deepEqual([...handlers.keys()].sort(), [
     "before_agent_start",
-    "context",
     "session_compact",
     "session_shutdown",
     "session_start",
     "session_tree",
+    "turn_end",
+    "turn_start",
   ]);
 
   await handlers.get("session_start")?.({}, ctx);
@@ -815,138 +827,191 @@ test("todo extension renders a collapsible read-only list above the editor", asy
   assert.doesNotMatch(lastActiveCollapsed, /Design the database schema|Initialize the project scaffold/);
 });
 
-test("todo injects one compact reminder at the configured LLM-call interval", async () => {
-  const harness = createHarness([], {
-    ...DEFAULT_TODO_CONFIG,
-    reminderInterval: 3,
-  });
-  const tool = harness.tools.get("todo");
-  const context = harness.handlers.get("context");
-  assert.ok(tool);
-  assert.ok(context);
+const toolBoundary = { outcome: "completed", entries: [] as Array<Record<string, unknown>>, toolResults: [{}] };
+const idleBoundary = { ...toolBoundary, toolResults: [] };
 
-  await harness.handlers.get("session_start")?.({}, harness.ctx);
-  await tool.execute(
-    "todo-reminder-plan",
-    { tasks: initialPlan, baseRevision: 0 },
-    undefined,
-    undefined,
-    harness.ctx,
-  );
+test("todo persists compact reminders at turn boundaries and never rewrites older reminders", async () => {
+  const harness = createHarness();
+  const { ctx, handlers } = harness;
+  const tool = harness.tools.get("todo")!;
+  const start = () => handlers.get("turn_start")!({}, ctx);
+  const end = (event = toolBoundary) => handlers.get("turn_end")!(event, ctx);
 
-  const baseMessages = [{ role: "user", content: "Continue", timestamp: 1 }];
-  assert.equal(await context({ type: "context", messages: baseMessages }, harness.ctx), undefined);
-  assert.equal(await context({ type: "context", messages: baseMessages }, harness.ctx), undefined);
-  const third = await context(
-    { type: "context", messages: baseMessages },
-    harness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  assert.ok(third);
-  assert.equal(third.messages.length, 2);
-  const reminder = third.messages.at(-1);
-  assert.equal(reminder?.role, "custom");
-  assert.equal(reminder?.customType, "pi-todo-reminder");
-  assert.equal(reminder?.display, false);
-  const reminderText = String(reminder?.content);
-  assert.match(reminderText, /Todo reminder \(revision 1/);
-  assert.match(reminderText, /inspect=in_progress/);
-  assert.match(reminderText, /design=pending/);
-  assert.match(reminderText, /verify=pending/);
-  assert.match(reminderText, /baseRevision 1/);
-  assert.doesNotMatch(
-    reminderText,
-    /Inspect the existing extension|Review the current architecture|dependsOn/,
-    "periodic reminders should omit subjects, descriptions, and dependency payloads",
-  );
+  await handlers.get("session_start")!({}, ctx);
+  harness.appendToolResult(await tool.execute("plan", { tasks: initialPlan, baseRevision: 0 }, undefined, undefined, ctx));
+  start();
+  assert.equal(end(), undefined);
+  start();
+  const priorDraft = { type: "custom", customType: "test-observer", data: {} };
+  const proposal = end({ ...toolBoundary, entries: [priorDraft] });
+  assert.equal(proposal.continue, undefined, "a reminder must not trigger its own model call");
+  const [carriedDraft, reminder] = proposal.entries;
+  assert.equal(carriedDraft, priorDraft, "preserve proposals by other extensions");
+  assert.equal(reminder.type, "custom_message");
+  assert.equal(reminder.customType, "pi-todo-reminder");
+  assert.equal(reminder.display, false);
+  assert.match(reminder.content, /Todo reminder \(revision 1.*inspect=in_progress, design=pending, verify=pending/);
+  assert.match(reminder.content, /baseRevision 1/);
+  assert.doesNotMatch(reminder.content, /Inspect the existing extension|Review the current architecture|dependsOn/);
+  harness.appendRawEntry(reminder);
 
-  const filtered = await context(
-    { type: "context", messages: third.messages },
-    harness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  assert.deepEqual(filtered.messages, baseMessages, "a previous transient reminder must not accumulate");
-  assert.equal(await context({ type: "context", messages: baseMessages }, harness.ctx), undefined);
-  const sixth = await context(
-    { type: "context", messages: baseMessages },
-    harness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  assert.equal(sixth.messages.filter((message) => message.customType === "pi-todo-reminder").length, 1);
+  // Call three carries the reminder and does not count toward the *next* interval.
+  start();
+  assert.equal(end(), undefined);
+  start();
+  assert.equal(end(), undefined);
+  start();
+  assert.equal(end().entries.at(-1).content, reminder.content);
 
-  await tool.execute(
-    "todo-reminder-reset",
-    {
-      tasks: [
-        { key: "inspect", status: "completed" },
-        { key: "design", status: "in_progress" },
-        { key: "verify" },
-      ],
-      baseRevision: 1,
-    },
-    undefined,
-    undefined,
-    harness.ctx,
-  );
-  assert.equal(await context({ type: "context", messages: baseMessages }, harness.ctx), undefined);
-  assert.equal(await context({ type: "context", messages: baseMessages }, harness.ctx), undefined);
-  const afterUpdate = await context(
-    { type: "context", messages: baseMessages },
-    harness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  const afterUpdateText = String(afterUpdate.messages.at(-1)?.content);
-  assert.match(afterUpdateText, /revision 2/);
-  assert.match(afterUpdateText, /inspect=completed/);
-  assert.match(afterUpdateText, /design=in_progress/);
+  harness.appendToolResult(await tool.execute("plan-reset", {
+    tasks: [
+      { key: "inspect", status: "completed" },
+      { key: "design", status: "in_progress" },
+      { key: "verify" },
+    ],
+    baseRevision: 1,
+  }, undefined, undefined, ctx));
+  assert.equal(end(), undefined, "a successful todo update resets the interval");
+  start();
+  assert.equal(end(), undefined);
+  start();
+  assert.match(end().entries.at(-1).content, /revision 2.*inspect=completed, design=in_progress/);
+
+  const restored = createHarness(harness.getBranch(), { ...DEFAULT_TODO_CONFIG, reminderInterval: 0 });
+  await restored.handlers.get("session_start")!({}, restored.ctx);
+  assert.equal(restored.handlers.get("context"), undefined, "nothing filters saved reminders out of the replay");
+  assert.deepEqual(restored.getBranch().filter((entry: any) => entry.customType === "pi-todo-reminder"), [reminder]);
 });
 
-test("todo reminder interval supports every call and Off", async () => {
-  const offHarness = createHarness([], {
-    ...DEFAULT_TODO_CONFIG,
-    reminderInterval: 0,
-  });
-  const offTool = offHarness.tools.get("todo");
-  const offContext = offHarness.handlers.get("context");
-  assert.ok(offTool);
-  assert.ok(offContext);
-  await offHarness.handlers.get("session_start")?.({}, offHarness.ctx);
-  await offTool.execute(
-    "todo-reminder-off",
-    { tasks: initialPlan, baseRevision: 0 },
-    undefined,
-    undefined,
-    offHarness.ctx,
-  );
-  for (let index = 0; index < 5; index += 1) {
-    assert.equal(
-      await offContext({ type: "context", messages: [] }, offHarness.ctx),
-      undefined,
-    );
-  }
+test("todo schedules a due reminder on the next prompt without extending a finished turn", async () => {
+  const { ctx, tools, handlers } = createHarness();
+  const tool = tools.get("todo")!;
+  await tool.execute("plan", { tasks: initialPlan, baseRevision: 0 }, undefined, undefined, ctx);
+  const start = () => handlers.get("turn_start")!({}, ctx);
+  const end = (event = idleBoundary) => handlers.get("turn_end")!(event, ctx);
+  const prompt = () => handlers.get("before_agent_start")!({}, ctx);
+  start();
+  assert.equal(end(), undefined);
+  assert.equal(await prompt(), undefined);
+  start();
+  assert.equal(end(), undefined, "a reminder must not be appended or request continuation on an idle turn");
+  assert.equal((await prompt()).message.customType, "pi-todo-reminder");
+  start();
+  assert.equal(end(toolBoundary), undefined);
+});
 
-  const everyHarness = createHarness([], {
-    ...DEFAULT_TODO_CONFIG,
-    reminderInterval: 1,
-  });
-  const everyTool = everyHarness.tools.get("todo");
-  const everyContext = everyHarness.handlers.get("context");
-  assert.ok(everyTool);
-  assert.ok(everyContext);
-  await everyHarness.handlers.get("session_start")?.({}, everyHarness.ctx);
-  await everyTool.execute(
-    "todo-reminder-every-call",
-    { tasks: initialPlan, baseRevision: 0 },
-    undefined,
-    undefined,
-    everyHarness.ctx,
-  );
-  const first = await everyContext(
-    { type: "context", messages: [] },
-    everyHarness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  assert.equal(first.messages.at(-1)?.customType, "pi-todo-reminder");
-  const second = await everyContext(
-    { type: "context", messages: first.messages },
-    everyHarness.ctx,
-  ) as { messages: Array<Record<string, unknown>> };
-  assert.equal(second.messages.filter((message) => message.customType === "pi-todo-reminder").length, 1);
+test("todo supports every-call reminders, Off, and safe legacy or failed turn boundaries", async () => {
+  for (const reminderInterval of [0, 1]) {
+    const { ctx, tools, handlers, setPendingMessages } = createHarness([], { ...DEFAULT_TODO_CONFIG, reminderInterval });
+    await tools.get("todo")!.execute("plan", { tasks: initialPlan, baseRevision: 0 }, undefined, undefined, ctx);
+    const start = () => handlers.get("turn_start")!({}, ctx);
+    const end = (event: unknown) => handlers.get("turn_end")!(event, ctx);
+    start();
+    assert.equal(end({ toolResults: [{}] }), undefined, "legacy Pi cannot persist structural drafts");
+    assert.equal(end({ ...toolBoundary, outcome: "aborted" }), undefined);
+    assert.equal(end({ ...toolBoundary, outcome: "error" }), undefined);
+    setPendingMessages(true);
+    assert.equal(end(idleBoundary)?.entries[0].customType, reminderInterval ? "pi-todo-reminder" : undefined);
+    start();
+    setPendingMessages(false);
+    assert.equal(end({ ...idleBoundary, continue: true })?.entries[0].customType, reminderInterval ? "pi-todo-reminder" : undefined);
+    start();
+    await tools.get("todo")!.execute("clear", { tasks: [], baseRevision: 1 }, undefined, undefined, ctx);
+    assert.equal(end(toolBoundary), undefined, "no new reminders after the plan is cleared");
+  }
+});
+
+test("Pi sends the same saved reminder at the same position on continuation and resume", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-todo-replay-"));
+  const requests: Message[][] = [];
+  try {
+    const modelRuntime = await ModelRuntime.create({
+      authPath: join(cwd, "auth.json"),
+      modelsStorePath: join(cwd, "models-store.json"),
+      refreshOnCreate: false,
+    });
+    const model = modelRuntime.getModel("openai", "gpt-5.4");
+    assert.ok(model);
+    await modelRuntime.setRuntimeApiKey(model.provider, "synthetic-test-key");
+    const createSession = async (sessionManager: SessionManager) => {
+      const settingsManager = SettingsManager.inMemory({
+        cacheWarming: "off", compaction: { enabled: false }, retry: { enabled: false },
+      });
+      const resourceLoader = new DefaultResourceLoader({
+        cwd, agentDir: cwd, settingsManager, noExtensions: true, noContextFiles: true,
+        extensionFactories: [
+          (pi) => todoExtension(pi, { loadConfig: () => ({ ...DEFAULT_TODO_CONFIG }) }),
+          (pi) => pi.registerTool({
+            name: "check_once", label: "Test check", description: "Return a synthetic result",
+            parameters: Type.Object({}),
+            execute: async () => ({ content: [{ type: "text", text: "Checked" }], details: {} }),
+          }),
+        ],
+      });
+      await resourceLoader.reload();
+      const { session } = await createAgentSession({
+        cwd, agentDir: cwd, model, modelRuntime, resourceLoader, sessionManager, settingsManager,
+        tools: ["todo", "check_once"], thinkingLevel: "off",
+      });
+      session.agent.streamFunction = (activeModel, context) => {
+        const index = requests.push(structuredClone(context.messages)) - 1;
+        const done = index >= 4;
+        const message: AssistantMessage = {
+          role: "assistant", provider: activeModel.provider, api: activeModel.api, model: activeModel.id,
+          timestamp: Date.now(), stopReason: done ? "stop" : "toolUse",
+          usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          content: done ? [{ type: "text", text: "Done" }] : [{
+            type: "toolCall", id: `test_call_${index}`, name: index === 0 ? "todo" : "check_once",
+            arguments: index === 0 ? { tasks: initialPlan, baseRevision: 0 } : {},
+          }],
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: "done", reason: done ? "stop" : "toolUse", message });
+        stream.end();
+        return stream;
+      };
+      await session.bindExtensions({});
+      return session;
+    };
+
+    const manager = SessionManager.create(cwd, join(cwd, "sessions"));
+    const session = await createSession(manager);
+    try {
+      await session.prompt("Make a plan and run synthetic checks.");
+      assert.equal(session.getLastAssistantText(), "Done");
+    } finally {
+      session.dispose();
+    }
+    assert.equal(requests.length, 5, "reminders do not cause extra model calls");
+    const isReminder = (message: Message) => message.role === "user" && Array.isArray(message.content)
+      && message.content.some((part) => part.type === "text" && part.text.startsWith("Todo reminder ("));
+    assert.ok(requests.slice(0, 3).every((messages) => !messages.some(isReminder)));
+    const reminderIndex = requests[3].findIndex(isReminder);
+    assert.equal(reminderIndex, requests[3].length - 1);
+    assert.ok(reminderIndex > 0);
+    assert.equal(requests[3][reminderIndex - 1].role, "toolResult");
+    assert.deepEqual(requests[4].slice(0, requests[3].length), requests[3]);
+
+    const path = manager.getSessionFile();
+    assert.ok(path);
+    const reopened = SessionManager.open(path);
+    const reminders = reopened.getBranch().filter((entry) =>
+      entry.type === "custom_message" && entry.customType === "pi-todo-reminder");
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].type === "custom_message" && reminders[0].display, false);
+    const resumed = await createSession(reopened);
+    try {
+      await resumed.prompt("Continue the synthetic check.");
+    } finally {
+      resumed.dispose();
+    }
+    assert.equal(requests.length, 6);
+    assert.equal(requests[5].findIndex(isReminder), reminderIndex);
+    assert.deepEqual(requests[5][reminderIndex], requests[3][reminderIndex]);
+  } finally {
+    await rm(cwd, { force: true, recursive: true });
+  }
 });
 
 test("todo collapsed item setting controls widget and tool-call previews", async () => {
