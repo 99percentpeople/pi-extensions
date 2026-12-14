@@ -2,7 +2,8 @@
   "name": "@99percentpeople/pi-deepseek-anchor",
   "version": "0.1.2",
   "private": true,
-  "description": "Simulate DSH minimal mode's first request to induce a stronger DeepSeek V4 Pro agent trajectory",
+  "description": "Deprecated DeepSeek request anchoring experiment for Pi",
+  "deprecated": "DeepSeek Anchor is no longer maintained. Remove the extension and use Pi directly.",
   "type": "module",
   "scripts": {
     "build": "bun run ../../scripts/build-package.ts"
@@ -39,11 +40,7 @@
   "bugs": {
     "url": "https://github.com/99percentpeople/pi-extensions/issues"
   },
-  "homepage": "https://github.com/99percentpeople/pi-extensions#deepseek-anchor",
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://registry.npmjs.org/"
-  },
+  "homepage": "https://github.com/99percentpeople/pi-extensions/tree/master/extensions/deepseek-anchor#readme",
   "dependencies": {
     "@99percentpeople/pi-shared-settings": "0.1.4"
   },

@@ -47,7 +47,21 @@ async function listRelativeFiles(
   return files.sort();
 }
 
-test("extensions are independently publishable workspace packages", async () => {
+test("DeepSeek Anchor stays available as source but is excluded from releases", async () => {
+  const root = await readPackage("../package.json");
+  const anchor = await readPackage("../extensions/deepseek-anchor/package.json");
+  const workflow = await readFile(new URL("../.github/workflows/publish.yml", import.meta.url), "utf8");
+  assert.equal(anchor.name, "@99percentpeople/pi-deepseek-anchor");
+  assertSourceExtensionPackage(anchor);
+  assert.match(anchor.deprecated, /no longer maintained/i);
+  assert.equal(anchor.publishConfig, undefined);
+  assert.equal(root.scripts["pack:deepseek-anchor"], undefined);
+  assert.doesNotMatch(root.scripts["pack:check"], /deepseek-anchor/);
+  assert.doesNotMatch(workflow, /deepseek-anchor/);
+  assert.ok(!(await readdir(new URL("../dist/", import.meta.url))).includes("deepseek-anchor"));
+});
+
+test("active extensions are independently publishable workspace packages", async () => {
   const root = await readPackage("../package.json");
   const background = await readPackage(
     "../extensions/background-tasks/package.json",
@@ -55,7 +69,6 @@ test("extensions are independently publishable workspace packages", async () => 
   const codexApi = await readPackage("../extensions/codex-api/package.json");
   const cursorEffect = await readPackage("../extensions/cursor-effect/package.json");
   const pwsh = await readPackage("../extensions/pwsh-adapter/package.json");
-  const deepSeekAnchor = await readPackage("../extensions/deepseek-anchor/package.json");
   const sshRemote = await readPackage("../extensions/ssh-remote/package.json");
   const thinkingFold = await readPackage(
     "../extensions/thinking-fold/package.json",
@@ -151,18 +164,6 @@ test("extensions are independently publishable workspace packages", async () => 
   assert.equal(pwsh.dependencies?.["@99percentpeople/pi-shared-settings"], undefined);
   assert.equal(pwsh.publishConfig?.access, "public");
 
-  assert.equal(deepSeekAnchor.name, "@99percentpeople/pi-deepseek-anchor");
-  assertSourceExtensionPackage(deepSeekAnchor);
-  assert.deepEqual(deepSeekAnchor.piBuild?.bundlePackages, [
-    "@99percentpeople/pi-shared-settings",
-  ]);
-  assert.ok(deepSeekAnchor.dependencies?.["@99percentpeople/pi-shared-settings"]);
-  assert.equal(deepSeekAnchor.publishConfig?.access, "public");
-  assert.equal(deepSeekAnchor.peerDependencies?.["@earendil-works/pi-ai"], "*");
-  assert.equal(deepSeekAnchor.peerDependencies?.["@earendil-works/pi-coding-agent"], "*");
-  assert.equal(deepSeekAnchor.peerDependencies?.["@earendil-works/pi-tui"], "*");
-  assert.equal(deepSeekAnchor.peerDependencies?.typebox, "*");
-
   assert.equal(sshRemote.name, "@99percentpeople/pi-ssh-remote");
   assertSourceExtensionPackage(sshRemote);
   assert.deepEqual(sshRemote.piBuild?.bundlePackages, [
@@ -219,7 +220,6 @@ test("root dist contains complete minified publish staging packages", async () =
     { slug: "codex-api", source: "extensions/codex-api", extension: true },
     { slug: "cursor-effect", source: "extensions/cursor-effect", extension: true },
     { slug: "pwsh-adapter", source: "extensions/pwsh-adapter", extension: true },
-    { slug: "deepseek-anchor", source: "extensions/deepseek-anchor", extension: true },
     { slug: "ssh-remote", source: "extensions/ssh-remote", extension: true },
     { slug: "thinking-fold", source: "extensions/thinking-fold", extension: true },
     { slug: "todo", source: "extensions/todo", extension: true },
