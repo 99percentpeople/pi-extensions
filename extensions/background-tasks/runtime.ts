@@ -1064,9 +1064,9 @@ export function finishTask(
   // delayed widget render after the task has already transitioned to finished.
   void persistFinishedTaskSnapshot(task).catch(() => {});
   void disposeTaskControl(task).catch(() => {});
-  const wake = task.wakeOnFinish;
-  task.wakeOnFinish = undefined;
-  wake?.();
+  const onFinish = task.onFinish;
+  task.onFinish = undefined;
+  onFinish?.();
 }
 
 function disconnectTask(

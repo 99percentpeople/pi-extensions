@@ -57,6 +57,12 @@ export function registerBackgroundTasksSettings(
         description: "Choose which pipe-task rows include their latest output",
         currentValue: OUTPUT_PREVIEW_LABELS[config.outputPreview],
         values: Object.values(OUTPUT_PREVIEW_LABELS),
+      }, {
+        id: "allowAgentWake",
+        label: "Allow agent wake-up",
+        description: "Let tasks with wakeAgent=true start another turn. All tasks still report completion during normal turns.",
+        currentValue: config.allowAgentWake ? "On" : "Off",
+        values: ["On", "Off"],
       }];
     },
     onChange: (id, value, ctx) => {
@@ -72,6 +78,8 @@ export function registerBackgroundTasksSettings(
       } else if (id === "outputPreview") {
         const outputPreview = outputPreviewForLabel(value);
         if (outputPreview) controller.updateConfig({ ...config, outputPreview }, ctx);
+      } else if (id === "allowAgentWake" && (value === "On" || value === "Off")) {
+        controller.updateConfig({ ...config, allowAgentWake: value === "On" }, ctx);
       }
     },
   });

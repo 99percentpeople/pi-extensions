@@ -40,7 +40,7 @@ is active—here, `htop` runs in a remote PTY:
 
 - [Install](#install)
 - [Quick start](#quick-start)
-- [Wake the agent on completion](#wake-the-agent-on-completion)
+- [Completion notifications and wake-ups](#completion-notifications-and-wake-ups)
 - [Run a remote TUI over SSH](#run-a-remote-tui-over-ssh)
 - [Tool ordering and parallelism](#tool-ordering-and-parallelism)
 - [Pipe and PTY modes](#pipe-and-pty-modes)
@@ -118,32 +118,40 @@ case-insensitive name. Users normally need only these interactive commands:
 Omit the task ID to choose from an interactive list. Press `Ctrl+]` to leave
 an attached console without stopping its task.
 
-### Wake the agent on completion
+### Completion notifications and wake-ups
 
-On Pi 1.5.0 and newer, set `wakeAgent: true` on an individual `bg_start`
-call to resume work when that task finishes. The default is `false`.
+On Pi 1.5.0 and newer, **all background tasks report unread completions**
+on the next normal model request. Pi batches results and keeps the logs
+available for inspection. Reading a final result through a background tool,
+including a `bg_status` list or a nested call, cancels that notification.
+Success, failure and termination all count. A lost SSH connection alone
+does not.
+
+To let a finite task start another turn when Pi would otherwise be idle,
+set `wakeAgent: true` on that task. For example, Pi can review another file
+while the tests run and resume work when they finish.
 
 ```text
 bg_start(name="tests", command="npm test", wakeAgent=true)
 ```
 
-For example, Pi can start a test suite, review another file and return to
-the conversation when the tests finish. Leave this option off for servers,
-watchers and tasks you plan to wait for immediately.
+In `/99settings`, **Background Tasks → Allow agent wake-up** controls
+permission to start that extra turn. It defaults to **On**. Each task's
+`wakeAgent` defaults to `false`.
 
-- While Pi is working, unread completions join the next model request.
-  If the run is about to end, Pi continues once to handle them.
-- While Pi is idle, a completion can start a new run. Tasks that finish
-  together share one message. The agent can inspect their retained logs.
-- Success, failure and termination all count. A lost SSH connection alone
-  does not. Reading the final status through a background tool, including
-  a `bg_status` list or a nested tool call, cancels that task's pending wake.
+| Allow agent wake-up | Task's `wakeAgent` | When Pi has no further work |
+| --- | --- | --- |
+| On | `true` | Pi resumes once for unread results. |
+| On | `false` or omitted | Results wait for the next normal request. |
+| Off | Any value | Results wait for the next normal request. |
+
+Turning permission off cancels queued wake-ups immediately. Unread results
+stay available. Turning it back on only permits future completions to wake Pi.
 
 User input takes priority. Escape or a failed run pauses automatic wake-ups
-until the next explicit run. If a prompt never starts or manual compaction
-keeps Pi busy for more than a minute, pending results can wait for that run.
-Switching sessions or branches, reloading and shutting down cancel wake-ups.
-Restoring a saved task never starts a run.
+until the next explicit run. Switching sessions or branches, reloading and
+shutting down cancel pending notifications. Restoring a saved task never
+starts a run.
 
 ## Run a remote TUI over SSH
 
@@ -284,8 +292,8 @@ the session terminates running tasks.
 
 When a task finishes during a run, Pi normally keeps its status and output
 until the start of the next run. When it finishes while Pi is idle, its
-results remain available throughout the next run. If a `wakeAgent` notification
-is still pending, Pi keeps the results through the run that receives it.
+results remain available throughout the next run. For any unread completion,
+Pi keeps the results through the run that receives the notification.
 
 Once removed, the old task ID is no longer available through attach, status,
 logs, or wait operations. Task names must be unique (case-insensitively) among
@@ -485,6 +493,9 @@ runtime, but `node-pty` is still installed as a package dependency.
 Use the shared `/99settings` menu to configure the number of task rows shown in
 the collapsed widget and which pipe tasks include their latest output. Defaults
 preserve the compact summary-only widget and finished-task output previews.
+The **Allow agent wake-up** switch saves `allowAgentWake` under
+`background-tasks` in `~/.pi/agent/99extensions.json`. It only controls
+[automatic wake-ups](#completion-notifications-and-wake-ups).
 Operational commands such as `/bg-attach` and `/bg-kill` remain separate.
 
 ## License

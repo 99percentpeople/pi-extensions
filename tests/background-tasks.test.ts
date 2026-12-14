@@ -449,7 +449,7 @@ test("memory log store retains only its configured capacity", () => {
   assert.throws(() => new MemoryLogStore(0), /positive integer/);
 });
 
-test("background task settings normalize and persist widget display options", async () => {
+test("background task settings normalize and persist display and wake options", async () => {
   assert.deepEqual(BACKGROUND_COLLAPSED_TASK_LIMIT_PRESETS, [0, 1, 3, 5]);
   assert.deepEqual(OUTPUT_PREVIEW_LABELS, {
     off: "Off",
@@ -467,26 +467,30 @@ test("background task settings normalize and persist widget display options", as
   }), {
     collapsedTaskLimit: 3,
     outputPreview: "all",
+    allowAgentWake: true,
   });
   assert.deepEqual(normalizeBackgroundTasksConfig({
     collapsedTaskLimit: 11,
     outputPreview: "unknown",
+    allowAgentWake: "false",
   }), DEFAULT_BACKGROUND_TASKS_CONFIG);
 
   const directory = await mkdtemp(join(tmpdir(), "pi-background-settings-"));
   const path = join(directory, "99extensions.json");
   try {
     await writeFile(path, '{"unknown":{"keep":true}}\n', "utf8");
-    saveBackgroundTasksConfig({ collapsedTaskLimit: 1, outputPreview: "failures" }, path);
+    saveBackgroundTasksConfig({ collapsedTaskLimit: 1, outputPreview: "failures", allowAgentWake: false }, path);
     assert.deepEqual(loadBackgroundTasksConfig(path), {
       collapsedTaskLimit: 1,
       outputPreview: "failures",
+      allowAgentWake: false,
     });
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
       unknown: { keep: true },
       "background-tasks": {
         collapsedTaskLimit: 1,
         outputPreview: "failures",
+        allowAgentWake: false,
       },
     });
   } finally {
@@ -928,6 +932,7 @@ test("background task widget shows compact adapter environment labels", async ()
     widgets,
     ctx,
   } = createHarness({
+    ...DEFAULT_BACKGROUND_TASKS_CONFIG,
     collapsedTaskLimit: 1,
     outputPreview: "off",
   });
@@ -1198,6 +1203,8 @@ test("background task names are unique among retained tasks", async () => {
   );
   assert.equal(children.length, 1, "a retained finished task should continue reserving its name");
 
+  const completion = await lifecycle.get("turn_end")?.(wakeTurn(), ctx);
+  assert.deepEqual(completion.entries[0].details.taskIds, [first.details.id]);
   await lifecycle.get("before_agent_start")?.({}, ctx);
   const reused = await bgStart.execute(
     "unique-name-reused",
@@ -2064,6 +2071,8 @@ test("background task widget renders live state without re-registering every tic
   assert.match(mixedLines[2], /^└─ ◐ pi-build \([a-z0-9]+\) \d+s stdout:2 stderr:1$/);
   assert.doesNotMatch(mixedLines.join("\n"), /PTY FINAL|\[terminal\]/);
 
+  const notification = await lifecycle.get("turn_end")?.(wakeTurn(), widgetCtx);
+  assert.match(notification.entries[0].content, /pi-debate-pro/);
   await lifecycle.get("before_agent_start")?.({}, widgetCtx);
   const nextTurnLines = component.render(200).map((line: string) =>
     stripVTControlCharacters(line).trimEnd()
@@ -2220,6 +2229,7 @@ test("background task widget hides entries until expanded and preserves task ord
 
 test("background task settings control collapsed rows and running output previews", async () => {
   const { tools, lifecycle, children, widgets, ctx, setToolsExpanded } = createHarness({
+    ...DEFAULT_BACKGROUND_TASKS_CONFIG,
     collapsedTaskLimit: 1,
     outputPreview: "all",
   });
@@ -2300,7 +2310,8 @@ test("tasks finishing while the agent is idle survive the next inspection turn",
   children[0].finish(0, null);
   await new Promise<void>((resolve) => setImmediate(resolve));
 
-  await lifecycle.get("before_agent_start")?.({}, ctx);
+  const idleNotice = await lifecycle.get("before_agent_start")?.({}, ctx);
+  assert.deepEqual(idleNotice.message.details.taskIds, [idleId]);
   const inspectionList = await bgStatus.execute("idle-inspection-list", {}, undefined, undefined, ctx);
   assert.equal(inspectionList.details.tasks.length, 2);
   assert.equal(
@@ -2324,6 +2335,8 @@ test("tasks finishing while the agent is idle survive the next inspection turn",
   children[1].stdout.write("FINISHED DURING INSPECTION TURN\n");
   children[1].finish(0, null);
   await new Promise<void>((resolve) => setImmediate(resolve));
+  const activeNotice = await lifecycle.get("turn_end")?.(wakeTurn(), ctx);
+  assert.deepEqual(activeNotice.entries[0].details.taskIds, [activeId]);
   await lifecycle.get("agent_settled")?.({}, ctx);
 
   await lifecycle.get("before_agent_start")?.({}, ctx);
@@ -2376,6 +2389,8 @@ test("background task widget uses serializable lines in RPC mode", async () => {
   assert.doesNotMatch(finishedWidget[0], /0 running/);
   assert.match(finishedWidget[1], /^└─ × rpc-build \([a-z0-9]+\) failed \d+s exit=2$/);
   assert.equal(finishedWidget[2], "   └─ [stderr] RPC FINAL ERROR");
+  const notification = await lifecycle.get("turn_end")?.(wakeTurn(), rpcCtx);
+  assert.match(notification.entries[0].content, /rpc-build/);
   await lifecycle.get("before_agent_start")?.({}, rpcCtx);
   assert.equal(widgets.has("bg-tasks-widget"), false);
   await lifecycle.get("session_shutdown")?.({}, rpcCtx);
@@ -3236,7 +3251,7 @@ test("only opted-in tasks wake an idle agent, batching finishes exactly once", a
     t.mock.timers.tick(100);
     assert.equal(h.messages.length, 1);
     assert.deepEqual(h.messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
-    assert.deepEqual(h.messages[0].message.details, { taskIds: [first.details.id, second.details.id] });
+    assert.deepEqual(h.messages[0].message.details, { taskIds: [quiet.details.id, first.details.id, second.details.id] });
     assert.match(h.messages[0].message.content, /"second".*failed, exit=2/);
     h.children[1].emit("exit", 0, null);
     t.mock.timers.tick(1000);
@@ -3378,7 +3393,7 @@ test("pending wake waits until a non-agent busy operation releases idle", async 
 /** Exercise actual Pi 1.5 session boundaries with a local scripted provider. */
 async function createWakeHost(
   extra?: (pi: ExtensionAPI, children: FakeChildProcess[]) => void,
-  { retry = false } = {},
+  { retry = false, allowAgentWake = true } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "pi-bg-wake-"));
   const children: FakeChildProcess[] = [];
@@ -3406,7 +3421,7 @@ async function createWakeHost(
         },
       } as ExtensionAPI;
       backgroundTasks(sourcePi, {
-        loadConfig: () => ({ ...DEFAULT_BACKGROUND_TASKS_CONFIG }), saveConfig: () => {},
+        loadConfig: () => ({ ...DEFAULT_BACKGROUND_TASKS_CONFIG, allowAgentWake }), saveConfig: () => {},
         spawnProcess: () => {
           const child = new FakeChildProcess(90_000_000 + children.length);
           children.push(child);
@@ -3487,7 +3502,7 @@ test("Pi host: an opted-in idle finish starts a real run once and preserves logs
   } finally { await h.close(); }
 });
 
-test("Pi host: finish during unrelated tool execution is persisted before the next request", async () => {
+test("Pi host: default tasks notify during normal tool continuation even when waking is disabled", async () => {
   const h = await createWakeHost((pi, children) => {
     pi.registerTool({
       name: "finish_task", label: "Finish", description: "Finish a fake process", parameters: Type.Object({}),
@@ -3496,10 +3511,10 @@ test("Pi host: finish during unrelated tool execution is persisted before the ne
         return { content: [{ type: "text", text: "Other work done" }], details: {} };
       },
     });
-  });
+  }, { allowAgentWake: false });
   try {
     h.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("bg_start", { name: "tests", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "tests", command: "work" }), { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("finish_task", {}), { stopReason: "toolUse" }),
       (context) => {
         assert.ok(context.messages.some((message) => JSON.stringify(message).includes("Background tasks finished")));
@@ -3653,3 +3668,96 @@ test("Pi host: completion during manual compaction waits for idle and wakes once
     assert.equal(h.receipts().length, 1);
   } finally { await h.close(); }
 });
+
+test("disabling wake-ups cancels pending and running wake requests without losing notifications", async (t) => {
+  const h = createHarness();
+  try {
+    const registry = (globalThis as any)[Symbol.for("@99percentpeople/pi-shared-settings/registry-v1")];
+    const section = registry.sections.get("background-tasks");
+    const setting = () => section.settings().find((item: { id: string }) => item.id === "allowAgentWake");
+    assert.equal(setting().currentValue, "On");
+    const launch = (name: string) => h.tools.get("bg_start")!.execute(
+      name, { name, command: "build", wakeAgent: true }, undefined, undefined, h.ctx,
+    );
+    const first = await launch("pending");
+    const second = await launch("running");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    section.onChange("allowAgentWake", "Off", h.ctx);
+    assert.equal(setting().currentValue, "Off");
+    const third = await launch("blocked");
+    assert.equal(third.details.allowAgentWake, false);
+    assert.match(third.content[0].text, /disabled in settings/);
+    h.children[1].finish(1, null);
+    h.children[2].finish(0, null);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0);
+    section.onChange("allowAgentWake", "On", h.ctx);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0, "re-enabling must not wake for past results");
+    const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.deepEqual(notice.message.details.taskIds, [first.details.id, second.details.id, third.details.id]);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    const next = await launch("enabled");
+    h.children[3].finish(0, null);
+    t.mock.timers.tick(200);
+    assert.deepEqual(h.messages.map(({ message }) => message.details), [{ taskIds: [next.details.id] }]);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("reading the only requested wake leaves ordinary notifications pending without waking", async (t) => {
+  const h = createHarness();
+  try {
+    const start = h.tools.get("bg_start")!;
+    const plain = await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
+    await start.execute("wake", { name: "wake", command: "test", wakeAgent: true }, undefined, undefined, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    h.children[1].finish(0, null);
+    await h.tools.get("bg_status")!.execute("read", { id: "wake" }, undefined, undefined, h.ctx);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0);
+    assert.equal(await h.lifecycle.get("agent_before_settle")?.(wakeTurn("stop", []), h.ctx), undefined);
+    const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.deepEqual(notice.message.details.taskIds, [plain.details.id]);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+for (const wakeAgent of [false, true]) {
+  test(`Pi host: wakeAgent=${wakeAgent} with permission=${!wakeAgent} waits for a normal prompt`, async () => {
+    const h = await createWakeHost(undefined, { allowAgentWake: !wakeAgent });
+    try {
+      h.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("bg_start", { name: "build", command: "work", wakeAgent }), { stopReason: "toolUse" }),
+        () => {
+          h.children[0].stdout.write("build output\n");
+          h.children[0].finish(1, null);
+          return fauxAssistantMessage("Started.");
+        },
+      ]);
+      await h.session.prompt("Run the build.");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(h.session.isIdle, true);
+      assert.equal(h.faux.state.callCount, 2);
+      assert.equal(h.receipts().length, 0);
+      h.faux.setResponses([
+        (context) => {
+          assert.ok(context.messages.some((message) => JSON.stringify(message).includes("failed, exit=1")));
+          return fauxAssistantMessage(fauxToolCall("bg_logs", { id: "build" }), { stopReason: "toolUse" });
+        },
+        fauxAssistantMessage("Inspected."),
+      ]);
+      await h.session.prompt("What happened?");
+      assert.equal(h.faux.state.callCount, 4);
+      assert.equal(h.receipts().length, 1);
+      assert.ok(h.session.messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("build output")));
+    } finally { await h.close(); }
+  });
+}

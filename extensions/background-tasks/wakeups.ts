@@ -23,6 +23,8 @@ export function supportsTaskWakeups(version = VERSION): boolean {
 /** One-shot, session-local completion receipts. Never reconstructed from snapshots. */
 export class TaskWakeups {
   private readonly pending = new Map<string, BgTask>();
+  // Every unread completion is reported. Only this subset can start a turn.
+  private readonly wakeRequests = new Set<string>();
   private generation = 0;
   private active = true;
   private runActive = false;
@@ -33,7 +35,20 @@ export class TaskWakeups {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private retryUntil = 0;
 
-  constructor(private readonly pi: ExtensionAPI) {}
+  constructor(private readonly pi: ExtensionAPI, private allowed: boolean) {}
+
+  get wakeAllowed(): boolean {
+    return this.allowed;
+  }
+
+  setWakeAllowed(allowed: boolean): void {
+    this.allowed = allowed;
+    if (!allowed) {
+      // Preserve unread results without waking for them if permission returns.
+      this.wakeRequests.clear();
+      this.clearTimer();
+    }
+  }
 
   captureGeneration(): number {
     return this.generation;
@@ -43,6 +58,7 @@ export class TaskWakeups {
     this.generation++;
     this.active = active;
     this.pending.clear();
+    this.wakeRequests.clear();
     this.runActive = false;
     this.paused = false;
     this.inputPending = false;
@@ -51,13 +67,16 @@ export class TaskWakeups {
     this.clearTimer();
   }
 
-  arm(task: BgTask, ctx: ExtensionContext): void {
+  track(task: BgTask, ctx: ExtensionContext, wakeAgent: boolean): void {
     const generation = this.generation;
     this.ctx = ctx;
-    task.wakeOnFinish = () => {
+    task.onFinish = () => {
       if (!this.active || generation !== this.generation || tasks.get(task.id) !== task) return;
       this.pending.set(task.id, task);
-      this.scheduleIdleCheck();
+      if (wakeAgent && this.allowed) {
+        this.wakeRequests.add(task.id);
+        this.scheduleIdleCheck();
+      }
     };
   }
 
@@ -68,11 +87,12 @@ export class TaskWakeups {
       result.status === "completed" || result.status === "failed" || result.status === "stopped"
     )) {
       this.pending.delete(result.id);
+      this.wakeRequests.delete(result.id);
     }
     if (Array.isArray(result.tasks)) {
       for (const task of result.tasks) this.acknowledge(task, generation);
     }
-    if (!this.pending.size) this.clearTimer();
+    if (!this.wakeRequests.size) this.clearTimer();
   }
 
   protects(task: BgTask): boolean {
@@ -104,6 +124,7 @@ export class TaskWakeups {
     const unread = [...this.pending.values()].filter((task) =>
       tasks.get(task.id) === task && isFinalTaskStatus(task.status));
     this.pending.clear();
+    this.wakeRequests.clear();
     this.clearTimer();
     if (!unread.length) return;
     // Only an idle wake still has to pass through before_agent_start cleanup.
@@ -112,7 +133,7 @@ export class TaskWakeups {
     }
     return {
       customType: WAKE_TYPE,
-      content: "Background tasks finished (wake requested at launch):\n" + unread.map((task) =>
+      content: "Background tasks finished:\n" + unread.map((task) =>
         `- ${JSON.stringify(task.name)} (${task.id}): ${task.status}`
         + (task.exitCode === null ? "" : `, exit=${task.exitCode}`)
         + (task.environment ? `, environment=${JSON.stringify(task.environment)}` : ""),
@@ -140,6 +161,7 @@ export class TaskWakeups {
     if (event.outcome !== "completed" || !this.lastTurnSucceeded
       || this.queued(ctx) || event.context?.pendingMessages?.length
       || !Array.isArray(event.entries)) return;
+    if (!event.continue && !this.wakeRequests.size) return;
     const message = this.takeMessage();
     if (message) return {
       entries: [...event.entries, { type: "custom_message" as const, ...message }],
@@ -158,7 +180,7 @@ export class TaskWakeups {
 
   scheduleIdleCheck(ctx?: ExtensionContext): void {
     if (ctx) this.ctx = ctx;
-    if (!this.active || this.paused || this.inputPending || this.runActive || !this.pending.size || this.timer) return;
+    if (!this.active || this.paused || this.inputPending || this.runActive || !this.wakeRequests.size || this.timer) return;
     this.retryUntil = Date.now() + MAX_IDLE_RECHECK_MS;
     this.schedule(0);
   }
@@ -167,7 +189,7 @@ export class TaskWakeups {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       const ctx = this.ctx;
-      if (!ctx || !this.active || this.paused || this.inputPending || this.runActive || !this.pending.size) return;
+      if (!ctx || !this.active || this.paused || this.inputPending || this.runActive || !this.wakeRequests.size) return;
       if (!ctx.isIdle() || this.queued(ctx)) {
         // The SDK has no extension-level idle event for successful manual
         // compaction. Recheck only while a receipt is pending and no run

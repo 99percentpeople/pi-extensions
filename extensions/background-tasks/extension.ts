@@ -64,7 +64,7 @@ export default function (
     (dependencies.loadConfig ?? loadBackgroundTasksConfig)(),
   ));
   const persistConfig = dependencies.saveConfig ?? saveBackgroundTasksConfig;
-  const wakeups = new TaskWakeups(pi);
+  const wakeups = new TaskWakeups(pi, getBackgroundTasksConfig().allowAgentWake);
   const wakeSupported = supportsTaskWakeups();
 
   registerBackgroundTasksSettings(pi, {
@@ -72,6 +72,7 @@ export default function (
     updateConfig: (next, ctx) => {
       const config = normalizeBackgroundTasksConfig(next);
       setBackgroundTasksConfig(config);
+      wakeups.setWakeAllowed(config.allowAgentWake);
       try {
         persistConfig(config);
       } catch (error) {
