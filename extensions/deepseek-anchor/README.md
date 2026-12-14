@@ -2,6 +2,23 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+> [!WARNING]
+> **Deprecated.** DeepSeek Anchor is no longer maintained or released.
+> Use Pi's default prompt and tools with DeepSeek. The notes below describe
+> the archived source and may differ from the last npm release (0.1.2).
+
+## Removing DeepSeek Anchor
+
+```bash
+pi remove npm:@99percentpeople/pi-deepseek-anchor
+```
+
+Add `--local` for a project installation. If you load the source with `-e`,
+remove that argument instead. Restart Pi with a fresh session. You can leave
+the `deepseek-anchor` entry in `~/.pi/agent/99extensions.json` untouched.
+
+## Archived behavior
+
 Experimental DeepSeek V4 Pro request anchoring for the [Pi coding agent].
 
 DeepSeek Anchor recreates the model-facing shape of DeepSeek Harness (DSH)
@@ -121,25 +138,6 @@ The reference runs used `max` thinking. DeepSeek Anchor never changes the user's
 thinking level automatically. It emits one warning when an eligible run uses a
 different level.
 
-## Install
-
-```bash
-pi install npm:@99percentpeople/pi-deepseek-anchor
-```
-
-For source development:
-
-```bash
-pi -e ./extensions/deepseek-anchor/index.ts
-```
-
-Start a new session with the target model after installation:
-
-```text
-/model deepseek/deepseek-v4-pro
-/new
-```
-
 ## Settings
 
 DeepSeek Anchor intentionally registers no private slash command. Open the
@@ -249,15 +247,9 @@ snapshots stay session-local and are never written to this file.
 
 ## Debugging
 
-```bash
-DEEPSEEK_ANCHOR_DEBUG=1 pi -e ./extensions/deepseek-anchor/index.ts
-```
-
-Debug logs include request phase, selected tool names, the canonical complete
-system prompt, and at most the first 120 characters of the first visible
-reasoning block.
-Reasoning logs may contain sensitive project data; enable them only for an
-intentional experiment.
+With `DEEPSEEK_ANCHOR_DEBUG=1`, logs include the request phase, selected tool
+names, the full system prompt, and up to 120 characters of the first visible
+reasoning block. These logs may contain sensitive project data.
 
 ## Experimental cautions
 
@@ -269,17 +261,14 @@ intentional experiment.
   payload. Use a minimal extension set for strict request snapshots.
 - The DSH-facing shell description is reproduced for schema fidelity, but this
   extension does not enforce its network or package-mirror statements.
-- `str_replace_editor` accepts absolute paths and can read or mutate files
-  outside the workspace. Install only in environments where Pi already has the
-  intended filesystem access.
+- `str_replace_editor` accepts absolute paths and can read or modify files
+  outside the workspace with Pi's filesystem permissions.
 
-## Development
+## Archived source tests
 
 ```bash
 bun run lint
 node --import tsx --test --test-isolation=process tests/deepseek-anchor.test.ts
-bun run --cwd extensions/deepseek-anchor build
-bun pm pack --dry-run --cwd dist/deepseek-anchor
 ```
 
 ## License

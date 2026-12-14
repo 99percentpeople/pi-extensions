@@ -2,6 +2,22 @@
 
 [English](README.md) | **简体中文**
 
+> [!WARNING]
+> **已弃用。** DeepSeek Anchor 已停止维护和发布。建议直接使用 Pi 默认的
+> 系统提示词和工具。下文记录的是归档源码的行为，可能与最后发布的 npm
+> 版本（0.1.2）有差异。
+
+## 移除 DeepSeek Anchor
+
+```bash
+pi remove npm:@99percentpeople/pi-deepseek-anchor
+```
+
+如果只在当前项目中安装，请加上 `--local`。如果通过 `-e` 加载源码，去掉该启动参数即可。
+重启 Pi 并开始新会话。可以保留 `~/.pi/agent/99extensions.json` 中的 `deepseek-anchor` 配置。
+
+## 归档说明
+
 面向 [Pi coding agent] 的实验性 DeepSeek V4 Pro 请求锚定扩展。
 
 DeepSeek Anchor 用于在 Pi 中模拟 DeepSeek Harness（DSH）minimal 模式的模型可见首次请求。它的目标是让 V4 Pro 从一开始进入更有效、与训练接口对齐的工具使用轨迹，从而改善 agent 的任务表现，而不只是让模型显示可见 reasoning。
@@ -71,25 +87,6 @@ Bash 兼容 wrapper 只会在启用此 profile 后注册。在 exact bootstrap �
 ## Thinking level
 
 参考运行使用 `max` thinking。DeepSeek Anchor 不会自动修改用户选择的 thinking level。符合条件的会话如果没有使用 `max`，扩展只会警告一次。
-
-## 安装
-
-```bash
-pi install npm:@99percentpeople/pi-deepseek-anchor
-```
-
-源码开发：
-
-```bash
-pi -e ./extensions/deepseek-anchor/index.ts
-```
-
-安装后使用目标模型开始新会话：
-
-```text
-/model deepseek/deepseek-v4-pro
-/new
-```
 
 ## 设置
 
@@ -191,11 +188,7 @@ bootstrap。Pi native 下即使 Mode 为 Off 也会显示该设置，但它只�
 
 ## 调试
 
-```bash
-DEEPSEEK_ANCHOR_DEBUG=1 pi -e ./extensions/deepseek-anchor/index.ts
-```
-
-调试日志包含请求 phase、工具名称、规范化后的完整 system prompt，以及第一段可见 reasoning 的最多前 120 个字符。Reasoning 日志可能包含敏感项目数据，只应在明确需要实验时启用。
+设置 `DEEPSEEK_ANCHOR_DEBUG=1` 后，调试日志包含请求 phase、工具名称、规范化后的完整 system prompt，以及第一段可见 reasoning 的最多前 120 个字符。Reasoning 日志可能包含敏感项目数据，只应在明确需要实验时启用。
 
 ## 实验性注意事项
 
@@ -203,15 +196,13 @@ DEEPSEEK_ANCHOR_DEBUG=1 pi -e ./extensions/deepseek-anchor/index.ts
 - 对比 profile 时，应分别使用新会话，并保持相同的模型、thinking level、任务、workspace 和评估流程。
 - 后加载的 `before_provider_request` 扩展仍可能修改最终 payload。需要严格请求快照时，请使用最小扩展集合。
 - 为保持 schema 一致，扩展复现了 DSH 的 shell 描述，但不会强制实现其中的网络或软件包镜像声明。
-- `str_replace_editor` 接受绝对路径，能够读取或修改 workspace 之外的文件。只应在 Pi 已拥有预期文件系统权限的环境中安装。
+- `str_replace_editor` 接受绝对路径，可以在 Pi 的文件系统权限范围内读取或修改工作区之外的文件。
 
-## 开发
+## 归档源码测试
 
 ```bash
 bun run lint
 node --import tsx --test --test-isolation=process tests/deepseek-anchor.test.ts
-bun run --cwd extensions/deepseek-anchor build
-bun pm pack --dry-run --cwd dist/deepseek-anchor
 ```
 
 ## License
