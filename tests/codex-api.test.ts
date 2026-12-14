@@ -44,6 +44,7 @@ import {
   formatCodexSearchDisplay,
   formatCodexStatus,
   formatCodexUsage,
+  hiddenToolDeclarations,
   formatCodexRedeemCredits,
   loadCodexApiConfig,
   normalizeCodexApiConfig,
@@ -3827,6 +3828,7 @@ test("Codex API config normalizes, saves, and reloads", async () => {
     imageQuality: "high",
     usageStatus: false,
     usagePollInterval: 5,
+    hideToolsForCodexModels: [],
   });
   assert.deepEqual(normalizeCodexApiConfig({
     fastMode: "yes",
@@ -3855,6 +3857,7 @@ test("Codex API config normalizes, saves, and reloads", async () => {
       imageModel: "gpt-image-2.5-sunburst",
       imageQuality: "low",
       usageStatus: true,
+      hideToolsForCodexModels: ["mcp__exa__web_search_exa"],
     }, path);
     assert.deepEqual(loadCodexApiConfig(path), {
       fastMode: true,
@@ -3869,6 +3872,7 @@ test("Codex API config normalizes, saves, and reloads", async () => {
       imageQuality: "low",
       usageStatus: true,
       usagePollInterval: 5,
+      hideToolsForCodexModels: ["mcp__exa__web_search_exa"],
     });
     const document = JSON.parse(await readFile(path, "utf8"));
     assert.deepEqual(document.untouched, { enabled: true });
@@ -4525,4 +4529,33 @@ test("Codex usage refresh is forced when settings toggle status visibility or pr
   // Unrelated settings changes do not fetch.
   assert.equal(usageRefreshNeeded({ ...base, fastMode: false }, { ...base, fastMode: true }), false);
   assert.equal(usageRefreshNeeded(base, base), false);
+});
+
+test("Codex tool declarations give each model its own tool set", () => {
+  const codex = ["codex_search", "codex_image", "codex_ask"];
+  const exa = ["mcp__exa__web_search_exa", "mcp__exa__web_fetch_exa"];
+  const config = { hideToolsForCodexModels: exa };
+  const native = { codexAllowed: true, nativeCodex: true };
+  const other = { codexAllowed: false, nativeCodex: false };
+
+  // A native Codex model keeps the Codex tools and drops the listed ones.
+  assert.deepEqual(hiddenToolDeclarations(config, native, codex), exa);
+  // Another model drops the Codex tools and keeps the listed ones.
+  assert.deepEqual(hiddenToolDeclarations(config, other, codex), codex);
+  // Other providers allowed: that model keeps both sets.
+  assert.deepEqual(hiddenToolDeclarations(config, { codexAllowed: true, nativeCodex: false }, codex), []);
+  // The default empty list hides nothing for a native Codex model.
+  assert.deepEqual(hiddenToolDeclarations({ hideToolsForCodexModels: [] }, native, codex), []);
+});
+
+test("Codex config normalizes the list of tools hidden for Codex models", () => {
+  assert.deepEqual(DEFAULT_CODEX_API_CONFIG.hideToolsForCodexModels, []);
+  assert.deepEqual(normalizeCodexApiConfig({}).hideToolsForCodexModels, []);
+  assert.deepEqual(
+    normalizeCodexApiConfig({
+      hideToolsForCodexModels: [" mcp__exa__web_search_exa ", "", 3, "mcp__exa__web_search_exa", "x"],
+    }).hideToolsForCodexModels,
+    ["mcp__exa__web_search_exa", "x"],
+  );
+  assert.deepEqual(normalizeCodexApiConfig({ hideToolsForCodexModels: "x" }).hideToolsForCodexModels, []);
 });

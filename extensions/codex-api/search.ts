@@ -6,6 +6,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type Theme,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createCodexApiClient, type CodexApiClient } from "./client.ts";
@@ -533,9 +534,11 @@ export function registerCodexSearchTool(
   pi: ExtensionAPI,
   getConfig: () => CodexApiConfig,
   refreshUsageInBackground?: (ctx: ExtensionContext) => void,
+  prepareLoadout?: ToolDefinition["prepareLoadout"],
 ): void {
   pi.registerTool({
     name: "codex_search",
+    prepareLoadout,
     label: "Codex Search",
     description:
       "Search web/images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate legacy openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",

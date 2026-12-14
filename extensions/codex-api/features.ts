@@ -39,6 +39,22 @@ export function disableUnavailableCodexTools<Config>(
   );
 }
 
+// Give each model its own tool set. A native Codex
+// model gets the Codex tools in place of the tools listed in
+// hideToolsForCodexModels; a model that may not call Codex tools does not see
+// them. The result feeds prepareLoadout, which leaves these declarations out of
+// a request without touching the active tool set.
+export function hiddenToolDeclarations(
+  config: { hideToolsForCodexModels: readonly string[] },
+  model: { codexAllowed: boolean; nativeCodex: boolean },
+  codexToolNames: readonly string[],
+): string[] {
+  return [
+    ...(model.codexAllowed ? [] : codexToolNames),
+    ...(model.nativeCodex ? config.hideToolsForCodexModels : []),
+  ];
+}
+
 /** Enable or disable only features changed through /99settings. */
 export function applyCodexToolFeatureChanges<Config>(
   pi: ExtensionAPI,

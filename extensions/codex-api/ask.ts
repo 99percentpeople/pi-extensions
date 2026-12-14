@@ -13,7 +13,7 @@ import {
   type OpenAIResponsesOptions,
   type TextContent,
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { stringEnum } from "./schema.ts";
 import {
@@ -364,9 +364,11 @@ export function registerCodexAskTool(
   pi: ExtensionAPI,
   getConfig: () => CodexApiConfig = () => DEFAULT_CODEX_API_CONFIG,
   refreshUsage?: (ctx: ExtensionContext) => void,
+  prepareLoadout?: ToolDefinition["prepareLoadout"],
 ): void {
   pi.registerTool({
     name: "codex_ask",
+    prepareLoadout,
     label: "Ask Codex",
     description:
       "Ask a ChatGPT subscription model for a standalone text or vision second opinion through openai OAuth or legacy openai-codex. Supports translation, rewriting, analysis, and reasoning/detail controls; never uses API-key billing.",
