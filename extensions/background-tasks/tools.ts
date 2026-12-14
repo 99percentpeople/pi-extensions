@@ -66,22 +66,22 @@ import type {
   BgTask,
   BgWaitRenderState,
 } from "./types.ts";
-import type { CompletionNotifications } from "./notifications.ts";
 import { setWidgetContext, updateWidget } from "./widget.ts";
+import { supportsTaskWakeups, type TaskWakeups } from "./wakeups.ts";
 
 export function registerBackgroundTaskTools(
   pi: ExtensionAPI,
   dependencies: BackgroundTasksExtensionDependencies,
-  notifications: CompletionNotifications,
+  wakeups: TaskWakeups,
 ): void {
   const registerTool: ExtensionAPI["registerTool"] = (definition) => {
     const execute = definition.execute;
     pi.registerTool({
       ...definition,
       async execute(...args) {
-        const generation = notifications.captureGeneration();
+        const generation = wakeups.captureGeneration();
         const result = await execute(...args);
-        notifications.acknowledge(result.details, generation);
+        wakeups.acknowledge(result.details, generation);
         return result;
       },
     });
@@ -99,7 +99,8 @@ export function registerBackgroundTaskTools(
       "Give each bg_start task a unique name; names are compared case-insensitively across all currently retained tasks.",
       "Use the Environment returned by bg_start and later bg_* results as the task's immutable launch location; an SSH task stays on that target and cwd even if the active workspace changes.",
       "Set bg_start pty=true only for terminal-aware or interactive TUI programs; keep the default pipe mode for ordinary builds and servers.",
-      "Once bg_start is justified, compose complete bg_* workflows in one assistant response. Every bg_* id accepts a task ID or unique name, and same-task calls execute strictly in source order, not in parallel. For example, emit bg_start(name=\"tests\") → bg_wait(id=\"tests\") → bg_logs(id=\"tests\") together; for an existing task, emit bg_wait → bg_logs together. Different tasks execute in parallel, and bg_status without id is independent.",
+      "Set wakeAgent=true in bg_start for a finite task to resume this session once when it finishes, even while idle. Reading the final result through a bg_* tool cancels the wake. Leave it off for servers, watchers, interactive tools and tasks you will wait on immediately. Never schedule repeated wake-ups to keep the agent running.",
+      "For tasks that need immediate inspection or waiting, compose complete bg_* workflows in one assistant response. Every bg_* id accepts a task ID or unique name, and same-task calls execute strictly in source order, not in parallel. For example, emit bg_start(name=\"tests\") → bg_wait(id=\"tests\") → bg_logs(id=\"tests\") together; for an existing task, emit bg_wait → bg_logs together. Different tasks execute in parallel, and bg_status without id is independent.",
       "A running bg_start task survives ordinary agent runs but session reload or shutdown terminates it. A task finishing during a run is normally retained through that run; a task that was still running when the agent settled and then finishes while idle is normally retained through the next run.",
       "Use bg_wait only for finite bg_start tasks whose completion is needed. bg_wait includes the latest pipe log line when available; place bg_logs immediately after bg_wait only when full or multiline pipe output or PTY terminal output is needed. Do not poll either tool.",
     ],
@@ -108,6 +109,7 @@ export function registerBackgroundTaskTools(
       command: Type.String({ description: "The shell command to run" }),
       cwd: Type.Optional(Type.String({ description: "Working directory (defaults to current)" })),
       pty: Type.Optional(Type.Boolean({ description: "Run in a pseudoterminal for interactive/TUI programs (default: false)" })),
+      wakeAgent: Type.Optional(Type.Boolean({ description: "Resume this session once when the task finishes, even if idle. Defaults to false. Requires Pi 1.5.0 or newer." })),
       cols: Type.Optional(Type.Number({ description: "Initial PTY columns (default: current terminal or 120)", minimum: 20, maximum: 500 })),
       rows: Type.Optional(Type.Number({ description: "Initial PTY rows (default: current terminal or 30)", minimum: 5, maximum: 200 })),
     }),
@@ -117,6 +119,10 @@ export function registerBackgroundTaskTools(
     async execute(toolCallId, params, signal, _onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
       const predecessor = waitForOrderedToolCall(toolCallId, signal);
       if (predecessor) await predecessor;
+      const wakeAgent = params.wakeAgent === true;
+      if (wakeAgent && !supportsTaskWakeups()) {
+        throw new Error("wakeAgent requires Pi 1.5.0 or newer. Use bg_wait or omit wakeAgent on older hosts.");
+      }
       const name = normalizeTaskName(params.name);
       if (!name) throw new Error("Background task name cannot be empty.");
       const duplicate = findTaskByReference(name);
@@ -206,6 +212,7 @@ export function registerBackgroundTaskTools(
       };
       tasks.set(id, task);
       runningTasks.add(task);
+      if (wakeAgent) wakeups.arm(task, ctx);
 
       if (taskProcess.kind === "pty") {
         taskProcess.pty.onData((data) => recordPtyData(task, data));
@@ -270,6 +277,7 @@ export function registerBackgroundTaskTools(
         ...(environmentLine ? [environmentLine] : []),
         taskDetailLine("Command", params.command, "  "),
         taskDetailLine("PID", taskProcess.pid, "  "),
+        ...(wakeAgent ? [taskDetailLine("Wake agent", "on completion", "  ")] : []),
         taskDetailLine(
           "Mode",
           `${mode}${mode === "pty" ? ` (${cols}x${rows}; use /bg-attach ${id} for interactive control)` : ` (use /bg-attach ${id} to replay and follow output)`}`,
@@ -279,13 +287,14 @@ export function registerBackgroundTaskTools(
       return {
         content: [{
           type: "text",
-          text: `Background task started:\n${launchLines.join("\n")}\nReference it by ID or unique name. For finite completion, use bg_wait; it includes the latest pipe log line. Add bg_logs only for full or PTY output.`,
+          text: `Background task started:\n${launchLines.join("\n")}\nReference it by ID or unique name. ${wakeAgent ? "Completion will notify or wake the agent once unless already read. Use bg_wait if completion is required now." : "For finite completion, use bg_wait; it includes the latest pipe log line. Add bg_logs only for full or PTY output."}`,
         }],
         details: {
           id,
           name,
           command: params.command,
           pid: taskProcess.pid,
+          ...(wakeAgent ? { wakeAgent: true } : {}),
           mode,
           cols: mode === "pty" ? cols : undefined,
           rows: mode === "pty" ? rows : undefined,
@@ -300,6 +309,7 @@ export function registerBackgroundTaskTools(
       if (typeof args.name === "string" && args.name) parts.push(theme.fg("accent", args.name));
       if (typeof args.command === "string" && args.command) parts.push(theme.fg("muted", `$ ${args.command}`));
       if (args.pty) parts.push(theme.fg("dim", "[pty]"));
+      if (args.wakeAgent === true) parts.push(theme.fg("dim", "[wake]"));
       text.setText(parts.join(" "));
       return text;
     },

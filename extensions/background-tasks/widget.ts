@@ -66,7 +66,7 @@ export async function discardExpiredFinishedTasks(
   );
   const clearedRetention: string[] = [];
   for (const task of tasks.values()) {
-    if (!task.retainForNextAgentTurn || protect(task)) continue;
+    if (!task.retainForNextAgentTurn) continue;
     task.retainForNextAgentTurn = false;
     if (isFinalTaskStatus(task.status)) clearedRetention.push(task.id);
   }

@@ -4,7 +4,6 @@ import {
   normalizeBackgroundTasksConfig,
   saveBackgroundTasksConfig,
 } from "./config.ts";
-import { CompletionNotifications } from "./notifications.ts";
 import { registerBackgroundTaskCommands } from "./commands.ts";
 import {
   ORDERED_TASK_TOOL_NAMES,
@@ -18,7 +17,6 @@ import {
   forceKillProcess,
   getTaskSnapshotAppender,
   isTaskControllable,
-  onTaskFinished,
   persistTaskReconciliation,
   registerOrderedToolCall,
   registerShellProvider,
@@ -37,6 +35,7 @@ import {
 } from "./runtime.ts";
 import { registerBackgroundTasksSettings } from "./settings.ts";
 import { registerBackgroundTaskTools } from "./tools.ts";
+import { supportsTaskWakeups, TaskWakeups } from "./wakeups.ts";
 import type {
   BackgroundTasksExtensionDependencies,
   PersistedTaskEvent,
@@ -64,16 +63,15 @@ export default function (
   setBackgroundTasksConfig(normalizeBackgroundTasksConfig(
     (dependencies.loadConfig ?? loadBackgroundTasksConfig)(),
   ));
-  const notifications = new CompletionNotifications(pi, getBackgroundTasksConfig().completionNotifications);
-  let unsubscribeFinished = onTaskFinished((task) => notifications.finished(task));
   const persistConfig = dependencies.saveConfig ?? saveBackgroundTasksConfig;
+  const wakeups = new TaskWakeups(pi);
+  const wakeSupported = supportsTaskWakeups();
 
   registerBackgroundTasksSettings(pi, {
     getConfig: getBackgroundTasksConfig,
     updateConfig: (next, ctx) => {
       const config = normalizeBackgroundTasksConfig(next);
       setBackgroundTasksConfig(config);
-      notifications.setEnabled(config.completionNotifications);
       try {
         persistConfig(config);
       } catch (error) {
@@ -102,9 +100,7 @@ export default function (
   pi.events.on("bg:register", registerShellProvider);
 
   pi.on("session_start", async (_event, ctx) => {
-    notifications.reset(true);
-    unsubscribeFinished();
-    unsubscribeFinished = onTaskFinished((task) => notifications.finished(task));
+    wakeups.reset();
     enableSnapshotPersistence();
     setTasksChangedHandler(updateWidget);
     clearOrderedToolCalls();
@@ -115,7 +111,7 @@ export default function (
   });
 
   pi.on("session_tree", async (_event, ctx) => {
-    notifications.reset(true);
+    wakeups.reset();
     setTasksChangedHandler(updateWidget);
     clearOrderedToolCalls();
     clearWidget();
@@ -143,25 +139,44 @@ export default function (
 
   pi.on("turn_end", async (event, ctx) => {
     clearOrderedToolCalls();
-    notifications.turnEnd(event, ctx);
+    if (wakeSupported) return wakeups.turnEnd(event, ctx);
   });
 
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (event, ctx) => {
     for (const task of runningTasks) task.retainForNextAgentTurn = true;
+    if (wakeSupported) wakeups.settled(event.aborted, ctx);
   });
 
-  pi.on("before_agent_start", async () => {
+  if (wakeSupported) {
+    pi.on("input", (_event, ctx) => { wakeups.input(ctx); });
+    pi.on("agent_before_settle", (event, ctx) => wakeups.beforeSettle(event, ctx));
+    pi.on("session_compact", (event, ctx) => {
+      if (event.reason === "manual") wakeups.scheduleIdleCheck(ctx);
+    });
+    pi.on("session_compact_failed", (event, ctx) => {
+      if (event.reason === "manual") wakeups.scheduleIdleCheck(ctx);
+    });
+    // Cancel wake requests as soon as navigation is requested, not after
+    // potentially asynchronous branch summarization or session switching.
+    pi.on("session_before_tree", () => { wakeups.reset(); });
+    pi.on("session_before_switch", () => { wakeups.reset(); });
+    pi.on("session_before_fork", () => { wakeups.reset(); });
+  }
+
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (wakeSupported) wakeups.beginRun(ctx);
     await waitForSnapshotPersistence();
-    const reconciliation = await discardExpiredFinishedTasks((task) => notifications.protects(task));
+    const reconciliation = await discardExpiredFinishedTasks((task) => wakeups.protects(task));
     if (reconciliation.removed.length > 0 || reconciliation.clearedRetention.length > 0) {
       updateWidget();
       await persistTaskReconciliation(reconciliation.removed, reconciliation.clearedRetention);
     }
+    const message = wakeups.takeMessage();
+    if (message) return { message };
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    notifications.reset();
-    unsubscribeFinished();
+    wakeups.reset(false);
     clearOrderedToolCalls();
     await waitForSnapshotPersistence();
     if (getTaskSnapshotAppender() === snapshotAppender) setTaskSnapshotAppender(null);
@@ -203,6 +218,6 @@ export default function (
     setTasksChangedHandler(undefined);
   });
 
-  registerBackgroundTaskTools(pi, dependencies, notifications);
+  registerBackgroundTaskTools(pi, dependencies, wakeups);
   registerBackgroundTaskCommands(pi);
 }
