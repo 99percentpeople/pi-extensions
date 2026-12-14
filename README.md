@@ -179,10 +179,11 @@ one model response execute in source order, while independent task chains run
 in parallel. PTY support uses `node-pty`; systems without a compatible native
 binary may require a C/C++ toolchain.
 
-On Pi 1.5.0 and newer, all tasks report unread completions on the next
-normal model request. A task can start an extra turn only if `bg_start`
-sets `wakeAgent=true` and **Allow agent wake-up** is on in `/99settings`.
-Permission defaults to on and each task defaults to off.
+On Pi 1.5.0 and newer, all tasks can report completion while the current
+run continues. A task can start an extra turn only if `bg_start` sets
+`wakeAgent=true` and **Allow agent wake-up** is on in `/99settings`.
+Permission defaults to on and each task defaults to off. Pi never adds
+missed notifications to your next prompt.
 
 [Read the Background Tasks documentation →](extensions/background-tasks/README.md)
 

@@ -23,7 +23,7 @@ export function supportsTaskWakeups(version = VERSION): boolean {
 /** One-shot, session-local completion receipts. Never reconstructed from snapshots. */
 export class TaskWakeups {
   private readonly pending = new Map<string, BgTask>();
-  // Every unread completion is reported. Only this subset can start a turn.
+  // Only these completions may outlive the active run to start a new turn.
   private readonly wakeRequests = new Set<string>();
   private generation = 0;
   private active = true;
@@ -44,9 +44,9 @@ export class TaskWakeups {
   setWakeAllowed(allowed: boolean): void {
     this.allowed = allowed;
     if (!allowed) {
-      // Preserve unread results without waking for them if permission returns.
       this.wakeRequests.clear();
       this.clearTimer();
+      if (!this.runActive) this.discardNotifications();
     }
   }
 
@@ -72,8 +72,10 @@ export class TaskWakeups {
     this.ctx = ctx;
     task.onFinish = () => {
       if (!this.active || generation !== this.generation || tasks.get(task.id) !== task) return;
+      const canWake = wakeAgent && this.allowed && !this.paused && !this.inputPending;
+      if (!this.runActive && !canWake) return;
       this.pending.set(task.id, task);
-      if (wakeAgent && this.allowed) {
+      if (canWake) {
         this.wakeRequests.add(task.id);
         this.scheduleIdleCheck();
       }
@@ -99,27 +101,41 @@ export class TaskWakeups {
     return this.pending.get(task.id) === task;
   }
 
+  private discardNotifications(keepWakeRequests = false): void {
+    for (const [id, task] of this.pending) {
+      if (keepWakeRequests && this.wakeRequests.has(id)) continue;
+      // Keep the existing inspection window without attaching a message.
+      task.retainForNextAgentTurn = true;
+      this.pending.delete(id);
+    }
+    if (!keepWakeRequests) {
+      this.wakeRequests.clear();
+      this.clearTimer();
+    }
+  }
+
   /** A user prompt can be in async auth/input preflight before Pi reports busy. */
   input(ctx: ExtensionContext): void {
     if (!this.active || !ctx.isIdle()) return;
     this.inputPending = true;
     this.clearTimer();
+    if (!this.runActive) this.discardNotifications();
   }
 
   beginRun(ctx: ExtensionContext): void {
+    this.discardNotifications();
     this.ctx = ctx;
     this.runActive = true;
     this.inputPending = false;
     this.paused = false;
     this.lastTurnSucceeded = true;
-    this.clearTimer();
   }
 
   private queued(ctx: ExtensionContext): boolean {
     return ctx.hasPendingMessages() || ctx.signal?.aborted === true;
   }
 
-  takeMessage(startingRun = false) {
+  private takeMessage(startingRun = false) {
     if (!this.active || !this.pending.size) return;
     const unread = [...this.pending.values()].filter((task) =>
       tasks.get(task.id) === task && isFinalTaskStatus(task.status));
@@ -161,7 +177,10 @@ export class TaskWakeups {
     if (event.outcome !== "completed" || !this.lastTurnSucceeded
       || this.queued(ctx) || event.context?.pendingMessages?.length
       || !Array.isArray(event.entries)) return;
-    if (!event.continue && !this.wakeRequests.size) return;
+    if (!event.continue) {
+      if (!this.wakeRequests.size) return;
+      this.discardNotifications(true);
+    }
     const message = this.takeMessage();
     if (message) return {
       entries: [...event.entries, { type: "custom_message" as const, ...message }],
@@ -172,9 +191,9 @@ export class TaskWakeups {
   settled(aborted: boolean, ctx: ExtensionContext): void {
     this.ctx = ctx;
     this.runActive = false;
-    // Escape or a failed run must not immediately start it again. A new
-    // explicit run can consume pending receipts and re-enable wakeups.
+    // Escape or a failed run also cancels any requested wake.
     this.paused = aborted || !this.lastTurnSucceeded;
+    this.discardNotifications(!this.paused && !this.inputPending);
     if (!this.paused) this.scheduleIdleCheck();
   }
 
@@ -195,9 +214,10 @@ export class TaskWakeups {
         // compaction. Recheck only while a receipt is pending and no run
         // boundary can deliver it; never poll a running background process.
         if (Date.now() < this.retryUntil) this.schedule(IDLE_RECHECK_MS);
+        else this.discardNotifications();
         return;
       }
-      if (!ctx.model) return;
+      if (!ctx.model) return this.discardNotifications();
       const message = this.takeMessage(true);
       if (message) {
         // Claim the batch before dispatch so a reentrant callback cannot

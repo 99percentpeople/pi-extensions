@@ -1165,6 +1165,7 @@ test("named shell providers use priority and fall through across environment tra
 
 test("background task names are unique among retained tasks", async () => {
   const { tools, lifecycle, children, ctx } = createHarness();
+  await lifecycle.get("before_agent_start")?.({}, ctx);
   const bgStart = tools.get("bg_start");
   assert.ok(bgStart);
 
@@ -2004,6 +2005,7 @@ test("background task widget renders live state without re-registering every tic
 
   const widgetCtx = { ...ctx, hasUI: true } as ExtensionContext;
   await lifecycle.get("session_start")?.({}, widgetCtx);
+  await lifecycle.get("before_agent_start")?.({}, widgetCtx);
   const ptyStarted = await bgStart.execute(
     "widget-pty-pro",
     { name: "pi-debate-pro", command: "fake pro", pty: true, cols: 100, rows: 25 },
@@ -2311,7 +2313,8 @@ test("tasks finishing while the agent is idle survive the next inspection turn",
   await new Promise<void>((resolve) => setImmediate(resolve));
 
   const idleNotice = await lifecycle.get("before_agent_start")?.({}, ctx);
-  assert.deepEqual(idleNotice.message.details.taskIds, [idleId]);
+  assert.equal(idleNotice, undefined);
+  assert.equal(await lifecycle.get("turn_end")?.(wakeTurn(), ctx), undefined);
   const inspectionList = await bgStatus.execute("idle-inspection-list", {}, undefined, undefined, ctx);
   assert.equal(inspectionList.details.tasks.length, 2);
   assert.equal(
@@ -2353,6 +2356,7 @@ test("background task widget uses serializable lines in RPC mode", async () => {
 
   const rpcCtx = { ...ctx, hasUI: true, mode: "rpc" } as ExtensionContext;
   await lifecycle.get("session_start")?.({}, rpcCtx);
+  await lifecycle.get("before_agent_start")?.({}, rpcCtx);
   const originalDateNow = Date.now;
   const startedAt = originalDateNow();
   try {
@@ -3251,7 +3255,7 @@ test("only opted-in tasks wake an idle agent, batching finishes exactly once", a
     t.mock.timers.tick(100);
     assert.equal(h.messages.length, 1);
     assert.deepEqual(h.messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
-    assert.deepEqual(h.messages[0].message.details, { taskIds: [quiet.details.id, first.details.id, second.details.id] });
+    assert.deepEqual(h.messages[0].message.details, { taskIds: [first.details.id, second.details.id] });
     assert.match(h.messages[0].message.content, /"second".*failed, exit=2/);
     h.children[1].emit("exit", 0, null);
     t.mock.timers.tick(1000);
@@ -3312,17 +3316,21 @@ test("busy completions append to the next tool continuation without forcing an e
   }
 });
 
-test("final boundary requests one continuation for an unread completion", async () => {
+test("only opted-in completions are reported when the final boundary forces a continuation", async () => {
   const h = createHarness();
   try {
     await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
-    await h.tools.get("bg_start")!.execute("start", { name: "compile", command: "build", wakeAgent: true }, undefined, undefined, h.ctx);
+    const start = h.tools.get("bg_start")!;
+    await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
+    const compile = await start.execute("start", { name: "compile", command: "build", wakeAgent: true }, undefined, undefined, h.ctx);
     h.children[0].finish(0, null);
+    h.children[1].finish(0, null);
     const event = wakeTurn("stop", []);
     assert.equal(await h.lifecycle.get("turn_end")?.(event, h.ctx), undefined);
     const result = await h.lifecycle.get("agent_before_settle")?.(event, h.ctx);
     assert.equal(result.continue, true);
     assert.equal(result.entries[0].type, "custom_message");
+    assert.deepEqual(result.entries[0].details.taskIds, [compile.details.id]);
     assert.equal(await h.lifecycle.get("agent_before_settle")?.(event, h.ctx), undefined);
   } finally { await h.cleanup(); }
 });
@@ -3337,7 +3345,8 @@ test("input preflight and Escape take precedence over an armed idle wake", async
     t.mock.timers.tick(100);
     assert.equal(h.messages.length, 0);
     const first = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
-    assert.match(first.message.content, /"first"/);
+    assert.equal(first, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
     await h.tools.get("bg_start")!.execute("second", { name: "second", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
     await h.lifecycle.get("turn_end")?.(wakeTurn("aborted", []), h.ctx);
     await h.lifecycle.get("agent_settled")?.({ aborted: true }, h.ctx);
@@ -3345,7 +3354,8 @@ test("input preflight and Escape take precedence over an armed idle wake", async
     t.mock.timers.tick(1000);
     assert.equal(h.messages.length, 0, "Escape must not automatically restart the agent");
     const resumed = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
-    assert.match(resumed.message.content, /"second"/);
+    assert.equal(resumed, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
   } finally {
     t.mock.timers.reset();
     await h.cleanup();
@@ -3366,6 +3376,32 @@ test("session navigation cancels armed and pending wakeups, including restored s
     assert.equal(h.messages.length, 0);
     await h.lifecycle.get("session_tree")?.({}, h.ctx);
     assert.equal(await h.lifecycle.get("before_agent_start")?.({}, h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("a timed-out wake is never bundled with a later wake or user prompt", async (t) => {
+  const h = createHarness();
+  try {
+    const start = h.tools.get("bg_start")!;
+    const launch = (name: string) => start.execute(name, { name, command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    await launch("expired");
+    const next = await launch("next");
+    h.ctx.isIdle = () => false;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    h.children[0].finish(0, null);
+    t.mock.timers.tick(61_000);
+    h.ctx.isIdle = () => true;
+    await h.lifecycle.get("session_compact")?.({ reason: "manual" }, h.ctx);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 0);
+    h.children[1].finish(0, null);
+    t.mock.timers.tick(100);
+    assert.deepEqual(h.messages.map(({ message }) => message.details), [{ taskIds: [next.details.id] }]);
+    assert.equal(await h.lifecycle.get("before_agent_start")?.({}, h.ctx), undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
   } finally {
     t.mock.timers.reset();
     await h.cleanup();
@@ -3614,7 +3650,7 @@ test("Pi host: automatic retry delivers a pending wake once without another user
   } finally { await h.close(); }
 });
 
-test("Pi host: abort suppresses idle wake until the next explicit prompt", async () => {
+test("Pi host: abort cancels the idle wake without replay on the next prompt", async () => {
   const h = await createWakeHost();
   try {
     let waiting = false;
@@ -3636,12 +3672,12 @@ test("Pi host: abort suppresses idle wake until the next explicit prompt", async
     assert.equal(h.receipts().length, 0);
     h.faux.setResponses([
       (context) => {
-        assert.ok(context.messages.some((message) => JSON.stringify(message).includes("failed, exit=2")));
+        assert.ok(!context.messages.some((message) => JSON.stringify(message).includes("failed, exit=2")));
         return fauxAssistantMessage("Resumed.");
       },
     ]);
     await h.session.prompt("Resume work.");
-    assert.equal(h.receipts().length, 1);
+    assert.equal(h.receipts().length, 0);
     assert.equal(h.faux.state.callCount, 3);
   } finally { await h.close(); }
 });
@@ -3669,7 +3705,7 @@ test("Pi host: completion during manual compaction waits for idle and wakes once
   } finally { await h.close(); }
 });
 
-test("disabling wake-ups cancels pending and running wake requests without losing notifications", async (t) => {
+test("disabling wake-ups cancels pending and running wake requests without replay", async (t) => {
   const h = createHarness();
   try {
     const registry = (globalThis as any)[Symbol.for("@99percentpeople/pi-shared-settings/registry-v1")];
@@ -3679,8 +3715,8 @@ test("disabling wake-ups cancels pending and running wake requests without losin
     const launch = (name: string) => h.tools.get("bg_start")!.execute(
       name, { name, command: "build", wakeAgent: true }, undefined, undefined, h.ctx,
     );
-    const first = await launch("pending");
-    const second = await launch("running");
+    await launch("pending");
+    await launch("running");
     t.mock.timers.enable({ apis: ["setTimeout"] });
     h.children[0].finish(0, null);
     section.onChange("allowAgentWake", "Off", h.ctx);
@@ -3697,7 +3733,8 @@ test("disabling wake-ups cancels pending and running wake requests without losin
     t.mock.timers.tick(200);
     assert.equal(h.messages.length, 0, "re-enabling must not wake for past results");
     const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
-    assert.deepEqual(notice.message.details.taskIds, [first.details.id, second.details.id, third.details.id]);
+    assert.equal(notice, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
     await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
     const next = await launch("enabled");
     h.children[3].finish(0, null);
@@ -3709,11 +3746,12 @@ test("disabling wake-ups cancels pending and running wake requests without losin
   }
 });
 
-test("reading the only requested wake leaves ordinary notifications pending without waking", async (t) => {
+test("reading the only requested wake lets ordinary notifications expire at settlement", async (t) => {
   const h = createHarness();
   try {
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
     const start = h.tools.get("bg_start")!;
-    const plain = await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
+    await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
     await start.execute("wake", { name: "wake", command: "test", wakeAgent: true }, undefined, undefined, h.ctx);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     h.children[0].finish(0, null);
@@ -3722,8 +3760,10 @@ test("reading the only requested wake leaves ordinary notifications pending with
     t.mock.timers.tick(200);
     assert.equal(h.messages.length, 0);
     assert.equal(await h.lifecycle.get("agent_before_settle")?.(wakeTurn("stop", []), h.ctx), undefined);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
     const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
-    assert.deepEqual(notice.message.details.taskIds, [plain.details.id]);
+    assert.equal(notice, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
   } finally {
     t.mock.timers.reset();
     await h.cleanup();
@@ -3731,7 +3771,7 @@ test("reading the only requested wake leaves ordinary notifications pending with
 });
 
 for (const wakeAgent of [false, true]) {
-  test(`Pi host: wakeAgent=${wakeAgent} with permission=${!wakeAgent} waits for a normal prompt`, async () => {
+  test(`Pi host: wakeAgent=${wakeAgent} with permission=${!wakeAgent} keeps logs without replay`, async () => {
     const h = await createWakeHost(undefined, { allowAgentWake: !wakeAgent });
     try {
       h.faux.setResponses([
@@ -3749,14 +3789,14 @@ for (const wakeAgent of [false, true]) {
       assert.equal(h.receipts().length, 0);
       h.faux.setResponses([
         (context) => {
-          assert.ok(context.messages.some((message) => JSON.stringify(message).includes("failed, exit=1")));
+          assert.ok(!context.messages.some((message) => JSON.stringify(message).includes("failed, exit=1")));
           return fauxAssistantMessage(fauxToolCall("bg_logs", { id: "build" }), { stopReason: "toolUse" });
         },
         fauxAssistantMessage("Inspected."),
       ]);
       await h.session.prompt("What happened?");
       assert.equal(h.faux.state.callCount, 4);
-      assert.equal(h.receipts().length, 1);
+      assert.equal(h.receipts().length, 0);
       assert.ok(h.session.messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("build output")));
     } finally { await h.close(); }
   });

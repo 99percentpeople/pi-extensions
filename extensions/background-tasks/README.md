@@ -120,9 +120,10 @@ an attached console without stopping its task.
 
 ### Completion notifications and wake-ups
 
-On Pi 1.5.0 and newer, **all background tasks report unread completions**
-on the next normal model request. Pi batches results and keeps the logs
-available for inspection. Reading a final result through a background tool,
+On Pi 1.5.0 and newer, **all background tasks can report completion during
+the current run**. If Pi makes another model request as part of that run,
+it includes unread results together. Missed notifications expire and never
+appear on a later prompt. Reading a final result through a background tool,
 including a `bg_status` list or a nested call, cancels that notification.
 Success, failure and termination all count. A lost SSH connection alone
 does not.
@@ -141,12 +142,13 @@ permission to start that extra turn. It defaults to **On**. Each task's
 
 | Allow agent wake-up | Task's `wakeAgent` | When Pi has no further work |
 | --- | --- | --- |
-| On | `true` | Pi resumes once for unread results. |
-| On | `false` or omitted | Results wait for the next normal request. |
-| Off | Any value | Results wait for the next normal request. |
+| On | `true` | Pi resumes once for tasks that requested a wake-up. |
+| On | `false` or omitted | No wake-up or later notification. |
+| Off | Any value | No wake-up or later notification. |
 
-Turning permission off cancels queued wake-ups immediately. Unread results
-stay available. Turning it back on only permits future completions to wake Pi.
+Turning permission off cancels queued wake-ups immediately. Turning it back
+on only permits future completions to wake Pi. You can still inspect retained
+results with `bg_status` or `bg_logs`.
 
 User input takes priority. Escape or a failed run pauses automatic wake-ups
 until the next explicit run. Switching sessions or branches, reloading and
@@ -291,9 +293,9 @@ runs and remains available to the background tools. Reloading or shutting down
 the session terminates running tasks.
 
 When a task finishes during a run, Pi normally keeps its status and output
-until the start of the next run. When it finishes while Pi is idle, its
-results remain available throughout the next run. For any unread completion,
-Pi keeps the results through the run that receives the notification.
+until the start of the next run. If the task finishes while Pi is idle or
+its notification expires unread at the end of the run, the result remains
+available for manual inspection throughout the next run.
 
 Once removed, the old task ID is no longer available through attach, status,
 logs, or wait operations. Task names must be unique (case-insensitively) among

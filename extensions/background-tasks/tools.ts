@@ -99,7 +99,7 @@ export function registerBackgroundTaskTools(
       "Give each bg_start task a unique name; names are compared case-insensitively across all currently retained tasks.",
       "Use the Environment returned by bg_start and later bg_* results as the task's immutable launch location; an SSH task stays on that target and cwd even if the active workspace changes.",
       "Set bg_start pty=true only for terminal-aware or interactive TUI programs; keep the default pipe mode for ordinary builds and servers.",
-      "All bg_start tasks report unread completions on the next normal request. Set wakeAgent=true only when a finite task should resume an idle session and the user allows it. Reading a final result through a bg_* tool cancels its notification. Leave wakeAgent off for servers, watchers and tasks you will wait on immediately. Never schedule repeated wake-ups to keep the agent running.",
+      "All bg_start tasks can report unread completions while the current run continues. Missed notifications are never replayed on a later prompt. Set wakeAgent=true only when a finite task should resume an idle session and the user allows it. Reading a final result through a bg_* tool cancels its notification. Leave wakeAgent off for servers, watchers and tasks you will wait on immediately. Never schedule repeated wake-ups to keep the agent running.",
       "For tasks that need immediate inspection or waiting, compose complete bg_* workflows in one assistant response. Every bg_* id accepts a task ID or unique name, and same-task calls execute strictly in source order, not in parallel. For example, emit bg_start(name=\"tests\") → bg_wait(id=\"tests\") → bg_logs(id=\"tests\") together; for an existing task, emit bg_wait → bg_logs together. Different tasks execute in parallel, and bg_status without id is independent.",
       "A running bg_start task survives ordinary agent runs but session reload or shutdown terminates it. A task finishing during a run is normally retained through that run; a task that was still running when the agent settled and then finishes while idle is normally retained through the next run.",
       "Use bg_wait only for finite bg_start tasks whose completion is needed. bg_wait includes the latest pipe log line when available; place bg_logs immediately after bg_wait only when full or multiline pipe output or PTY terminal output is needed. Do not poll either tool.",
@@ -109,7 +109,7 @@ export function registerBackgroundTaskTools(
       command: Type.String({ description: "The shell command to run" }),
       cwd: Type.Optional(Type.String({ description: "Working directory (defaults to current)" })),
       pty: Type.Optional(Type.Boolean({ description: "Run in a pseudoterminal for interactive/TUI programs (default: false)" })),
-      wakeAgent: Type.Optional(Type.Boolean({ description: "Request an extra turn on completion if the user allows it. Defaults to false. Normal completion notifications are automatic on Pi 1.5.0 or newer." })),
+      wakeAgent: Type.Optional(Type.Boolean({ description: "Request an extra turn on completion if the user allows it. Defaults to false. On Pi 1.5.0 or newer, all tasks can notify within the current run." })),
       cols: Type.Optional(Type.Number({ description: "Initial PTY columns (default: current terminal or 120)", minimum: 20, maximum: 500 })),
       rows: Type.Optional(Type.Number({ description: "Initial PTY rows (default: current terminal or 30)", minimum: 5, maximum: 200 })),
     }),
@@ -275,7 +275,7 @@ export function registerBackgroundTaskTools(
       const canWake = wakeAgent && wakeups.wakeAllowed;
       const completionHint = !supported ? "" : canWake
         ? "An unread completion can wake this session once. "
-        : "Unread results will be reported on the next normal turn. ";
+        : "Completion can be reported only if the current run continues. ";
       const launchLines = [
         taskDetailLine("ID", id, "  "),
         taskDetailLine("Name", name, "  "),

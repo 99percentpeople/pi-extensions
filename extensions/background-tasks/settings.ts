@@ -60,7 +60,7 @@ export function registerBackgroundTasksSettings(
       }, {
         id: "allowAgentWake",
         label: "Allow agent wake-up",
-        description: "Let tasks with wakeAgent=true start another turn. All tasks still report completion during normal turns.",
+        description: "Let tasks with wakeAgent=true start another turn. Missed notifications are never added to your next prompt.",
         currentValue: config.allowAgentWake ? "On" : "Off",
         values: ["On", "Off"],
       }];

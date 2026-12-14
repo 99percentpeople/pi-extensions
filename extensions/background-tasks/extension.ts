@@ -172,8 +172,6 @@ export default function (
       updateWidget();
       await persistTaskReconciliation(reconciliation.removed, reconciliation.clearedRetention);
     }
-    const message = wakeups.takeMessage();
-    if (message) return { message };
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
