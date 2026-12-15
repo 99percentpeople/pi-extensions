@@ -9,6 +9,7 @@ export type BackgroundOutputPreview = "off" | "failures" | "finished" | "all";
 export interface BackgroundTasksConfig {
   collapsedTaskLimit: number;
   outputPreview: BackgroundOutputPreview;
+  allowAgentWake: boolean;
 }
 
 export const BACKGROUND_TASKS_SETTINGS_NAMESPACE = "background-tasks";
@@ -19,6 +20,7 @@ export const BACKGROUND_COLLAPSED_TASK_LIMIT_PRESETS = [0, 1, 3, 5] as const;
 export const DEFAULT_BACKGROUND_TASKS_CONFIG: BackgroundTasksConfig = {
   collapsedTaskLimit: 0,
   outputPreview: "finished",
+  allowAgentWake: true,
 };
 
 function isCollapsedTaskLimit(value: unknown): value is number {
@@ -42,6 +44,7 @@ export function normalizeBackgroundTasksConfig(value: unknown): BackgroundTasksC
   const input = value as {
     collapsedTaskLimit?: unknown;
     outputPreview?: unknown;
+    allowAgentWake?: unknown;
   };
   return {
     collapsedTaskLimit: isCollapsedTaskLimit(input.collapsedTaskLimit)
@@ -50,6 +53,9 @@ export function normalizeBackgroundTasksConfig(value: unknown): BackgroundTasksC
     outputPreview: isOutputPreview(input.outputPreview)
       ? input.outputPreview
       : DEFAULT_BACKGROUND_TASKS_CONFIG.outputPreview,
+    allowAgentWake: typeof input.allowAgentWake === "boolean"
+      ? input.allowAgentWake
+      : DEFAULT_BACKGROUND_TASKS_CONFIG.allowAgentWake,
   };
 }
 

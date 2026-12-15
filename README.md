@@ -161,6 +161,12 @@ one model response execute in source order, while independent task chains run
 in parallel. PTY support uses `node-pty`; systems without a compatible native
 binary may require a C/C++ toolchain.
 
+On Pi 1.5.0 and newer, all tasks can report completion while the current
+run continues. A task can start an extra turn only if `bg_start` sets
+`wakeAgent=true` and **Allow agent wake-up** is on in `/99settings`.
+Permission defaults to on and each task defaults to off. Pi never adds
+missed notifications to your next prompt.
+
 [Read the Background Tasks documentation →](extensions/background-tasks/README.md)
 
 ### SSH Remote
@@ -293,7 +299,7 @@ Configurable extensions share one atomically written file:
 
 | Namespace | Main settings |
 | --- | --- |
-| `background-tasks` | Collapsed task count and output previews |
+| `background-tasks` | Collapsed task count, output previews and permission to wake the agent |
 | `codex-api` | Tool switches, Answer detail, Fast mode, usage monitoring, provider access, search, and image quality |
 | `cursor-effect` | Themes, custom loader/label effects, and runtime metrics |
 | `ssh-remote` | Transport, password behavior, and AI controls |
@@ -307,7 +313,8 @@ Configurable extensions share one atomically written file:
 {
   "background-tasks": {
     "collapsedTaskLimit": 0,
-    "outputPreview": "finished"
+    "outputPreview": "finished",
+    "allowAgentWake": true
   },
   "codex-api": {
     "searchEnabled": true,

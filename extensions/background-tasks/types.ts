@@ -126,6 +126,8 @@ export interface BgTask {
   done: AbortController;
   latestLog: LatestLog | null;
   retainForNextAgentTurn: boolean;
+  /** Live-only callback armed by bg_start; snapshots never restore it. */
+  onFinish?: () => void;
   stdoutPending: string;
   stderrPending: string;
   requestedStopSignal: BackgroundSignal | null;

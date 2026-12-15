@@ -18,9 +18,17 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import {
   initTheme,
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { supportsTaskWakeups } from "../extensions/background-tasks/wakeups.ts";
 import type { IPty } from "node-pty";
 import backgroundTasks, {
   BACKGROUND_COLLAPSED_TASK_LIMIT_PRESETS,
@@ -247,7 +255,7 @@ function createHarness(
 ) {
   const tools = new Map<string, RegisteredTool>();
   const commands = new Map<string, any>();
-  const lifecycle = new Map<string, (...args: any[]) => Promise<void> | void>();
+  const lifecycle = new Map<string, (...args: any[]) => any>();
   const eventBus = new EventEmitter();
   const messages: SentMessage[] = [];
   const children: FakeChildProcess[] = [];
@@ -264,7 +272,7 @@ function createHarness(
       on: (name: string, handler: (...args: any[]) => void) => eventBus.on(name, handler),
       emit: (name: string, payload: unknown) => eventBus.emit(name, payload),
     },
-    on: (name: string, handler: (...args: any[]) => Promise<void> | void) => lifecycle.set(name, handler),
+    on: (name: string, handler: (...args: any[]) => any) => lifecycle.set(name, handler),
     registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool),
     registerCommand: (name: string, command: any) => commands.set(name, command),
     appendEntry: (customType: string, data: unknown) => {
@@ -279,6 +287,9 @@ function createHarness(
     cwd: process.cwd(),
     hasUI: false,
     mode: "tui",
+    model: { id: "synthetic-model" },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
     isProjectTrusted: () => true,
     sessionManager: {
       getBranch: () => [...branch],
@@ -438,7 +449,7 @@ test("memory log store retains only its configured capacity", () => {
   assert.throws(() => new MemoryLogStore(0), /positive integer/);
 });
 
-test("background task settings normalize and persist widget display options", async () => {
+test("background task settings normalize and persist display and wake options", async () => {
   assert.deepEqual(BACKGROUND_COLLAPSED_TASK_LIMIT_PRESETS, [0, 1, 3, 5]);
   assert.deepEqual(OUTPUT_PREVIEW_LABELS, {
     off: "Off",
@@ -456,26 +467,30 @@ test("background task settings normalize and persist widget display options", as
   }), {
     collapsedTaskLimit: 3,
     outputPreview: "all",
+    allowAgentWake: true,
   });
   assert.deepEqual(normalizeBackgroundTasksConfig({
     collapsedTaskLimit: 11,
     outputPreview: "unknown",
+    allowAgentWake: "false",
   }), DEFAULT_BACKGROUND_TASKS_CONFIG);
 
   const directory = await mkdtemp(join(tmpdir(), "pi-background-settings-"));
   const path = join(directory, "99extensions.json");
   try {
     await writeFile(path, '{"unknown":{"keep":true}}\n', "utf8");
-    saveBackgroundTasksConfig({ collapsedTaskLimit: 1, outputPreview: "failures" }, path);
+    saveBackgroundTasksConfig({ collapsedTaskLimit: 1, outputPreview: "failures", allowAgentWake: false }, path);
     assert.deepEqual(loadBackgroundTasksConfig(path), {
       collapsedTaskLimit: 1,
       outputPreview: "failures",
+      allowAgentWake: false,
     });
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
       unknown: { keep: true },
       "background-tasks": {
         collapsedTaskLimit: 1,
         outputPreview: "failures",
+        allowAgentWake: false,
       },
     });
   } finally {
@@ -917,6 +932,7 @@ test("background task widget shows compact adapter environment labels", async ()
     widgets,
     ctx,
   } = createHarness({
+    ...DEFAULT_BACKGROUND_TASKS_CONFIG,
     collapsedTaskLimit: 1,
     outputPreview: "off",
   });
@@ -1149,6 +1165,7 @@ test("named shell providers use priority and fall through across environment tra
 
 test("background task names are unique among retained tasks", async () => {
   const { tools, lifecycle, children, ctx } = createHarness();
+  await lifecycle.get("before_agent_start")?.({}, ctx);
   const bgStart = tools.get("bg_start");
   assert.ok(bgStart);
 
@@ -1187,6 +1204,8 @@ test("background task names are unique among retained tasks", async () => {
   );
   assert.equal(children.length, 1, "a retained finished task should continue reserving its name");
 
+  const completion = await lifecycle.get("turn_end")?.(wakeTurn(), ctx);
+  assert.deepEqual(completion.entries[0].details.taskIds, [first.details.id]);
   await lifecycle.get("before_agent_start")?.({}, ctx);
   const reused = await bgStart.execute(
     "unique-name-reused",
@@ -1463,6 +1482,8 @@ test("background task tools return latest pipe summaries while keeping full outp
     assert.match(tool.parameters.properties?.id?.description ?? "", /Task ID or unique name/i);
   }
   assert.equal(bgStart.parameters.properties?.wait, undefined);
+  assert.match(bgStart.parameters.properties?.wakeAgent?.description ?? "", /defaults to false/i);
+  assert.match(bgStart.promptGuidelines?.join("\n") ?? "", /wakeAgent=true.*idle/);
   assert.equal(bgWait.parameters.properties?.timeout.minimum, 1);
   assert.equal(bgWait.parameters.properties?.timeout.maximum, 3600);
   assert.equal(bgWait.parameters.properties?.terminal_snapshot, undefined);
@@ -1984,6 +2005,7 @@ test("background task widget renders live state without re-registering every tic
 
   const widgetCtx = { ...ctx, hasUI: true } as ExtensionContext;
   await lifecycle.get("session_start")?.({}, widgetCtx);
+  await lifecycle.get("before_agent_start")?.({}, widgetCtx);
   const ptyStarted = await bgStart.execute(
     "widget-pty-pro",
     { name: "pi-debate-pro", command: "fake pro", pty: true, cols: 100, rows: 25 },
@@ -2051,6 +2073,8 @@ test("background task widget renders live state without re-registering every tic
   assert.match(mixedLines[2], /^└─ ◐ pi-build \([a-z0-9]+\) \d+s stdout:2 stderr:1$/);
   assert.doesNotMatch(mixedLines.join("\n"), /PTY FINAL|\[terminal\]/);
 
+  const notification = await lifecycle.get("turn_end")?.(wakeTurn(), widgetCtx);
+  assert.match(notification.entries[0].content, /pi-debate-pro/);
   await lifecycle.get("before_agent_start")?.({}, widgetCtx);
   const nextTurnLines = component.render(200).map((line: string) =>
     stripVTControlCharacters(line).trimEnd()
@@ -2207,6 +2231,7 @@ test("background task widget hides entries until expanded and preserves task ord
 
 test("background task settings control collapsed rows and running output previews", async () => {
   const { tools, lifecycle, children, widgets, ctx, setToolsExpanded } = createHarness({
+    ...DEFAULT_BACKGROUND_TASKS_CONFIG,
     collapsedTaskLimit: 1,
     outputPreview: "all",
   });
@@ -2287,7 +2312,9 @@ test("tasks finishing while the agent is idle survive the next inspection turn",
   children[0].finish(0, null);
   await new Promise<void>((resolve) => setImmediate(resolve));
 
-  await lifecycle.get("before_agent_start")?.({}, ctx);
+  const idleNotice = await lifecycle.get("before_agent_start")?.({}, ctx);
+  assert.equal(idleNotice, undefined);
+  assert.equal(await lifecycle.get("turn_end")?.(wakeTurn(), ctx), undefined);
   const inspectionList = await bgStatus.execute("idle-inspection-list", {}, undefined, undefined, ctx);
   assert.equal(inspectionList.details.tasks.length, 2);
   assert.equal(
@@ -2311,6 +2338,8 @@ test("tasks finishing while the agent is idle survive the next inspection turn",
   children[1].stdout.write("FINISHED DURING INSPECTION TURN\n");
   children[1].finish(0, null);
   await new Promise<void>((resolve) => setImmediate(resolve));
+  const activeNotice = await lifecycle.get("turn_end")?.(wakeTurn(), ctx);
+  assert.deepEqual(activeNotice.entries[0].details.taskIds, [activeId]);
   await lifecycle.get("agent_settled")?.({}, ctx);
 
   await lifecycle.get("before_agent_start")?.({}, ctx);
@@ -2327,6 +2356,7 @@ test("background task widget uses serializable lines in RPC mode", async () => {
 
   const rpcCtx = { ...ctx, hasUI: true, mode: "rpc" } as ExtensionContext;
   await lifecycle.get("session_start")?.({}, rpcCtx);
+  await lifecycle.get("before_agent_start")?.({}, rpcCtx);
   const originalDateNow = Date.now;
   const startedAt = originalDateNow();
   try {
@@ -2363,6 +2393,8 @@ test("background task widget uses serializable lines in RPC mode", async () => {
   assert.doesNotMatch(finishedWidget[0], /0 running/);
   assert.match(finishedWidget[1], /^└─ × rpc-build \([a-z0-9]+\) failed \d+s exit=2$/);
   assert.equal(finishedWidget[2], "   └─ [stderr] RPC FINAL ERROR");
+  const notification = await lifecycle.get("turn_end")?.(wakeTurn(), rpcCtx);
+  assert.match(notification.entries[0].content, /rpc-build/);
   await lifecycle.get("before_agent_start")?.({}, rpcCtx);
   assert.equal(widgets.has("bg-tasks-widget"), false);
   await lifecycle.get("session_shutdown")?.({}, rpcCtx);
@@ -3184,3 +3216,588 @@ test("PTY tasks preserve terminal state and use terminal input semantics", async
 
   await lifecycle.get("session_shutdown")?.({}, ctx);
 });
+
+function wakeTurn(stopReason = "toolUse", toolResults: unknown[] = [{}]) {
+  return {
+    outcome: stopReason === "aborted" ? "aborted" : stopReason === "error" ? "error" : "completed",
+    message: { role: "assistant", stopReason },
+    entries: [] as unknown[],
+    continue: false,
+    toolResults,
+    context: { pendingMessages: [] },
+  };
+}
+
+test("per-task wakeups require a supported Pi host", () => {
+  assert.equal(supportsTaskWakeups("0.83.0"), false);
+  assert.equal(supportsTaskWakeups("1.4.9"), false);
+  assert.equal(supportsTaskWakeups("1.5.0"), true);
+  assert.equal(supportsTaskWakeups("1.7.1"), true);
+  assert.equal(supportsTaskWakeups("2.0.0"), true);
+});
+
+test("only opted-in tasks wake an idle agent, batching finishes exactly once", async (t) => {
+  const h = createHarness();
+  try {
+    const start = h.tools.get("bg_start")!;
+    const quiet = await start.execute("quiet", { name: "quiet", command: "work", wakeAgent: false }, undefined, undefined, h.ctx);
+    const first = await start.execute("first", { name: "first", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    const second = await start.execute("second", { name: "second", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    assert.equal(quiet.details.wakeAgent, undefined);
+    assert.equal(first.details.wakeAgent, true);
+    assert.match(first.content[0].text, /Wake agent:\s+on completion/);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 0);
+    h.children[1].finish(0, null);
+    h.children[2].finish(2, null);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 1);
+    assert.deepEqual(h.messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
+    assert.deepEqual(h.messages[0].message.details, { taskIds: [first.details.id, second.details.id] });
+    assert.match(h.messages[0].message.content, /"second".*failed, exit=2/);
+    h.children[1].emit("exit", 0, null);
+    t.mock.timers.tick(1000);
+    assert.equal(h.messages.length, 1);
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    const result = await h.tools.get("bg_status")!.execute("read", { id: first.details.id }, undefined, undefined, h.ctx);
+    assert.equal(result.details.status, "completed", "wake must preserve task output through the new run");
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+for (const reader of ["bg_wait", "bg_status", "bg_logs", "bg_kill", "bg_send", "list"]) {
+  test(`terminal ${reader} result cancels the one-shot wake`, async (t) => {
+    const h = createHarness();
+    try {
+      await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+      const start = await h.tools.get("bg_start")!.execute("start", { name: "tests", command: "test", wakeAgent: true }, undefined, undefined, h.ctx);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      h.children[0].finish(0, null);
+      const tool = h.tools.get(reader === "list" ? "bg_status" : reader)!;
+      const args = reader === "list" ? {} : reader === "bg_send" ? { id: start.details.id, input: "x" } : { id: start.details.id };
+      const result = await tool.execute("read", args, undefined, undefined, h.ctx);
+      assert.equal(reader === "list" ? result.details.tasks[0].status : result.details.status, "completed");
+      assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+      assert.equal(await h.lifecycle.get("agent_before_settle")?.(wakeTurn("stop", []), h.ctx), undefined);
+      await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+      t.mock.timers.tick(100);
+      assert.equal(h.messages.length, 0);
+    } finally {
+      t.mock.timers.reset();
+      await h.cleanup();
+    }
+  });
+}
+
+test("busy completions append to the next tool continuation without forcing an extra call", async (t) => {
+  const h = createHarness();
+  try {
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    const start = await h.tools.get("bg_start")!.execute("start", { name: "compile", command: "build", wakeAgent: true }, undefined, undefined, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(1, null);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 0);
+    const otherDraft = { type: "custom", customType: "other-extension" };
+    const event = { ...wakeTurn(), entries: [otherDraft] };
+    const result = await h.lifecycle.get("turn_end")?.(event, h.ctx);
+    assert.equal(result.entries[0], otherDraft);
+    assert.equal(result.entries[1].type, "custom_message");
+    assert.deepEqual(result.entries[1].details.taskIds, [start.details.id]);
+    assert.equal(result.continue, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("only opted-in completions are reported when the final boundary forces a continuation", async () => {
+  const h = createHarness();
+  try {
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    const start = h.tools.get("bg_start")!;
+    await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
+    const compile = await start.execute("start", { name: "compile", command: "build", wakeAgent: true }, undefined, undefined, h.ctx);
+    h.children[0].finish(0, null);
+    h.children[1].finish(0, null);
+    const event = wakeTurn("stop", []);
+    assert.equal(await h.lifecycle.get("turn_end")?.(event, h.ctx), undefined);
+    const result = await h.lifecycle.get("agent_before_settle")?.(event, h.ctx);
+    assert.equal(result.continue, true);
+    assert.equal(result.entries[0].type, "custom_message");
+    assert.deepEqual(result.entries[0].details.taskIds, [compile.details.id]);
+    assert.equal(await h.lifecycle.get("agent_before_settle")?.(event, h.ctx), undefined);
+  } finally { await h.cleanup(); }
+});
+
+test("input preflight and Escape take precedence over an armed idle wake", async (t) => {
+  const h = createHarness();
+  try {
+    await h.tools.get("bg_start")!.execute("first", { name: "first", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    await h.lifecycle.get("input")?.({}, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 0);
+    const first = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.equal(first, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+    await h.tools.get("bg_start")!.execute("second", { name: "second", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    await h.lifecycle.get("turn_end")?.(wakeTurn("aborted", []), h.ctx);
+    await h.lifecycle.get("agent_settled")?.({ aborted: true }, h.ctx);
+    h.children[1].finish(1, null);
+    t.mock.timers.tick(1000);
+    assert.equal(h.messages.length, 0, "Escape must not automatically restart the agent");
+    const resumed = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.equal(resumed, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("session navigation cancels armed and pending wakeups, including restored snapshots", async (t) => {
+  const h = createHarness();
+  try {
+    const start = h.tools.get("bg_start")!;
+    await start.execute("pending", { name: "pending", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    await start.execute("running", { name: "running", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    await h.lifecycle.get("session_before_tree")?.({}, h.ctx);
+    h.children[1].finish(0, null);
+    t.mock.timers.tick(1000);
+    assert.equal(h.messages.length, 0);
+    await h.lifecycle.get("session_tree")?.({}, h.ctx);
+    assert.equal(await h.lifecycle.get("before_agent_start")?.({}, h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("a timed-out wake is never bundled with a later wake or user prompt", async (t) => {
+  const h = createHarness();
+  try {
+    const start = h.tools.get("bg_start")!;
+    const launch = (name: string) => start.execute(name, { name, command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    await launch("expired");
+    const next = await launch("next");
+    h.ctx.isIdle = () => false;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    h.children[0].finish(0, null);
+    t.mock.timers.tick(61_000);
+    h.ctx.isIdle = () => true;
+    await h.lifecycle.get("session_compact")?.({ reason: "manual" }, h.ctx);
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 0);
+    h.children[1].finish(0, null);
+    t.mock.timers.tick(100);
+    assert.deepEqual(h.messages.map(({ message }) => message.details), [{ taskIds: [next.details.id] }]);
+    assert.equal(await h.lifecycle.get("before_agent_start")?.({}, h.ctx), undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("pending wake waits until a non-agent busy operation releases idle", async (t) => {
+  const h = createHarness();
+  try {
+    h.ctx.isIdle = () => false;
+    await h.tools.get("bg_start")!.execute("start", { name: "compact", command: "work", wakeAgent: true }, undefined, undefined, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    h.children[0].finish(0, null);
+    t.mock.timers.tick(500);
+    assert.equal(h.messages.length, 0);
+    h.ctx.isIdle = () => true;
+    t.mock.timers.tick(100);
+    assert.equal(h.messages.length, 1);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+/** Exercise actual Pi 1.5 session boundaries with a local scripted provider. */
+async function createWakeHost(
+  extra?: (pi: ExtensionAPI, children: FakeChildProcess[]) => void,
+  { retry = false, allowAgentWake = true } = {},
+) {
+  const directory = await mkdtemp(join(tmpdir(), "pi-bg-wake-"));
+  const children: FakeChildProcess[] = [];
+  let ctx: ExtensionContext;
+  let shutdown: ((event: any, ctx: ExtensionContext) => unknown) | undefined;
+  const errors: string[] = [];
+  const faux = fauxProvider({ tokensPerSecond: Infinity });
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(directory, "auth.json"), modelsStorePath: join(directory, "models-store.json"), refreshOnCreate: false,
+  });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const settingsManager = SettingsManager.inMemory({
+    cacheWarming: "off", compaction: { enabled: false, keepRecentTokens: 1 },
+    retry: { enabled: retry, maxRetries: 2, baseDelayMs: 1 },
+  });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [(pi) => {
+      const sourcePi = {
+        ...pi,
+        on(name: any, handler: any) {
+          if (name === "session_shutdown") shutdown = handler;
+          return pi.on(name, handler);
+        },
+      } as ExtensionAPI;
+      backgroundTasks(sourcePi, {
+        loadConfig: () => ({ ...DEFAULT_BACKGROUND_TASKS_CONFIG, allowAgentWake }), saveConfig: () => {},
+        spawnProcess: () => {
+          const child = new FakeChildProcess(90_000_000 + children.length);
+          children.push(child);
+          return child as never;
+        },
+        killProcess: (pid, signal) => {
+          const child = children.find((candidate) => candidate.pid === Math.abs(pid));
+          if (!child) throw new Error("ESRCH");
+          child.finish(null, signal);
+        },
+        killWindowsProcessTree: async (pid, signal) => {
+          const child = children.find((candidate) => candidate.pid === pid);
+          if (child) child.finish(null, signal);
+        },
+        canSignalProcessGroup: true,
+      });
+      pi.on("session_start", (_event, context) => { ctx = context; });
+      extra?.(pi, children);
+    }],
+  });
+  try {
+    await loader.reload();
+    assert.deepEqual(loader.getExtensions().errors, []);
+    const manager = SessionManager.inMemory(directory);
+    const { session } = await createAgentSession({
+      cwd: directory, agentDir: directory, modelRuntime, model: faux.getModel(),
+      settingsManager, resourceLoader: loader, sessionManager: manager, noTools: "builtin",
+    });
+    await session.bindExtensions({ onError: (error) => errors.push(error.message) });
+    const receipts = () => manager.getBranch().filter((entry) =>
+      entry.type === "custom_message" && entry.customType === "background-tasks-completed");
+    return {
+      session, faux, children, receipts,
+      async close() {
+        try {
+          await session.abort();
+          await shutdown?.({}, ctx);
+          assert.deepEqual(errors, []);
+        } finally {
+          session.dispose();
+          await rm(directory, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+test("Pi host: an opted-in idle finish starts a real run once and preserves logs", async () => {
+  const h = await createWakeHost();
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("bg_start", { name: "silent", command: "work" }),
+        fauxToolCall("bg_start", { name: "tests", command: "work", wakeAgent: true }),
+      ], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Tasks started."),
+      (context) => {
+        assert.ok(context.messages.some((message) => JSON.stringify(message).includes("Background tasks finished")));
+        return fauxAssistantMessage(fauxToolCall("bg_logs", { id: "tests" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage("Inspected."),
+    ]);
+    await h.session.prompt("Start the tasks.");
+    assert.equal(h.faux.state.callCount, 2);
+    h.children[0].finish(0, null);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.faux.state.callCount, 2);
+    h.children[1].stdout.write("retained test output\n");
+    h.children[1].finish(0, null);
+    await waitForCondition(() => h.faux.state.callCount === 4 && h.session.isIdle, "the completion wake run to settle");
+    assert.equal(h.receipts().length, 1);
+    assert.ok(h.session.messages.some((message) => message.role === "toolResult" && JSON.stringify(message).includes("retained test output")));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.faux.state.callCount, 4);
+  } finally { await h.close(); }
+});
+
+test("Pi host: default tasks notify during normal tool continuation even when waking is disabled", async () => {
+  const h = await createWakeHost((pi, children) => {
+    pi.registerTool({
+      name: "finish_task", label: "Finish", description: "Finish a fake process", parameters: Type.Object({}),
+      async execute() {
+        children[0].finish(0, null);
+        return { content: [{ type: "text", text: "Other work done" }], details: {} };
+      },
+    });
+  }, { allowAgentWake: false });
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "tests", command: "work" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("finish_task", {}), { stopReason: "toolUse" }),
+      (context) => {
+        assert.ok(context.messages.some((message) => JSON.stringify(message).includes("Background tasks finished")));
+        return fauxAssistantMessage("Inspected.");
+      },
+    ]);
+    await h.session.prompt("Work concurrently.");
+    assert.equal(h.faux.state.callCount, 3);
+    assert.equal(h.receipts().length, 1);
+  } finally { await h.close(); }
+});
+
+test("Pi host: finish before final settlement triggers exactly one continuation", async () => {
+  const h = await createWakeHost();
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "tests", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      () => {
+        h.children[0].finish(0, null);
+        return fauxAssistantMessage("Started.");
+      },
+      (context) => {
+        assert.ok(context.messages.some((message) => JSON.stringify(message).includes("Background tasks finished")));
+        return fauxAssistantMessage("Inspected.");
+      },
+    ]);
+    await h.session.prompt("Run the test.");
+    assert.equal(h.faux.state.callCount, 3);
+    assert.equal(h.receipts().length, 1);
+  } finally { await h.close(); }
+});
+
+test("Pi host: a consumed bg_wait completion never causes an extra model request", async () => {
+  const h = await createWakeHost();
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "tests", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      () => {
+        h.children[0].finish(0, null);
+        return fauxAssistantMessage(fauxToolCall("bg_wait", { id: "tests" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage("Inspected."),
+    ]);
+    await h.session.prompt("Start and read tests.");
+    assert.equal(h.faux.state.callCount, 3);
+    assert.equal(h.receipts().length, 0);
+  } finally { await h.close(); }
+});
+
+test("queued input defers the wake and only unread tasks resume the agent", async () => {
+  const h = createHarness();
+  try {
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    for (const name of ["read", "unread"]) {
+      await h.tools.get("bg_start")!.execute(name, { name, command: "test", wakeAgent: true }, undefined, undefined, h.ctx);
+    }
+    h.children[0].finish(0, null);
+    h.children[1].finish(1, null);
+    h.ctx.hasPendingMessages = () => true;
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+    assert.equal(await h.lifecycle.get("agent_before_settle")?.(wakeTurn("stop", []), h.ctx), undefined);
+    h.ctx.hasPendingMessages = () => false;
+    await h.tools.get("bg_status")!.execute("inspect", { id: "read" }, undefined, undefined, h.ctx);
+    const result = await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx);
+    assert.match(result.entries[0].content, /"unread".*failed, exit=1/);
+    assert.doesNotMatch(result.entries[0].content, /"read"/);
+    assert.equal(h.messages.length, 0);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    const tasks = await h.tools.get("bg_status")!.execute("list", {}, undefined, undefined, h.ctx);
+    assert.deepEqual(tasks.details.tasks, [], "delivered notifications must not extend normal retention");
+  } finally { await h.cleanup(); }
+});
+
+test("Pi host: automatic retry delivers a pending wake once without another user prompt", async () => {
+  const h = await createWakeHost(undefined, { retry: true });
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "retry", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      () => {
+        h.children[0].finish(1, null);
+        return fauxAssistantMessage([], { stopReason: "error", errorMessage: "429 rate limit" });
+      },
+      () => {
+        assert.equal(h.receipts().length, 0);
+        return fauxAssistantMessage("Retry succeeded.");
+      },
+      (context) => {
+        assert.ok(context.messages.some((message) => JSON.stringify(message).includes("failed, exit=1")));
+        return fauxAssistantMessage("Inspected.");
+      },
+    ]);
+    await h.session.prompt("Start the task and retry if needed.");
+    assert.equal(h.faux.state.callCount, 4);
+    assert.equal(h.receipts().length, 1);
+    assert.equal(h.session.isIdle, true);
+  } finally { await h.close(); }
+});
+
+test("Pi host: abort cancels the idle wake without replay on the next prompt", async () => {
+  const h = await createWakeHost();
+  try {
+    let waiting = false;
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "cancel", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      async (_context, options) => {
+        waiting = true;
+        await new Promise<void>((resolve) => options?.signal?.addEventListener("abort", () => resolve(), { once: true }));
+        return fauxAssistantMessage([], { stopReason: "aborted" });
+      },
+    ]);
+    const run = h.session.prompt("Start work.");
+    await waitForCondition(() => waiting, "the second request to start");
+    await h.session.abort();
+    await run;
+    h.children[0].finish(2, null);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.faux.state.callCount, 2);
+    assert.equal(h.receipts().length, 0);
+    h.faux.setResponses([
+      (context) => {
+        assert.ok(!context.messages.some((message) => JSON.stringify(message).includes("failed, exit=2")));
+        return fauxAssistantMessage("Resumed.");
+      },
+    ]);
+    await h.session.prompt("Resume work.");
+    assert.equal(h.receipts().length, 0);
+    assert.equal(h.faux.state.callCount, 3);
+  } finally { await h.close(); }
+});
+
+test("Pi host: completion during manual compaction waits for idle and wakes once", async () => {
+  const h = await createWakeHost((pi, children) => {
+    pi.on("session_before_compact", async (_event, ctx) => {
+      children[0].finish(0, null);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(ctx.isIdle(), false);
+      assert.equal(h.receipts().length, 0);
+      return { cancel: true };
+    });
+  });
+  try {
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bg_start", { name: "check", command: "work", wakeAgent: true }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Started."),
+      fauxAssistantMessage("Inspected."),
+    ]);
+    await h.session.prompt("Start a background check.");
+    await assert.rejects(h.session.compact(), /Compaction cancelled/);
+    await waitForCondition(() => h.faux.state.callCount === 3 && h.session.isIdle, "completion after compaction");
+    assert.equal(h.receipts().length, 1);
+  } finally { await h.close(); }
+});
+
+test("disabling wake-ups cancels pending and running wake requests without replay", async (t) => {
+  const h = createHarness();
+  try {
+    const registry = (globalThis as any)[Symbol.for("@99percentpeople/pi-shared-settings/registry-v1")];
+    const section = registry.sections.get("background-tasks");
+    const setting = () => section.settings().find((item: { id: string }) => item.id === "allowAgentWake");
+    assert.equal(setting().currentValue, "On");
+    const launch = (name: string) => h.tools.get("bg_start")!.execute(
+      name, { name, command: "build", wakeAgent: true }, undefined, undefined, h.ctx,
+    );
+    await launch("pending");
+    await launch("running");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    section.onChange("allowAgentWake", "Off", h.ctx);
+    assert.equal(setting().currentValue, "Off");
+    const third = await launch("blocked");
+    assert.equal(third.details.allowAgentWake, false);
+    assert.match(third.content[0].text, /disabled in settings/);
+    h.children[1].finish(1, null);
+    h.children[2].finish(0, null);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0);
+    section.onChange("allowAgentWake", "On", h.ctx);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0, "re-enabling must not wake for past results");
+    const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.equal(notice, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    const next = await launch("enabled");
+    h.children[3].finish(0, null);
+    t.mock.timers.tick(200);
+    assert.deepEqual(h.messages.map(({ message }) => message.details), [{ taskIds: [next.details.id] }]);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+test("reading the only requested wake lets ordinary notifications expire at settlement", async (t) => {
+  const h = createHarness();
+  try {
+    await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    const start = h.tools.get("bg_start")!;
+    await start.execute("plain", { name: "plain", command: "test" }, undefined, undefined, h.ctx);
+    await start.execute("wake", { name: "wake", command: "test", wakeAgent: true }, undefined, undefined, h.ctx);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.children[0].finish(0, null);
+    h.children[1].finish(0, null);
+    await h.tools.get("bg_status")!.execute("read", { id: "wake" }, undefined, undefined, h.ctx);
+    t.mock.timers.tick(200);
+    assert.equal(h.messages.length, 0);
+    assert.equal(await h.lifecycle.get("agent_before_settle")?.(wakeTurn("stop", []), h.ctx), undefined);
+    await h.lifecycle.get("agent_settled")?.({ aborted: false }, h.ctx);
+    const notice = await h.lifecycle.get("before_agent_start")?.({}, h.ctx);
+    assert.equal(notice, undefined);
+    assert.equal(await h.lifecycle.get("turn_end")?.(wakeTurn(), h.ctx), undefined);
+  } finally {
+    t.mock.timers.reset();
+    await h.cleanup();
+  }
+});
+
+for (const wakeAgent of [false, true]) {
+  test(`Pi host: wakeAgent=${wakeAgent} with permission=${!wakeAgent} keeps logs without replay`, async () => {
+    const h = await createWakeHost(undefined, { allowAgentWake: !wakeAgent });
+    try {
+      h.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("bg_start", { name: "build", command: "work", wakeAgent }), { stopReason: "toolUse" }),
+        () => {
+          h.children[0].stdout.write("build output\n");
+          h.children[0].finish(1, null);
+          return fauxAssistantMessage("Started.");
+        },
+      ]);
+      await h.session.prompt("Run the build.");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(h.session.isIdle, true);
+      assert.equal(h.faux.state.callCount, 2);
+      assert.equal(h.receipts().length, 0);
+      h.faux.setResponses([
+        (context) => {
+          assert.ok(!context.messages.some((message) => JSON.stringify(message).includes("failed, exit=1")));
+          return fauxAssistantMessage(fauxToolCall("bg_logs", { id: "build" }), { stopReason: "toolUse" });
+        },
+        fauxAssistantMessage("Inspected."),
+      ]);
+      await h.session.prompt("What happened?");
+      assert.equal(h.faux.state.callCount, 4);
+      assert.equal(h.receipts().length, 0);
+      assert.ok(h.session.messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("build output")));
+    } finally { await h.close(); }
+  });
+}
