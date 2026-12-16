@@ -20,7 +20,7 @@ import {
   buildWindowsBackgroundSignalCommand,
 } from "./windows.ts";
 import {
-  buildOpenSshLaunch,
+  buildRemoteLaunch,
   controlErrorDetail,
   runControlProcess,
   runSignalControl,
@@ -90,7 +90,7 @@ export interface SshBackgroundResolverOptions {
   acquireControlLease?: () => SshBackgroundLease | undefined;
 }
 
-/** Create a bg:register shell resolver backed by the system OpenSSH client. */
+/** Create a bg:register shell resolver using the launch-time channel. */
 export function createSshBackgroundShellResolver(
   options: SshBackgroundResolverOptions,
 ): BackgroundShellResolver {
@@ -122,14 +122,15 @@ export function createSshBackgroundShellResolver(
           interactive,
         ),
         token,
+        !!options.ssh.rsh,
       );
 
     // Native Windows OpenSSH requires -n for pipe launches to avoid its stdio
     // deadlock. The control advertises that stdin is unavailable so bg_send
     // does not report a misleading successful write; PTY launches keep stdin.
-    const windowsClient = typeof options.ssh.executable === "string"
+    const windowsClient = !options.ssh.rsh && typeof options.ssh.executable === "string"
       && /(^|[\\/])ssh\.exe$/i.test(options.ssh.executable);
-    const launch = buildOpenSshLaunch(
+    const launch = buildRemoteLaunch(
       options.ssh,
       remoteCommand,
       interactive,
@@ -139,7 +140,7 @@ export function createSshBackgroundShellResolver(
     const spawnControl = options.spawnControl ?? spawn;
     const lease = options.acquireControlLease?.();
     const controlOptions: SshClientOptions[] = [];
-    if (options.ssh.multiplex === true && options.ssh.controlPath) {
+    if (!options.ssh.rsh && options.ssh.multiplex === true && options.ssh.controlPath) {
       controlOptions.push(options.ssh);
     }
     controlOptions.push({
@@ -175,7 +176,7 @@ export function createSshBackgroundShellResolver(
         ? buildWindowsBackgroundSignalCommand(token, signal, options.adapter.shell)
         : buildUnixBackgroundSignalCommand(token, signal);
       for (let index = 0; index < controlOptions.length; index++) {
-        const controlLaunch = buildOpenSshLaunch(
+        const controlLaunch = buildRemoteLaunch(
           controlOptions[index],
           controlCommand,
           false,
@@ -208,7 +209,7 @@ export function createSshBackgroundShellResolver(
         ? buildWindowsBackgroundProbeCommand(token, options.adapter.shell)
         : buildUnixBackgroundProbeCommand(token);
       for (let index = 0; index < controlOptions.length; index++) {
-        const controlLaunch = buildOpenSshLaunch(
+        const controlLaunch = buildRemoteLaunch(
           controlOptions[index],
           controlCommand,
           false,
@@ -260,9 +261,10 @@ export function createSshBackgroundShellResolver(
         runRemoteSignal(signal, controlOptions?.abortSignal),
       probe: (controlOptions) => probeRemote(controlOptions?.abortSignal),
       onTransportExit: async (event, controlOptions) => {
-        // OpenSSH propagates a remote command's normal exit code. Only a local
-        // signal or ssh's reserved 255 transport failure needs reconciliation.
-        if (event.signal === null && event.exitCode !== 255) {
+        // A generic launcher has no reserved failure code. Confirm abnormal
+        // exits against the task's record through its original pipe channel.
+        const normalExit = options.ssh.rsh ? event.exitCode === 0 : event.exitCode !== 255;
+        if (event.signal === null && normalExit) {
           return { state: "finished" };
         }
         const abortSignal = controlOptions?.abortSignal;
@@ -306,12 +308,12 @@ export function createSshBackgroundShellResolver(
       ...launch,
       control,
       // Background Tasks honors this launch cwd. It keeps the local
-      // OpenSSH process out of a remote-only path while the command itself
+      // launcher out of a remote-only path while the command itself
       // changes to the mapped remote directory.
       cwd: options.localCwd,
       // Captured immutably by background-tasks so later host/cwd switches do
       // not make an existing task look as if it moved with the Pi workspace.
-      taskEnvironment: `SSH ${options.ssh.target}:${remoteCwd}`,
+      taskEnvironment: `${options.ssh.rsh?.label ?? "SSH"} ${options.ssh.target}:${remoteCwd}`,
     };
   };
 }

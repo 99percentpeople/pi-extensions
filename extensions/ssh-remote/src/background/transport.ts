@@ -1,15 +1,11 @@
+import { buildRshLaunch } from "../transport/rsh.ts";
 import type { BackgroundSignal } from "./control.ts";
 import {
   buildSshArguments,
+  type RemoteProcessLaunch,
   type SpawnFunction,
   type SshClientOptions,
 } from "../transport/client.ts";
-
-export interface SshProcessLaunch {
-  file: string;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-}
 
 export interface SshControlProcessResult {
   exitCode: number | null;
@@ -41,13 +37,14 @@ export class SshSignalControlError extends Error {
   }
 }
 
-export function buildOpenSshLaunch(
+export function buildRemoteLaunch(
   options: SshClientOptions,
   command: string,
   allocatePty: boolean,
   redirectStdin: boolean,
   baseEnv: NodeJS.ProcessEnv,
-): SshProcessLaunch {
+): RemoteProcessLaunch {
+  if (options.rsh) return buildRshLaunch(options, command, allocatePty, { ...baseEnv });
   // Background launches deliberately do not inherit a foreground password.
   // They may reuse an authenticated ControlMaster, otherwise they require a
   // key or agent just like a manually started non-interactive ssh process.
@@ -63,7 +60,7 @@ export function buildOpenSshLaunch(
 }
 
 export function runControlProcess(
-  launch: SshProcessLaunch,
+  launch: RemoteProcessLaunch,
   label: string,
   cwd: string,
   spawnFn: SpawnFunction,
@@ -155,7 +152,7 @@ export function runControlProcess(
 }
 
 export async function runSignalControl(
-  launch: SshProcessLaunch,
+  launch: RemoteProcessLaunch,
   signal: BackgroundSignal,
   cwd: string,
   spawnFn: SpawnFunction,

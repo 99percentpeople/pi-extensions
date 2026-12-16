@@ -5,7 +5,7 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -77,6 +77,13 @@ import {
   SSH_ENVIRONMENT_EVENT,
   createSshRemoteExtension as createSshRemoteExtensionBase,
 } from "../extensions/ssh-remote/index.ts";
+import {
+  buildRshLaunch,
+  createRemoteShellChannel,
+  RshClient,
+} from "../extensions/ssh-remote/src/transport/rsh.ts";
+import { checkRemoteShellChannel } from "../extensions/ssh-remote/src/adapters/channel-check.ts";
+import { parseConnectArgs } from "../extensions/ssh-remote/src/connection-options.ts";
 import { Ssh2Client, Ssh2ConnectionError } from "../extensions/ssh-remote/src/transport/ssh2-client.ts";
 import {
   SshPasswordResolver,
@@ -390,6 +397,48 @@ test("SSH targets parse hosts, ports, and paths from one unified argument", () =
   assert.equal(shellQuote("a'b c"), "'a'\\''b c'");
   assert.equal(normalizeRemoteToolPath("@~/src/index.ts", "/home/deploy"), "/home/deploy/src/index.ts");
   assert.throws(() => normalizeRemoteToolPath("~other/file", "/home/deploy"), /~user/);
+});
+
+test("channel prefixes apply only to hosts and preserve the remote path", () => {
+  assert.deepEqual(parseSshTarget("lab-1/deploy@[2001:db8::10]:2201:~/work area"), {
+    channel: "lab-1", target: "deploy@2001:db8::10", port: 2201, requestedCwd: "~/work area",
+  });
+  assert.deepEqual(parseSshTarget("bridge/winbox:C:/work/project"), {
+    channel: "bridge", target: "winbox", requestedCwd: "C:/work/project",
+  });
+  assert.deepEqual(parseSshTarget("lab/Demo  Phone:~/work area"), {
+    channel: "lab", target: "Demo  Phone", requestedCwd: "~/work area",
+  });
+  assert.equal(parseSshTarget("devbox:~/work").channel, undefined);
+  assert.equal(parseSshTarget("winbox:C:/work").channel, undefined);
+  for (const target of [
+    "lab/", "/devbox", "lab/other/devbox", "lab/-x", "bad name/devbox",
+    "lab/ -x", "lab/ :/app", "lab/Demo\tPhone", "lab/Demo\u001bPhone", "lab/Demo\nPhone",
+  ]) {
+    assert.throws(() => parseSshTarget(target));
+  }
+});
+
+test("editor options accept long flags on either side of a target and preserve quoted paths", () => {
+  assert.deepEqual(parseConnectArgs("--ssh-shell zsh 'devbox:~/work --files' --ssh-transport=ssh2"), {
+    target: "devbox:~/work --files", shell: "zsh", transport: "ssh2",
+  });
+  assert.deepEqual(parseConnectArgs("devbox:~/user's project --rsh='bridge run --pipe'"), {
+    target: "devbox:~/user's project", command: "bridge run --pipe",
+  });
+  assert.deepEqual(parseConnectArgs('lab/"Demo Phone":~/app --ssh-shell bash'), {
+    target: "lab/Demo Phone:~/app", shell: "bash",
+  });
+  assert.deepEqual(parseConnectArgs('winbox:"C:\\work area" --ssh-config "config dir/work"'), {
+    target: "winbox:C:\\work area", configFile: "config dir/work",
+  });
+  assert.equal(parseConnectArgs("winbox:\\\\server\\share folder").target, "winbox:\\\\server\\share folder");
+  assert.throws(() => parseConnectArgs("devbox --ssh-shell"), /requires a value/);
+  assert.throws(() => parseConnectArgs("devbox --rsh= --ssh-shell bash"), /requires a value/);
+  assert.throws(() => parseConnectArgs("devbox --rsh-channel --ssh-shell zsh"), /requires a value/);
+  assert.throws(() => parseConnectArgs("devbox --rhs bridge"), /Unknown SSH option/);
+  assert.throws(() => parseConnectArgs("-e bridge devbox --rsh other"), /Duplicate option/);
+  assert.throws(() => parseConnectArgs("--ssh-shell bash"), /Expected/);
 });
 
 test("cwd mapping preserves paths relative to POSIX and Windows local anchors", () => {
@@ -4328,7 +4377,8 @@ class FakeWindowsSshClient implements SshRemoteClient {
         exitCode: this.posixProbeExitCode,
       };
     }
-    const psProbe = /powershell -NoProfile -NonInteractive -Command "if \(Get-Command '([a-z0-9_.-]+)'/.exec(command);
+    const script = decodePowerShellInvocation(command);
+    const psProbe = /if \(Get-Command '([a-z0-9_.-]+)'/.exec(script);
     if (psProbe) {
       return {
         stdout: Buffer.from(this.availablePowerShellCommands.has(psProbe[1]) ? "ok" : ""),
@@ -4336,7 +4386,6 @@ class FakeWindowsSshClient implements SshRemoteClient {
         exitCode: 0,
       };
     }
-    const script = decodePowerShellInvocation(command);
     if (script.includes("PI_SSH_WINDOWS_ENV")) {
       return {
         stdout: Buffer.from("\u001ePI_SSH_WINDOWS_ENV\u001fC:\\Users\\Admin\u001fC:\\Users\\Admin\u001e"),
@@ -4840,7 +4889,11 @@ test("Windows background control terminates the real local PowerShell process tr
 interface HarnessOptions {
   flag?: string;
   configFlag?: string;
+  shellFlag?: string;
   transportFlag?: string;
+  rsh?: string;
+  rshPty?: string;
+  channel?: string;
   branch?: unknown[];
   sessionName?: string;
   cwd?: string;
@@ -4875,7 +4928,11 @@ function createExtensionHarness(options: HarnessOptions = {}) {
   let idleWaits = 0;
   let sessionName: string | undefined = options.sessionName;
   let activeTools = [...(options.activeTools ?? ["read", "bash", "edit", "write"])];
+  if (options.channel !== undefined) flags.set("rsh-channel", options.channel);
+  if (options.rsh !== undefined) flags.set("rsh", options.rsh);
+  if (options.rshPty !== undefined) flags.set("rsh-pty", options.rshPty);
   if (options.flag) flags.set("ssh", options.flag);
+  if (options.shellFlag) flags.set("ssh-shell", options.shellFlag);
   if (options.configFlag) flags.set("ssh-config", options.configFlag);
   if (options.transportFlag) flags.set("ssh-transport", options.transportFlag);
 
@@ -5092,6 +5149,7 @@ test("SSH commands stay available while local sessions keep AI controls disabled
   assert.equal(harness.tools.has("find"), false);
   assert.equal(harness.tools.has("ls"), false);
   for (const name of [
+    "ssh",
     "ssh-connect",
     "ssh-exit",
     "ssh-cd",
@@ -5167,6 +5225,458 @@ test("ssh-forget-password scopes deletion to this session unless all is requeste
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("remote shell launchers preserve literal arguments, quoted paths and command boundaries", () => {
+  const rsh = createRemoteShellChannel({
+    command: '"C:\\Program Files\\Tools\\bridge.exe" exec --profile "work area" {target} --',
+    pty: "terminal --tty {target} {command}",
+  });
+  const options = { target: "devbox", rsh };
+  const script = "printf '%s' \"one two\"; echo '$HOME'";
+  const pipe = buildRshLaunch(options, script, false, {});
+  assert.equal(pipe.file, "C:\\Program Files\\Tools\\bridge.exe");
+  assert.deepEqual(pipe.args, ["exec", "--profile", "work area", "devbox", "--", "sh", "-c", script]);
+  assert.deepEqual(buildRshLaunch(options, script, true, {}).args, ["--tty", "devbox", script]);
+  const device = { ...options, target: "Demo Phone" };
+  assert.deepEqual(buildRshLaunch(device, script, false, {}).args.slice(3), ["Demo Phone", "--", "sh", "-c", script]);
+  assert.deepEqual(buildRshLaunch(device, script, true, {}).args, ["--tty", "Demo Phone", script]);
+  const windows = buildPowerShellInvocation("pwsh", "Write-Output 'hello world'");
+  assert.deepEqual(buildRshLaunch(options, windows, false, {}).args.slice(5), windows.split(" "));
+  assert.deepEqual(parseConnectArgs("-e 'paxri exec --pipe' --rsh-pty 'paxri exec' devbox:C:\\work area"), {
+    command: "paxri exec --pipe", pty: "paxri exec", target: "devbox:C:\\work area",
+  });
+  const ported = createRemoteShellChannel({ command: "bridge --port {port} {command}" });
+  assert.deepEqual(
+    buildRshLaunch({ target: "devbox", port: 2201, rsh: ported }, script, false, {}).args,
+    ["--port", "2201", "devbox", script],
+  );
+  assert.throws(() => buildRshLaunch({ ...options, port: 2201 }, script, false, {}), /port/);
+  assert.throws(() => buildRshLaunch({ ...options, target: "-x" }, script, false, {}), /target/);
+  assert.throws(() => createRemoteShellChannel({ command: " " }), /executable/);
+  assert.throws(() => parseConnectArgs("-e 'broken devbox"), /Unclosed quote/);
+});
+
+test("a channel must pass a binary and command round-trip before a workspace is published", {
+  skip: process.platform === "win32" ? "requires POSIX sh" : false,
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rsh-check-"));
+  const bridge = join(dir, "bridge.sh");
+  try {
+    for (const [mode, implementation, diagnostic] of [
+      ["no-stdin", 'exec "$@" </dev/null', /binary stdin/],
+      ["joined", 'exec sh -c "$*"', /\{target\} \{command\}/],
+      ["no-stderr", 'exec "$@" 2>/dev/null', /stderr separately/],
+      ["no-exit-code", '"$@"; exit 0', /expected exit code 37/],
+    ] as const) {
+      writeFileSync(bridge, ['export HOME="$PWD"', "shift", implementation].join("\n"));
+      const harness = createExtensionHarness({
+        flag: "devbox", rsh: "sh " + shellQuote(bridge), cwd: dir,
+      });
+      createSshRemoteExtension()(harness.pi);
+      await harness.emit("session_start", { reason: "startup" });
+      assert.match(harness.notifications.at(-1)!.message, diagnostic, mode);
+      assert.match(String(harness.statuses.get("ssh-remote")), /Disconnected/, mode);
+      assert.equal(findSshSessionState(harness.entries), undefined, mode);
+      assert.throws(() => resolveWorkspaceFiles(harness.pi, dir).resolvePath("file"), /unavailable/);
+      await harness.emit("session_shutdown", { reason: "quit" });
+    }
+    assert.deepEqual(readdirSync(dir), ["bridge.sh"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PowerShell channel check uses byte streams and a bounded stdin read", async () => {
+  const run = async (command: string, options: SshRunOptions = {}) => {
+    const script = decodePowerShellInvocation(command);
+    assert.ok(Buffer.isBuffer(options.input));
+    assert.match(script, /OpenStandardOutput\(\)/);
+    assert.match(script, /OpenStandardInput\(\)/);
+    assert.match(script, /while \(\$offset -lt \$bytes.Length\)/);
+    assert.match(script, new RegExp("New-Object byte\\[\\] " + options.input.length));
+    assert.match(script, /exit 37/);
+    return {
+      stdout: Buffer.concat([Buffer.from("PI channel check\n"), options.input]),
+      stderr: Buffer.from("PI_CHANNEL_STDERR"),
+      exitCode: 37,
+    };
+  };
+  for (const shell of ["pwsh", "powershell"] as const) {
+    await checkRemoteShellChannel({ transport: "rsh", run, runChecked: run }, shell);
+  }
+});
+
+test("foreground channel cancellation stops the remote tree before later writes", {
+  skip: process.platform === "win32" ? "requires POSIX sh" : false,
+  timeout: 20_000,
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rsh-stop-"));
+  const bridge = join(dir, "bridge.sh");
+  writeFileSync(bridge, ['export TMPDIR="$PWD"', "umask 022", "shift", 'exec "$@"'].join("\n"));
+  const client = new RshClient({
+    target: "devbox", localCwd: dir, rsh: createRemoteShellChannel({ command: "sh " + shellQuote(bridge) }),
+  });
+  const adapter = new UnixBashAdapter(client, process.platform, "sh");
+  try {
+    const run = async (mode: "abort" | "timeout" | "survivor") => {
+      const controller = new AbortController();
+      const delayed = "sleep 2; echo unexpected > late-" + mode;
+      const command = mode === "survivor"
+        ? "(trap '' TERM; echo ready; " + delayed + ") & wait"
+        : "echo ready; " + delayed;
+      let output = "";
+      let errors = "";
+      await assert.rejects(adapter.runShell(command, dir, {
+        ...(mode === "timeout" ? { timeoutSeconds: 0.5 } : { signal: controller.signal }),
+        onStdout(data) {
+          output += data;
+          if (mode !== "timeout" && output.includes("ready")) controller.abort();
+        },
+        onStderr(data) { errors += data; },
+      }), mode === "timeout" ? /^Error: timeout:0\.5$/ : /^Error: aborted$/);
+      assert.match(output, /ready/);
+      assert.doesNotMatch(errors, /cleanup could not be confirmed/);
+    };
+    // All launches share the test runner's process group. Their remote
+    // records and cancellation requests must stay independent.
+    await Promise.all([run("abort"), run("timeout"), run("survivor")]);
+    let contents = "";
+    const code = await adapter.runShell("umask; cat; exit 37", dir, {
+      input: "payload", timeoutSeconds: 3, onStdout: (chunk) => { contents += chunk; },
+    });
+    assert.equal(code, 37);
+    assert.match(contents, /^0*22\npayload$/);
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+    assert.deepEqual(readdirSync(dir), ["bridge.sh"]);
+  } finally {
+    client.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a generic remote shell routes workspace tools, binary files, cwd and cancellation", {
+  skip: process.platform === "win32" ? "requires local POSIX sh" : false,
+}, async () => {
+  // Match the shell's physical cwd when TMPDIR goes through a symlink, as on macOS.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-rsh-")));
+  const remote = join(root, "remote");
+  const local = join(root, "local");
+  mkdirSync(local);
+  mkdirSync(join(remote, "project dir", "nested"), { recursive: true });
+  // A minimal rsync-style wrapper. It checks the local cwd and the target
+  // before running the provided argv inside a separate remote workspace.
+  const wrapper = join(root, "test channel.sh");
+  writeFileSync(wrapper, [
+    '[ "$PWD" = "$1" ] && [ "$3" = "Demo Phone" ] || exit 61',
+    'export HOME="$2"',
+    'cd "$HOME" || exit 62',
+    'shift 3',
+    'exec "$@"',
+  ].join("\n"));
+  const command = ['sh', wrapper, local, remote].map(shellQuote).join(" ");
+  const harness = createExtensionHarness({ flag: "Demo Phone:~/project dir", rsh: command, cwd: local });
+  createSshRemoteExtension()(harness.pi);
+  try {
+    await harness.emit("session_start", { reason: "startup" });
+    assert.equal(harness.statuses.get("ssh-remote"), "RSH: Connected", JSON.stringify(harness.notifications));
+    const first = findSshSessionState(harness.entries)!;
+    assert.equal(first.target, "Demo Phone");
+    assert.equal(first.remoteCwd, join(remote, "project dir"));
+    assert.match(first.rshId!, /^[a-f0-9]{64}$/);
+    assert.doesNotMatch(JSON.stringify(harness.entries), /test channel\.sh/);
+    const files = resolveWorkspaceFiles(harness.pi, local);
+    const path = files.resolvePath("data 'file.bin");
+    const bytes = Buffer.from([0, 1, 127, 128, 255, 13, 10]);
+    assert.equal(await files.exists(path), false);
+    await files.writeFile(path, bytes);
+    assert.equal(await files.exists(path), true);
+    assert.deepEqual(await collectWorkspaceFile(await files.readFile(path)), bytes);
+    assert.equal(existsSync(join(local, "data 'file.bin")), false);
+
+    await harness.commands.get("ssh-cd").handler("nested", harness.ctx);
+    await harness.commands.get("ssh-cd").handler("missing", harness.ctx);
+    await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+    const cwd = join(remote, "project dir", "nested");
+    assert.equal(findSshSessionState(harness.entries)?.remoteCwd, cwd);
+    const userBash = await harness.emit("user_bash", {}) as { operations: any };
+    const output: Buffer[] = [];
+    const result = await userBash.operations.exec("pwd; printf err >&2; exit 255", local, {
+      onData: (data: Buffer) => output.push(data),
+    });
+    assert.equal(result.exitCode, 255);
+    assert.ok(Buffer.concat(output).toString().includes(cwd));
+    assert.ok(Buffer.concat(output).toString().includes("err"));
+    assert.equal(harness.statuses.get("ssh-remote"), "RSH: Connected");
+    await harness.tools.get("write").execute("write", { path: "hello.txt", content: "hello" }, undefined, undefined, harness.ctx);
+    assert.equal(readFileSync(join(cwd, "hello.txt"), "utf8"), "hello");
+    const client = new RshClient({ target: "Demo Phone", localCwd: local, rsh: createRemoteShellChannel({ command }) });
+    await assert.rejects(client.run("exec sleep 5", { timeoutSeconds: 0.05 }), /timeout:0.05/);
+    const controller = new AbortController();
+    const pending = client.run("exec sleep 5", { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, /aborted/);
+    client.dispose();
+    await assert.rejects(client.run("true"), /closed/);
+  } finally {
+    await harness.emit("session_shutdown", { reason: "quit" });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("startup and /ssh share channel, shell, transport and config handling", async () => {
+  const config = {
+    ...DEFAULT_SSH_REMOTE_CONFIG,
+    channels: { example: { command: "bridge run --pipe", pty: "bridge run" } },
+  };
+  const setup = async (options: HarnessOptions) => {
+    const harness = createExtensionHarness(options);
+    const clients: FakeSshClient[] = [];
+    const preferences: Array<string | undefined> = [];
+    createSshRemoteExtension({
+      loadConfig: () => config,
+      createTransportClient: (opts, factory) => {
+        preferences.push(factory.preference);
+        const client = new FakeSshClient(opts);
+        client.availableCommands.add("zsh");
+        clients.push(client);
+        return client;
+      },
+    })(harness.pi);
+    await harness.emit("session_start", { reason: "startup" });
+    return { harness, clients, preferences };
+  };
+  const cli = await setup({ flag: "example/Demo Phone:~/work area", shellFlag: "zsh" });
+  const editor = await setup({});
+  const { harness, clients, preferences } = editor;
+  const command = harness.commands.get("ssh");
+  assert.deepEqual(command.getArgumentCompletions("exa"), [{ value: "example/", label: "example/" }]);
+  assert.equal(command.getArgumentCompletions("example/"), null);
+  await command.handler("", harness.ctx);
+  assert.match(harness.notifications.at(-1)!.message, /Workspace: local/);
+  await command.handler("'example/Demo Phone:~/work area' --ssh-shell zsh", harness.ctx);
+  const session = findSshSessionState(harness.entries)!;
+  assert.equal(session.channel, "example");
+  assert.equal(session.remoteShell, "zsh");
+  assert.equal(session.requestedCwd, "~/work area");
+  assert.deepEqual(session, findSshSessionState(cli.harness.entries));
+  assert.deepEqual(clients[0].options, cli.clients[0].options);
+  assert.equal(clients[0].options.target, "Demo Phone");
+  assert.match(harness.getSessionName()!, /example\/Demo Phone/);
+  const calls = clients[0].calls.length;
+  await command.handler("", harness.ctx);
+  assert.ok(clients[0].calls.length > calls);
+  assert.match(harness.notifications.at(-1)!.message, /connection: reachable.*channel: example/s);
+  await command.handler("'Demo Phone:~/work area' --rsh-channel example --ssh-shell zsh", harness.ctx);
+  assert.deepEqual(findSshSessionState(harness.entries), session);
+  const named = await setup({ flag: "Demo Phone:~/work area", channel: "example", shellFlag: "zsh" });
+  assert.deepEqual(findSshSessionState(named.harness.entries), session);
+  const direct = await setup({ flag: "Demo Phone", rsh: "bridge run --pipe", rshPty: "bridge run" });
+  await command.handler("'Demo Phone' --rsh 'bridge run --pipe' --rsh-pty 'bridge run'", harness.ctx);
+  assert.deepEqual(clients.at(-1)!.options.rsh, clients[0].options.rsh);
+  assert.deepEqual(clients.at(-1)!.options, direct.clients[0].options);
+  await harness.commands.get("ssh-connect").handler("-e 'bridge run --pipe' devbox", harness.ctx);
+  assert.deepEqual(clients.at(-1)!.options.rsh?.command, ["bridge", "run", "--pipe"]);
+
+  const normal = await setup({
+    flag: "devbox:2201:/srv/project", shellFlag: "zsh", transportFlag: "ssh2", configFlag: "work config",
+  });
+  await command.handler("devbox:2201:/srv/project --ssh-config 'work config' --ssh-shell=zsh --ssh-transport ssh2", harness.ctx);
+  assert.equal(preferences.at(-1), "ssh2");
+  assert.deepEqual(clients.at(-1)!.options, normal.clients[0].options);
+  assert.deepEqual(findSshSessionState(harness.entries), findSshSessionState(normal.harness.entries));
+  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  assert.equal(preferences.at(-1), "ssh2");
+  assert.deepEqual(clients.at(-1)!.options, normal.clients[0].options);
+
+  await cli.harness.commands.get("ssh").handler("devbox", cli.harness.ctx);
+  assert.equal(cli.clients.length, 2);
+  assert.equal(cli.clients.at(-1)!.options.rsh, undefined);
+  assert.equal(findSshSessionState(cli.harness.entries)?.channel, undefined);
+});
+
+test("invalid /ssh switches do not run a client or replace the active workspace", async () => {
+  const harness = createExtensionHarness();
+  const clients: FakeSshClient[] = [];
+  createSshRemoteExtension({
+    loadConfig: () => ({ ...DEFAULT_SSH_REMOTE_CONFIG, channels: { example: { command: "bridge" } } }),
+    createClient: (opts) => {
+      const client = new FakeSshClient(opts);
+      clients.push(client);
+      return client;
+    },
+  })(harness.pi);
+  await harness.emit("session_start", { reason: "startup" });
+  const command = harness.commands.get("ssh");
+  await command.handler("missing/devbox", harness.ctx);
+  assert.match(harness.notifications.at(-1)!.message, /Unknown remote shell channel/);
+  assert.match(String(harness.statuses.get("ssh-remote")), /Disconnected/);
+  assert.equal(clients.length, 0);
+  await command.handler("example/devbox", harness.ctx);
+  const entries = [...harness.entries];
+  for (const input of [
+    "missing/devbox", "example/other --rsh-channel example", "example/other --rsh bridge",
+    "other --rsh-pty bridge", "example/other --ssh-config file", "example/other --ssh-transport ssh2",
+    "other --ssh-transport bad", "other --ssh-shell bad", "other --rsh",
+  ]) {
+    await command.handler(input, harness.ctx);
+    assert.equal(harness.notifications.at(-1)!.level, "error", input);
+    assert.equal(clients.length, 1, input);
+    assert.equal(clients[0].disposed, false, input);
+    assert.deepEqual(harness.entries, entries, input);
+    assert.equal(harness.statuses.get("ssh-remote"), "RSH: Connected", input);
+  }
+});
+
+test("manual channels restore only from a matching trusted local definition", async () => {
+  const config = { ...DEFAULT_SSH_REMOTE_CONFIG, aiControlTools: true, channels: {
+    example: { command: "bridge run --pipe", pty: "bridge run" },
+  } };
+  const clients: FakeSshClient[] = [];
+  const setup = (options: HarnessOptions, profiles = true) => {
+    const harness = createExtensionHarness(options);
+    createSshRemoteExtension({
+      loadConfig: () => profiles ? config : DEFAULT_SSH_REMOTE_CONFIG,
+      createTransportClient: (opts, factory) => {
+        if (opts.rsh) assert.equal(factory.passwordProvider, undefined);
+        const client = new FakeSshClient(opts);
+        clients.push(client);
+        return client;
+      },
+    })(harness.pi);
+    return harness;
+  };
+  const harness = setup({ flag: "devbox:/srv/project" });
+  await harness.emit("session_start", { reason: "startup" });
+  const sshBranch = [...harness.entries];
+  await harness.commands.get("ssh-connect").handler("--rsh-channel example 'Demo Phone:/srv/project'", harness.ctx);
+  const remoteBranch = [...harness.entries];
+  assert.deepEqual(clients.at(-1)?.options.rsh?.command, ["bridge", "run", "--pipe"]);
+  assert.doesNotMatch(JSON.stringify(remoteBranch), /bridge/);
+  const background = harness.events.find((entry) => entry.name === "bg:register")!.payload;
+  const pty = background.resolveShell("echo ok", true);
+  assert.equal(pty.file, "bridge");
+  assert.deepEqual(pty.args.slice(0, 4), ["run", "Demo Phone", "sh", "-c"]);
+  assert.equal(pty.taskEnvironment, "bridge Demo Phone:/srv/project");
+  harness.setBranch(sshBranch);
+  await harness.emit("session_tree", {});
+  assert.equal(clients.at(-1)?.options.rsh, undefined);
+  harness.setBranch(remoteBranch);
+  await harness.emit("session_tree", {});
+  assert.equal(clients.at(-1)?.options.rsh?.label, "bridge");
+  const restored = setup({ branch: remoteBranch });
+  await restored.emit("session_start", { reason: "resume" });
+  assert.equal(restored.statuses.get("ssh-remote"), "RSH: Connected");
+  assert.equal(clients.at(-1)?.options.target, "Demo Phone");
+  await restored.tools.get("ssh_connect").execute(
+    "switch", { target: "Other Phone" }, undefined, undefined, restored.ctx,
+  );
+  assert.equal(clients.at(-1)?.options.target, "Other Phone");
+  assert.equal(clients.at(-1)?.options.rsh?.label, "bridge");
+  assert.equal(findSshSessionState(restored.entries)?.remoteShell, "bash");
+  const resumed = setup({ branch: remoteBranch, flag: "example/Demo Phone:/srv/project" });
+  await resumed.emit("session_start", { reason: "resume" });
+  assert.equal(resumed.statuses.get("ssh-remote"), "RSH: Connected");
+  const implicit = setup({ branch: remoteBranch, flag: "Demo Phone:/srv/project" });
+  await implicit.emit("session_start", { reason: "resume" });
+  assert.equal(implicit.statuses.get("ssh-remote"), "RSH: Connected");
+  const count = clients.length;
+  await assert.rejects(resumed.tools.get("ssh_connect").execute(
+    "bad", { target: "-e 'other launcher' devbox" }, undefined, undefined, resumed.ctx,
+  ), /cannot start/);
+  await assert.rejects(resumed.tools.get("ssh_connect").execute(
+    "bad", { target: "example/devbox" }, undefined, undefined, resumed.ctx,
+  ), /Only the user/);
+  const mismatched = setup({ branch: sshBranch, flag: "example/devbox" });
+  await mismatched.emit("session_start", { reason: "resume" });
+  assert.match(mismatched.notifications.at(-1)!.message, /different remote shell channel/);
+  for (const rsh of [undefined, "another command"]) {
+    const missing = setup({ branch: remoteBranch, rsh }, false);
+    await missing.emit("session_start", { reason: "resume" });
+    assert.match(missing.notifications.at(-1)!.message, /remote shell channel/);
+    assert.throws(() => resolveWorkspaceFiles(missing.pi, missing.ctx.cwd).resolvePath("file"), /unavailable/);
+  }
+  assert.equal(clients.length, count);
+});
+
+test("invalid or unavailable channels never start SSH or claim a local workspace", async () => {
+  const config = {
+    ...DEFAULT_SSH_REMOTE_CONFIG,
+    channels: { example: { command: "bridge run", pty: "bridge tty" } },
+  };
+  const directory = mkdtempSync(join(tmpdir(), "pi-channel-settings-"));
+  try {
+    const path = join(directory, "settings.json");
+    saveSshRemoteConfig(config, path);
+    assert.deepEqual(loadSshRemoteConfig(path), config);
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+
+  for (const options of [
+    { flag: "missing/devbox" },
+    { flag: "example/devbox", channel: "example" },
+    { flag: "example/devbox", rsh: "other" },
+    { flag: "devbox", channel: "missing" },
+    { flag: "devbox", channel: "example", rsh: "other" },
+    { flag: "devbox", channel: "example", transportFlag: "openssh" },
+    { flag: "devbox", rshPty: "bridge tty" },
+    { flag: "devbox", rsh: "bridge run", configFlag: "/local/work.conf" },
+    { flag: "devbox:2201", rsh: "bridge run" },
+    { flag: "devbox", rsh: "pi-missing-test-remote-launcher" },
+  ]) {
+    const harness = createExtensionHarness(options);
+    let sshAttempts = 0;
+    createSshRemoteExtension({
+      loadConfig: () => config,
+      createTransportClient: (args, factory) => {
+        const unexpectedSsh = () => {
+          sshAttempts++;
+          throw new Error("unexpected SSH fallback");
+        };
+        return createSshTransportClient(args, { ...factory, createOpenSsh: unexpectedSsh, createSsh2: unexpectedSsh });
+      },
+    })(harness.pi);
+    await harness.emit("session_start", { reason: "startup" });
+    assert.equal(sshAttempts, 0);
+    assert.equal(harness.inputCalls.length, 0);
+    assert.match(String(harness.statuses.get("ssh-remote")), /Disconnected/);
+    assert.throws(() => resolveWorkspaceFiles(harness.pi, harness.ctx.cwd).resolvePath("file"), /unavailable/);
+    await harness.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("external PTY jobs use their pipe channel for signals and status", async () => {
+  const rsh = createRemoteShellChannel({ command: "bridge --pipe", pty: "console --tty" });
+  const launches: string[][] = [];
+  const options = {
+    ssh: { rsh, target: "devbox" },
+    workspace: { platform: "unix", shell: "bash", home: "/home/deploy", cwd: "/srv/app" },
+    adapter: new UnixBashAdapter(new FakeSshClient({ target: "devbox" })),
+    localCwd: "/local/project",
+    spawnControl: (file: string, args: readonly string[]) => {
+      launches.push([file, ...args]);
+      const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+      queueMicrotask(() => {
+        proc.stdout.end("PI_SSH_BG_STATUS=finished\n");
+        proc.emit("close", 0, null);
+      });
+      return proc as unknown as ChildProcess;
+    },
+  } as const;
+  const launch = createSshBackgroundShellResolver(options)("sleep 5", true);
+  assert.equal(launch.file, "console");
+  assert.equal(launch.cwd, "/local/project");
+  assert.ok(launch.args.at(-1)?.includes("/srv/app"));
+  await launch.control.sendSignal("SIGTERM");
+  assert.deepEqual(await launch.control.onTransportExit({ exitCode: 1, signal: null }), { state: "finished" });
+  assert.equal(launches.length, 2);
+  for (const args of launches) assert.deepEqual(args.slice(0, 5), ["bridge", "--pipe", "devbox", "sh", "-c"]);
+  const pipeOnly = createSshBackgroundShellResolver({
+    ...options, ssh: { target: "devbox", rsh: createRemoteShellChannel({ command: "bridge --pipe" }) },
+  });
+  assert.equal(pipeOnly("echo ok", false).file, "bridge");
+  assert.throws(() => pipeOnly("echo ok", true), /--rsh-pty/);
 });
 
 test("invalid SSH transport flags fail closed before creating a client", async () => {
@@ -7118,6 +7628,8 @@ test("session state migrates Unix v1 entries and validates Windows v2 paths", ()
     remoteHome: "/root",
   });
   assert.equal(ported?.port, 2201);
+  assert.equal(normalizeSshSessionState({ ...ported, target: "Demo Phone" }), undefined);
+  assert.equal(normalizeSshSessionState({ ...ported, version: 1, target: "Demo Phone" }), undefined);
   for (const invalidPort of [0, 65_536, "2201"]) {
     assert.equal(normalizeSshSessionState({
       version: 2,

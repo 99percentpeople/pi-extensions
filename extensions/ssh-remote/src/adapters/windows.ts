@@ -7,6 +7,7 @@ import {
   sep as localSeparator,
   win32,
 } from "node:path";
+import { runControlledCommand } from "./controlled-command.ts";
 import { controlDirectoryName } from "../background/control.ts";
 import type {
   SshExecutor,
@@ -498,84 +499,27 @@ ${writeFrameScript("PI_SSH_WINDOWS_CWD", ["$cwdPath"])}
     options: SshRunOptions,
     checked: boolean,
   ): Promise<SshRunResult> {
-    const { signal, timeoutSeconds, ...runOptions } = options;
-    if (signal?.aborted) throw new Error("aborted");
-    if (
-      timeoutSeconds !== undefined
-      && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)
-    ) {
-      throw new Error("SSH timeout must be a positive number of seconds");
-    }
-
-    const controlled = signal !== undefined || timeoutSeconds !== undefined;
-    if (!controlled) {
+    if (!options.signal && options.timeoutSeconds === undefined) {
       return checked
-        ? this.executor.runChecked(buildCommand(), runOptions)
-        : this.executor.run(buildCommand(), runOptions);
+        ? this.executor.runChecked(buildCommand(), options)
+        : this.executor.run(buildCommand(), options);
     }
-
-    // Windows OpenSSH does not reliably deliver SSH TERM/KILL requests to a
-    // PowerShell process tree. Record the root PID for cancellable operations,
-    // then clean it through a second channel before aborting the primary one.
     const token = randomBytes(16).toString("hex");
-    const transportController = new AbortController();
-    const command = buildCommand(buildWindowsProcessControlHooks(token));
-    let stopReason: "aborted" | "timeout" | undefined;
-    let stopPromise: Promise<void> | undefined;
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-
-    const requestStop = (reason: "aborted" | "timeout"): void => {
-      if (stopReason) return;
-      stopReason = reason;
-      stopPromise = this.executor.run(
-        buildWindowsProcessTreeKillCommand(this.shell, token),
-        { timeoutSeconds: 4, captureOutput: false },
-      ).then((result) => {
+    return runControlledCommand(
+      this.executor,
+      buildCommand(buildWindowsProcessControlHooks(token)),
+      options,
+      async () => {
+        const result = await this.executor.run(
+          buildWindowsProcessTreeKillCommand(this.shell, token),
+          { timeoutSeconds: 4, captureOutput: false },
+        );
         if (result.exitCode !== 0 && result.exitCode !== 77) {
           throw new Error(`Remote Windows process-tree cleanup failed (${result.exitCode ?? "signal"})`);
         }
-      }).catch(() => {
-        // The primary transport is still aborted below. Its hard cancellation
-        // deadline prevents an unresponsive cleanup channel from wedging Pi.
-      }).finally(() => {
-        transportController.abort();
-      });
-      void stopPromise;
-    };
-    const onAbort = (): void => requestStop("aborted");
-
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    if (timeoutSeconds !== undefined) {
-      timeoutHandle = setTimeout(() => requestStop("timeout"), timeoutSeconds * 1_000);
-      timeoutHandle.unref?.();
-    }
-
-    let result: SshRunResult | undefined;
-    let runError: unknown;
-    try {
-      result = checked
-        ? await this.executor.runChecked(command, {
-            ...runOptions,
-            signal: transportController.signal,
-          })
-        : await this.executor.run(command, {
-            ...runOptions,
-            signal: transportController.signal,
-          });
-    } catch (error) {
-      runError = error;
-    } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      signal?.removeEventListener("abort", onAbort);
-      if (stopPromise) await stopPromise;
-    }
-
-    if (stopReason === "aborted") throw new Error("aborted");
-    if (stopReason === "timeout") throw new Error(`timeout:${timeoutSeconds}`);
-    if (runError) throw runError;
-    if (!result) throw new Error("SSH command ended without a result");
-    return result;
+      },
+      checked,
+    );
   }
 
   private runScript(
@@ -870,7 +814,7 @@ while ($files.Count -gt 0 -and $count -lt ${options.limit}) {
       },
       false,
     );
-    if (result.exitCode === 255) {
+    if (this.executor.transport !== "rsh" && result.exitCode === 255) {
       throw new Error("SSH transport failed (ssh exited with code 255)");
     }
     return result.exitCode;

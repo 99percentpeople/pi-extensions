@@ -32,7 +32,7 @@ capabilities you need.
 | [Codex API](extensions/codex-api/README.md) | [![codex-api](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-codex-api?label=codex-api)](https://www.npmjs.com/package/@99percentpeople/pi-codex-api) | Modern/legacy ChatGPT OAuth delegation, legacy image/search/usage, and Fast mode |
 | [Cursor Effect](extensions/cursor-effect/README.md) | [![cursor-effect](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-cursor-effect?label=cursor-effect)](https://www.npmjs.com/package/@99percentpeople/pi-cursor-effect) | Configurable status cursor effects, elapsed time, output tokens, and throughput metrics |
 | [PowerShell Adapter](extensions/pwsh-adapter/README.md) | [![pwsh-adapter](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-pwsh-adapter?label=pwsh-adapter)](https://www.npmjs.com/package/@99percentpeople/pi-pwsh-adapter) | PowerShell 7 or Windows PowerShell 5.1 for Pi's shell and background tasks on Windows |
-| [SSH Remote](extensions/ssh-remote/README.md) | [![ssh-remote](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-ssh-remote?label=ssh-remote)](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) | Remote Unix or Windows workspaces through reusable OpenSSH or `ssh2` transports |
+| [SSH Remote](extensions/ssh-remote/README.md) | [![ssh-remote](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-ssh-remote?label=ssh-remote)](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) | Remote Unix or Windows workspaces through OpenSSH, `ssh2`, or a custom remote shell |
 | [Thinking Fold](extensions/thinking-fold/README.md) | [![thinking-fold](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-thinking-fold?label=thinking-fold)](https://www.npmjs.com/package/@99percentpeople/pi-thinking-fold) | Timed, collapsible live-tail previews for long reasoning traces |
 | [Todo](extensions/todo/README.md) | [![todo](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-todo?label=todo)](https://www.npmjs.com/package/@99percentpeople/pi-todo) | Atomic whole-plan updates, dependencies, reminders, and a read-only TUI widget |
 
@@ -185,15 +185,32 @@ and a persistent `ssh2` connection with OpenSSH compatibility fallback on
 Windows. Both transports support `ProxyJump`; explicit OpenSSH mode also keeps
 native `ProxyCommand` behavior.
 
-Session state records the target, remote platform, shell, and cwd. Resume and
+Use the same target and options at startup and in the editor. With a
+[configured Paxri channel](extensions/ssh-remote/README.md#named-channels-and-resume),
+these pairs are equivalent.
+
+| Start Pi | Inside Pi |
+| --- | --- |
+| `pi --ssh devbox:/srv/project` | `/ssh devbox:/srv/project` |
+| `pi --ssh paxri/devbox:~/project` | `/ssh paxri/devbox:~/project` |
+| `pi --ssh devbox:~/project --rsh-channel paxri` | `/ssh devbox:~/project --rsh-channel paxri` |
+| `pi --ssh devbox --rsh 'paxri exec --pipe'` | `/ssh devbox --rsh 'paxri exec --pipe'` |
+
+The last pair uses a one-off launcher and needs no saved channel.
+Add `--rsh-pty 'paxri exec'` to enable background PTYs.
+Pi checks command arguments, binary I/O and exit codes before activating a
+channel. On Esc or timeout, it uses a second invocation of the launcher to
+stop the remote shell command.
+
+Session state records the target, channel identity, remote platform, shell, and cwd. Resume and
 branch navigation restore that state transactionally, while failures block
 remote tools instead of falling back to Pi's local workspace.
 
 | Command | Purpose |
 | --- | --- |
-| `/ssh-connect <target>` | Connect or switch directly to another SSH target |
+| `/ssh <target> [options]` | Connect or switch directly. Also available as `/ssh-connect` |
 | `/ssh-cd <path>` | Change the persistent remote cwd without reconnecting |
-| `/ssh-status` | Show the current local or remote environment |
+| `/ssh` or `/ssh-status` | Check and show the current local or remote environment |
 | `/ssh-reconnect` | Reconnect the active target |
 | `/ssh-exit` | Return explicitly to the local workspace |
 | `/ssh-forget-password [all]` | Remove cached password entries |

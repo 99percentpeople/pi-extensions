@@ -21,12 +21,16 @@ import {
   SshCompletionFrameFilter,
   type SshRunCompletion,
 } from "./completion.ts";
+import type { RemoteShellChannel } from "./rsh.ts";
 
 export type SshTransportPreference = "auto" | "openssh" | "ssh2";
-export type SshTransportKind = Exclude<SshTransportPreference, "auto">;
+export type SshTransportKind = Exclude<SshTransportPreference, "auto"> | "rsh";
 
 export interface SshClientOptions {
   target: string;
+  /** User-selected external launcher, independent of OpenSSH configuration. */
+  rsh?: RemoteShellChannel;
+  localCwd?: string;
   /** Explicit destination port parsed from the unified SSH target syntax. */
   port?: number;
   configFile?: string;
@@ -65,6 +69,8 @@ export interface SshRunResult {
 }
 
 export interface SshExecutor {
+  /** External launchers can return 255 as an ordinary remote exit status. */
+  readonly transport?: SshTransportKind;
   run(command: string, options?: SshRunOptions): Promise<SshRunResult>;
   runChecked(command: string, options?: SshRunOptions): Promise<SshRunResult>;
 }
@@ -82,8 +88,6 @@ export type SshDisconnectListener = (error: Error) => void;
 
 export interface SshRemoteClient extends SshExecutor {
   readonly options: Readonly<SshClientOptions>;
-  /** Effective foreground transport. Optional for third-party/test implementations. */
-  readonly transport?: SshTransportKind;
   /** Whether foreground commands share one authenticated SSH transport. */
   readonly reusesConnection?: boolean;
   /** Set when auto mode had to switch away from its preferred transport. */
@@ -103,7 +107,7 @@ export type SpawnFunction = (
   options: SpawnOptions,
 ) => ChildProcess;
 
-function boundedErrorText(buffer: Buffer): string {
+export function boundedErrorText(buffer: Buffer): string {
   const text = buffer.toString("utf8").trim();
   if (text.length <= 4_000) return text;
   return `${text.slice(0, 4_000)}…`;
@@ -287,7 +291,7 @@ export class OpenSshClient implements SshRemoteClient {
   readonly transport = "openssh" as const;
   readonly reusesConnection: boolean;
   private readonly spawnFn: SpawnFunction;
-  private readonly children = new Set<ChildProcess>();
+  private readonly runner: RemoteProcessRunner;
   private readonly controlDirectory?: string;
   private readonly disconnectListeners = new Set<SshDisconnectListener>();
   private controlMaster?: ChildProcess;
@@ -311,6 +315,7 @@ export class OpenSshClient implements SshRemoteClient {
     this.reusesConnection = options.multiplex === true;
     this.controlDirectory = controlDirectory;
     this.spawnFn = spawnFn;
+    this.runner = new RemoteProcessRunner(spawnFn);
   }
 
   onDisconnect(listener: SshDisconnectListener): () => void {
@@ -500,16 +505,7 @@ export class OpenSshClient implements SshRemoteClient {
     options: SshRunOptions = {},
   ): Promise<SshRunResult> {
     if (this.disposed) throw new Error("SSH client is closed");
-    if (options.signal?.aborted) throw new Error("aborted");
-    if (
-      options.timeoutSeconds !== undefined
-      && (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0)
-    ) {
-      throw new Error("SSH timeout must be a positive number of seconds");
-    }
-    const completionFilter = options.completion
-      ? new SshCompletionFrameFilter(options.completion)
-      : undefined;
+    validateRunOptions(options);
 
     if (this.options.multiplex === true) {
       await this.ensureControlMaster();
@@ -550,6 +546,163 @@ export class OpenSshClient implements SshRemoteClient {
     const env = sshpassMode
       ? { ...process.env, SSHPASS: this.options.sshpassPassword }
       : process.env;
+    return this.runner.run({ file: executable, args, env }, options, windowsClient);
+  }
+
+  async runChecked(
+    command: string,
+    options?: SshRunOptions,
+  ): Promise<SshRunResult> {
+    const result = await this.run(command, options);
+    if (result.exitCode === 0) return result;
+    const detail = boundedErrorText(result.stderr);
+    throw new Error(
+      `SSH command failed (${result.exitCode ?? "signal"})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+
+  private closeControl(mode: "stop" | "exit"): Promise<void> {
+    if (this.controlClosed) return Promise.resolve();
+    if (this.controlClosePromise) return this.controlClosePromise;
+
+    const pending = (async () => {
+      this.controlClosing = true;
+      const controlPath = this.options.controlPath;
+      if (
+        this.options.multiplex === true
+        && controlPath
+        && this.controlMaster
+        && this.controlMasterReady
+      ) {
+        const executable = this.options.executable ?? "ssh";
+        const port = parseSshPort(this.options.port);
+        const args: string[] = [];
+        if (this.options.configFile) args.push("-F", this.options.configFile);
+        if (port !== undefined) args.push("-p", String(port));
+        args.push(
+          "-o",
+          `BatchMode=${this.options.batchMode === false ? "no" : "yes"}`,
+          "-S",
+          controlPath,
+          "-O",
+          mode,
+          this.options.target,
+        );
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          try {
+            const child = this.spawnFn(executable, args, {
+              env: process.env,
+              stdio: "ignore",
+              windowsHide: true,
+            });
+            const timeout = setTimeout(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {}
+              finish();
+            }, 1_500);
+            timeout.unref?.();
+            child.once("error", () => {
+              clearTimeout(timeout);
+              finish();
+            });
+            child.once("close", () => {
+              clearTimeout(timeout);
+              finish();
+            });
+          } catch {
+            finish();
+          }
+        });
+      }
+
+      const master = this.controlMaster;
+      this.controlMaster = undefined;
+      this.controlMasterReady = false;
+      if (master) {
+        try {
+          master.kill("SIGTERM");
+        } catch {}
+      }
+
+      if (this.controlDirectory) {
+        try {
+          rmSync(this.controlDirectory, { recursive: true, force: true });
+        } catch {}
+      }
+      this.controlClosed = true;
+      this.pendingControlClose = undefined;
+    })();
+    const tracked = pending.finally(() => {
+      if (this.controlClosePromise === tracked) this.controlClosePromise = undefined;
+    });
+    this.controlClosePromise = tracked;
+    return tracked;
+  }
+
+  async dispose(options: SshDisposeOptions = {}): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disconnectListeners.clear();
+    this.runner.dispose();
+
+    const requestedMode = options.preserveBackgroundSessions ? "stop" : "exit";
+    this.pendingControlClose = this.pendingControlClose === "exit"
+      || requestedMode === "exit"
+      ? "exit"
+      : "stop";
+    if (this.backgroundLeaseCount > 0) return;
+    await this.closeControl(this.pendingControlClose);
+  }
+}
+
+export interface RemoteProcessLaunch {
+  file: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+}
+
+export function validateRunOptions(options: SshRunOptions): void {
+  if (options.signal?.aborted) throw new Error("aborted");
+  if (
+    options.timeoutSeconds !== undefined
+    && (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0)
+  ) {
+    throw new Error("SSH timeout must be a positive number of seconds");
+  }
+}
+
+/** Shared stdio, completion, timeout and cancellation for local channel processes. */
+export class RemoteProcessRunner {
+  private readonly children = new Set<ChildProcess>();
+
+  constructor(private readonly spawnFn: SpawnFunction = spawn) {}
+
+  dispose(): void {
+    for (const child of this.children) {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+    this.children.clear();
+  }
+
+  async run(
+    { file: executable, args, env, cwd }: RemoteProcessLaunch,
+    options: SshRunOptions,
+    windowsClient = false,
+  ): Promise<SshRunResult> {
+    const completionFilter = options.completion
+      ? new SshCompletionFrameFilter(options.completion)
+      : undefined;
+
     // Windows OpenSSH's ssh.exe can wedge when spawned with anonymous pipes:
     // the client stops exiting once the remote command produces output, and
     // piped stdin can hang it entirely. For the Windows client, drive stdio
@@ -607,6 +760,7 @@ export class OpenSshClient implements SshRemoteClient {
     try {
       child = this.spawnFn(executable, args, {
         env,
+        cwd,
         stdio: windowsClient
           ? [stdinFd ?? "ignore", stdoutFd!, stderrFd!]
           : ["pipe", "pipe", "pipe"],
@@ -812,124 +966,7 @@ export class OpenSshClient implements SshRemoteClient {
       if (options.signal?.aborted) onAbort();
 
       child.stdin?.on("error", () => {});
-      child.stdin?.end(hasInput ? options.input : undefined);
+      child.stdin?.end(options.input);
     });
-  }
-
-  async runChecked(
-    command: string,
-    options?: SshRunOptions,
-  ): Promise<SshRunResult> {
-    const result = await this.run(command, options);
-    if (result.exitCode === 0) return result;
-    const detail = boundedErrorText(result.stderr);
-    throw new Error(
-      `SSH command failed (${result.exitCode ?? "signal"})${detail ? `: ${detail}` : ""}`,
-    );
-  }
-
-  private closeControl(mode: "stop" | "exit"): Promise<void> {
-    if (this.controlClosed) return Promise.resolve();
-    if (this.controlClosePromise) return this.controlClosePromise;
-
-    const pending = (async () => {
-      this.controlClosing = true;
-      const controlPath = this.options.controlPath;
-      if (
-        this.options.multiplex === true
-        && controlPath
-        && this.controlMaster
-        && this.controlMasterReady
-      ) {
-        const executable = this.options.executable ?? "ssh";
-        const port = parseSshPort(this.options.port);
-        const args: string[] = [];
-        if (this.options.configFile) args.push("-F", this.options.configFile);
-        if (port !== undefined) args.push("-p", String(port));
-        args.push(
-          "-o",
-          `BatchMode=${this.options.batchMode === false ? "no" : "yes"}`,
-          "-S",
-          controlPath,
-          "-O",
-          mode,
-          this.options.target,
-        );
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            resolve();
-          };
-          try {
-            const child = this.spawnFn(executable, args, {
-              env: process.env,
-              stdio: "ignore",
-              windowsHide: true,
-            });
-            const timeout = setTimeout(() => {
-              try {
-                child.kill("SIGKILL");
-              } catch {}
-              finish();
-            }, 1_500);
-            timeout.unref?.();
-            child.once("error", () => {
-              clearTimeout(timeout);
-              finish();
-            });
-            child.once("close", () => {
-              clearTimeout(timeout);
-              finish();
-            });
-          } catch {
-            finish();
-          }
-        });
-      }
-
-      const master = this.controlMaster;
-      this.controlMaster = undefined;
-      this.controlMasterReady = false;
-      if (master) {
-        try {
-          master.kill("SIGTERM");
-        } catch {}
-      }
-
-      if (this.controlDirectory) {
-        try {
-          rmSync(this.controlDirectory, { recursive: true, force: true });
-        } catch {}
-      }
-      this.controlClosed = true;
-      this.pendingControlClose = undefined;
-    })();
-    const tracked = pending.finally(() => {
-      if (this.controlClosePromise === tracked) this.controlClosePromise = undefined;
-    });
-    this.controlClosePromise = tracked;
-    return tracked;
-  }
-
-  async dispose(options: SshDisposeOptions = {}): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.disconnectListeners.clear();
-    for (const child of this.children) {
-      try {
-        child.kill("SIGTERM");
-      } catch {}
-    }
-    this.children.clear();
-
-    const requestedMode = options.preserveBackgroundSessions ? "stop" : "exit";
-    this.pendingControlClose = this.pendingControlClose === "exit"
-      || requestedMode === "exit"
-      ? "exit"
-      : "stop";
-    if (this.backgroundLeaseCount > 0) return;
-    await this.closeControl(this.pendingControlClose);
   }
 }

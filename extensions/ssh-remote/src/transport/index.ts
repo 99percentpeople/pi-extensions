@@ -1,3 +1,4 @@
+import { RshClient } from "./rsh.ts";
 import { spawn } from "node:child_process";
 import {
   OpenSshClient,
@@ -675,6 +676,7 @@ export function createSshTransportClient(
   options: SshClientOptions,
   factoryOptions: SshTransportFactoryOptions = {},
 ): SshRemoteClient {
+  if (options.rsh) return new RshClient(options);
   const platform = factoryOptions.platform ?? process.platform;
   const preference = factoryOptions.preference ?? "auto";
   const createOpenSsh = factoryOptions.createOpenSsh ?? ((value) => new OpenSshClient(value));

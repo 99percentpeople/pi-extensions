@@ -2,7 +2,9 @@ import {
   SshPasswordCancelledError,
   SshPasswordFailedError,
 } from "../transport/password-resolver.ts";
+import { RemoteCommandError } from "../transport/rsh.ts";
 import type { SshExecutor, SshRunResult } from "../transport/client.ts";
+import { checkRemoteShellChannel } from "./channel-check.ts";
 import { UnixBashAdapter } from "./unix.ts";
 import type {
   RemoteAdapter,
@@ -10,7 +12,7 @@ import type {
   RemoteWorkspace,
   SelectRemoteAdapterOptions,
 } from "./types.ts";
-import { WindowsPowerShellAdapter } from "./windows.ts";
+import { buildPowerShellInvocation, WindowsPowerShellAdapter } from "./windows.ts";
 
 export interface SelectedRemote {
   adapter: RemoteAdapter;
@@ -58,7 +60,10 @@ async function remoteCommandExists(
   // PowerShell; its absence on Unix yields undefined.
   const psProbe = await runUnchecked(() =>
     executor.run(
-      `powershell -NoProfile -NonInteractive -Command "if (Get-Command '${command}' -ErrorAction SilentlyContinue) { Write-Output ok }"`,
+      buildPowerShellInvocation(
+        "powershell",
+        `if (Get-Command '${command}' -ErrorAction SilentlyContinue) { Write-Output ok }`,
+      ),
       { timeoutSeconds: 10 },
     )
   );
@@ -156,6 +161,7 @@ function fatalProbeFailure(
   value: unknown,
   options: FatalProbeOptions = {},
 ): Error | undefined {
+  if (value instanceof RemoteCommandError) return undefined;
   if (value instanceof FatalSshProbeError) return value;
   if (value instanceof SshPasswordCancelledError || value instanceof SshPasswordFailedError) {
     return value;
@@ -398,15 +404,22 @@ export async function selectRemoteAdapter(
       });
       continue;
     }
+    let workspace: RemoteWorkspace;
     try {
-      const workspace = await adapter.inspectWorkspace(options.requestedCwd);
-      return { adapter, workspace, warnings };
+      workspace = await adapter.inspectWorkspace(options.requestedCwd);
     } catch (error) {
       // Connection, authentication, and cancellation errors affect every
       // candidate. Stop immediately instead of reporting one copy per shell.
       throwIfFatalProbeFailure(error);
       failures.push({ shell, reason: boundedProbeError(error) });
+      continue;
     }
+    // A broken channel affects every shell. Never try a different candidate
+    // or publish this workspace after a failed binary round-trip.
+    if (executor.transport === "rsh") {
+      await checkRemoteShellChannel(executor, shell, options.signal);
+    }
+    return { adapter, workspace, warnings };
   }
 
   const expected = options.expectedPlatform && options.expectedShell

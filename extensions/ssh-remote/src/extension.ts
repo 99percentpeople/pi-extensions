@@ -12,6 +12,7 @@ import {
   type BashOperations,
   type EditToolDetails,
   type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -77,6 +78,12 @@ import {
   createSshTransportClient,
   type SshPasswordProvider,
 } from "./transport/index.ts";
+import { RemoteShellChannels } from "./transport/rsh.ts";
+import {
+  parseConnectArgs,
+  registerConnectionFlags,
+  resolveConnectionOptions,
+} from "./connection-options.ts";
 import { SshPasswordResolver } from "./transport/password-resolver.ts";
 
 const STATUS_KEY = "ssh-remote";
@@ -147,14 +154,28 @@ export interface SshEnvironmentEvent {
   error?: string;
 }
 
-interface ConnectionIntent {
-  target: string;
-  requestedCwd?: string;
+interface ConnectionIntent extends ParsedSshTarget {
+  rshId?: string;
   configFile?: string;
-  port?: number;
+  transportPreference?: SshTransportPreference;
   shellPreference?: SshShellPreference;
   storedState?: SshSessionState;
   persistOnSuccess: boolean;
+}
+
+function storedIntent(session: SshSessionState, persistOnSuccess = false): ConnectionIntent {
+  return {
+    target: session.target,
+    rshId: session.rshId,
+    channel: session.channel,
+    requestedCwd: session.remoteCwd,
+    configFile: session.configFile,
+    port: session.port,
+    // storedState pins the shell for this workspace only. A subsequent
+    // switch to another host should probe its own shell.
+    storedState: session,
+    persistOnSuccess,
+  };
 }
 
 interface ActiveConnection {
@@ -204,15 +225,6 @@ function defaultLoadPreviousSessionState(
   return findSshSessionState(manager.getBranch());
 }
 
-function parseTransportPreference(
-  value: unknown,
-  fallback: SshTransportPreference,
-): SshTransportPreference {
-  if (value === undefined || value === "") return fallback;
-  if (value === "auto" || value === "openssh" || value === "ssh2") return value;
-  throw new Error("--ssh-transport must be one of: auto, openssh, ssh2");
-}
-
 function isSshAuthenticationFailure(error: unknown): boolean {
   const visited = new Set<unknown>();
   let current = error;
@@ -232,22 +244,6 @@ function isSshAuthenticationFailure(error: unknown): boolean {
     current = current instanceof Error ? current.cause : undefined;
   }
   return false;
-}
-
-function parseShellPreference(value: unknown): SshShellPreference {
-  if (value === undefined || value === "") return "auto";
-  if (
-    value === "auto"
-    || value === "bash"
-    || value === "zsh"
-    || value === "pwsh"
-    || value === "powershell"
-  ) {
-    return value;
-  }
-  throw new Error(
-    "--ssh-shell must be one of: auto, bash, zsh, pwsh, powershell",
-  );
 }
 
 function sameStoredTarget(
@@ -293,6 +289,7 @@ function monitorSshClient(
     options: { signal?: AbortSignal } | undefined,
   ): void => {
     if (options?.signal?.aborted) return;
+    if (client.transport === "rsh" && !(value instanceof Error)) return;
     if (
       value
       && typeof value === "object"
@@ -468,7 +465,7 @@ function remoteSessionLabel(
   branch?: string,
   title?: string,
 ): string {
-  const location = `SSH ${formatRemoteLocation(session)}${branch ? ` (${branch})` : ""}`;
+  const location = `${session.rshId ? "RSH" : "SSH"} ${formatRemoteLocation(session)}${branch ? ` (${branch})` : ""}`;
   return title ? `${location} • ${title}` : location;
 }
 
@@ -622,23 +619,8 @@ export function createSshRemoteExtension(
       },
     });
 
-    pi.registerFlag("ssh", {
-      description:
-        "SSH remote workspace: host, host:path, host:port, or host:port:path",
-      type: "string",
-    });
-    pi.registerFlag("ssh-config", {
-      description: "Alternate local OpenSSH config file used with --ssh",
-      type: "string",
-    });
-    pi.registerFlag("ssh-shell", {
-      description: "Remote shell: auto, bash, zsh, pwsh, or powershell",
-      type: "string",
-    });
-    pi.registerFlag("ssh-transport", {
-      description: "SSH transport: auto, openssh, or ssh2",
-      type: "string",
-    });
+    const readConnectionFlags = registerConnectionFlags(pi);
+    const channels = new RemoteShellChannels(config.channels);
 
     let runtime: RuntimeState = { kind: "disabled" };
     let autoSessionName: string | undefined;
@@ -667,16 +649,18 @@ export function createSshRemoteExtension(
       pi.events.emit(SSH_ENVIRONMENT_EVENT, event);
     };
 
-    registerRemoteWorkspaceFiles(pi, () =>
-      runtime.kind === "active" ? runtime : undefined,
-    );
+    registerRemoteWorkspaceFiles(pi, () => {
+      if (runtime.kind === "failed") return `SSH remote is unavailable: ${runtime.error}`;
+      if (runtime.kind === "connecting") return `SSH is connecting to ${runtime.intent.target}`;
+      return runtime.kind === "active" ? runtime : undefined;
+    });
 
     const updateStatus = (ctx: ExtensionContext): void => {
       if (runtime.kind === "disabled") {
         ctx.ui.setStatus(STATUS_KEY, undefined);
         return;
       }
-      const prefix = ctx.ui.theme.fg("muted", "SSH:");
+      const prefix = ctx.ui.theme.fg("muted", runtime.intent?.rshId ? "RSH:" : "SSH:");
       const [color, label] =
         runtime.kind === "connecting"
           ? (["warning", "Connecting"] as const)
@@ -858,7 +842,7 @@ export function createSshRemoteExtension(
       const previousActive = runtime.kind === "active" ? runtime : undefined;
       const preservePreviousOnFailure = previousActive !== undefined
         && (source === "command" || source === "tool");
-      const aiPasswordAuthDisabled = source === "tool" && !config.aiPasswordAuth;
+      const aiPasswordAuthDisabled = !intent.rshId && source === "tool" && !config.aiPasswordAuth;
       runtime = { kind: "connecting", intent };
       updateStatus(ctx);
       emitEnvironmentEvent({
@@ -873,15 +857,19 @@ export function createSshRemoteExtension(
       let observeClientFailures = false;
       try {
         if (signal?.aborted) throw new Error("SSH connection cancelled");
-        const transport = parseTransportPreference(
-          pi.getFlag("ssh-transport"),
-          config.transport,
-        );
+        const transport = intent.transportPreference ?? config.transport;
+        const rsh = channels.resolve(intent.rshId);
+        if (rsh && intent.configFile) {
+          throw new Error("--ssh-config cannot be combined with a remote shell channel");
+        }
+        if (rsh && intent.transportPreference && transport !== "auto") {
+          throw new Error("Choose either a remote shell channel or an explicit SSH transport");
+        }
         const clientOptions: SshClientOptions = {
           target: intent.target,
           port: intent.port,
           configFile: intent.configFile,
-          executable: platform === "win32" ? "ssh.exe" : undefined,
+          ...(rsh ? { rsh, localCwd: ctx.cwd } : { executable: platform === "win32" ? "ssh.exe" : undefined }),
           connectTimeoutSeconds: CONNECT_TIMEOUT_SECONDS,
           batchMode: true,
         };
@@ -909,7 +897,7 @@ export function createSshRemoteExtension(
             }
           : undefined);
         const passwordProvider: SshPasswordProvider | undefined =
-          config.passwordPrompt && !aiPasswordAuthDisabled
+          !rsh && config.passwordPrompt && !aiPasswordAuthDisabled
           ? {
               cached: (endpoint) => passwordResolver.cachedPassword(endpoint),
               retry: (endpoint, error) => passwordResolver.retryPassword(
@@ -938,6 +926,7 @@ export function createSshRemoteExtension(
         client = createdClient;
         const requestedCwd = intent.storedState?.remoteCwd ?? intent.requestedCwd;
         const selected = await selectRemote(client, {
+          signal,
           localPlatform: platform,
           preference: shellPreference,
           expectedPlatform: intent.storedState?.remotePlatform,
@@ -963,6 +952,8 @@ export function createSshRemoteExtension(
         const session: SshSessionState = {
           version: SSH_SESSION_STATE_VERSION,
           target: intent.target,
+          ...(rsh && { rshId: rsh.id }),
+          ...(intent.channel && { channel: intent.channel }),
           port: intent.port,
           remotePlatform: selected.workspace.platform,
           remoteShell: selected.workspace.shell,
@@ -1046,9 +1037,9 @@ export function createSshRemoteExtension(
             ? client.reusesConnection
               ? "OpenSSH/multiplexed"
               : "OpenSSH/single-use"
-            : "custom transport";
+            : rsh ? `rsh/${rsh.label}` : "custom transport";
         ctx.ui.notify(
-          `SSH remote active: ${formatRemoteLocation(session)} `
+          `${rsh ? "Remote shell active" : "SSH remote active"}: ${formatRemoteLocation(session)} `
             + `(${session.remotePlatform}/${session.remoteShell}; ${transportLabel})`,
           "info",
         );
@@ -1216,7 +1207,7 @@ export function createSshRemoteExtension(
         if (runtime.kind === "connecting") {
           throw new Error(`SSH is still connecting to ${runtime.intent.target}`);
         }
-        throw new Error("The current workspace is local; use /ssh-connect first");
+        throw new Error("The current workspace is local; use /ssh <target> first");
       }
       const active = runtime;
       // ssh_cd receives an explicitly remote path. Do not use mapCwd here:
@@ -1268,7 +1259,7 @@ export function createSshRemoteExtension(
         }
         updateStatus(ctx);
         ctx.ui.notify(
-          `SSH remote cwd changed: ${formatRemoteLocation(session)}`,
+          `${session.rshId ? "Remote" : "SSH remote"} cwd changed: ${formatRemoteLocation(session)}`,
           "info",
         );
         emitEnvironmentEvent({
@@ -1292,38 +1283,26 @@ export function createSshRemoteExtension(
       }
     };
 
-    const createExplicitIntent = (
-      value: string,
-      ctx: ExtensionContext,
-    ): ConnectionIntent => {
-      const parsed = parseSshTarget(value);
-      const configFlag = pi.getFlag("ssh-config") as string | undefined;
-      return {
-        ...parsed,
-        configFile: configFlag ? expandLocalPath(configFlag, ctx.cwd) : undefined,
-        shellPreference: parseShellPreference(pi.getFlag("ssh-shell")),
-        persistOnSuccess: true,
-      };
-    };
-
     const formatStatus = (ctx: ExtensionContext): string => {
       if (runtime.kind === "disabled") {
         return `Workspace: local\ncwd: ${ctx.cwd}`;
       }
       if (runtime.kind === "connecting") {
-        return `Workspace: SSH connecting\ntarget: ${runtime.intent.target}`;
+        return `Workspace: ${runtime.intent.rshId ? "remote shell" : "SSH"} connecting\ntarget: ${runtime.intent.target}`;
       }
       if (runtime.kind === "failed") {
         return [
-          "Workspace: SSH unavailable",
+          runtime.intent?.rshId ? "Workspace: remote shell unavailable" : "Workspace: SSH unavailable",
           runtime.intent?.target ? `target: ${runtime.intent.target}` : undefined,
           `error: ${runtime.error}`,
         ].filter((line): line is string => Boolean(line)).join("\n");
       }
       return [
-        "Workspace: SSH",
+        runtime.session.rshId ? "Workspace: remote shell" : "Workspace: SSH",
         "connection: reachable",
-        `SSH target: ${runtime.session.target}`,
+        `${runtime.session.rshId ? "Remote" : "SSH"} target: ${runtime.session.target}`,
+        runtime.session.channel ? `channel: ${runtime.session.channel}` : undefined,
+        runtime.client.options.rsh ? `launcher: ${runtime.client.options.rsh.label}` : undefined,
         `platform: ${runtime.session.remotePlatform}`,
         `shell: ${runtime.session.remoteShell}`,
         `transport: ${runtime.client.transport ?? "custom"}${runtime.client.reusesConnection === undefined ? "" : runtime.client.reusesConnection ? " (reused)" : " (single-use)"}`,
@@ -1346,20 +1325,20 @@ export function createSshRemoteExtension(
       ctx: ExtensionContext,
     ): ConnectionIntent | undefined => {
       const stored = findSshSessionState(ctx.sessionManager.getBranch());
-      const sshFlag = pi.getFlag("ssh") as string | undefined;
-      const configFlag = pi.getFlag("ssh-config") as string | undefined;
-      const configFile = configFlag
-        ? expandLocalPath(configFlag, ctx.cwd)
-        : undefined;
-      const shellPreference = parseShellPreference(pi.getFlag("ssh-shell"));
+      const { location, ...options } = resolveConnectionOptions(
+        readConnectionFlags(), ctx.cwd, channels, stored?.rshId !== undefined,
+      );
+      const { rshId, configFile, shellPreference, transportPreference } = options;
       if (stored) {
+        if (rshId !== undefined && rshId !== stored.rshId) {
+          throw new Error("The resumed session uses a different remote shell channel");
+        }
         const explicitShell = shellPreference !== "auto"
           ? shellPreference
           : undefined;
-        if (sshFlag) {
-          const parsed = parseSshTarget(sshFlag);
+        if (location) {
           const effectiveConfig = configFile ?? stored.configFile;
-          if (!sameStoredTarget(parsed, effectiveConfig, stored)) {
+          if (!sameStoredTarget(location, effectiveConfig, stored)) {
             throw new Error(
               `The resumed session is bound to ${formatRemoteLocation(stored)}; `
                 + "the current --ssh arguments select a different workspace.",
@@ -1367,50 +1346,22 @@ export function createSshRemoteExtension(
           }
         } else if (configFile && configFile !== stored.configFile) {
           throw new Error("The resumed session uses a different OpenSSH config file");
-        } else if (explicitShell && explicitShell !== stored.remoteShell) {
+        }
+        if (explicitShell && explicitShell !== stored.remoteShell) {
           throw new Error("The resumed session uses a different remote shell");
         }
-        return {
-          target: stored.target,
-          requestedCwd: stored.remoteCwd,
-          configFile: stored.configFile,
-          port: stored.port,
-          shellPreference: explicitShell ?? stored.remoteShell,
-          storedState: stored,
-          persistOnSuccess: false,
-        };
+        return { ...storedIntent(stored), shellPreference, transportPreference };
       }
 
-      if (sshFlag) {
-        const parsed = parseSshTarget(sshFlag);
-        return {
-          ...parsed,
-          configFile,
-          shellPreference,
-          persistOnSuccess: true,
-        };
-      }
-
-      if (configFile || shellPreference !== "auto") {
-        throw new Error(
-          "--ssh-config and --ssh-shell require --ssh for a new remote session",
-        );
+      if (location) return { ...location, ...options, persistOnSuccess: true };
+      if (configFile || shellPreference !== "auto" || rshId) {
+        throw new Error("Connection options require --ssh for a new remote session");
       }
 
       if (event.reason === "new" && event.previousSessionFile) {
         try {
           const inherited = loadPreviousSessionState(event.previousSessionFile);
-          if (inherited) {
-            return {
-              target: inherited.target,
-              requestedCwd: inherited.remoteCwd,
-              configFile: inherited.configFile,
-              port: inherited.port,
-              shellPreference: inherited.remoteShell,
-              storedState: inherited,
-              persistOnSuccess: false,
-            };
-          }
+          if (inherited) return { ...storedIntent(inherited, true), transportPreference };
         } catch {
           // A missing or unreadable previous session should not prevent /new.
         }
@@ -1776,34 +1727,44 @@ export function createSshRemoteExtension(
       emitBackgroundBackend(ctx);
     };
 
-    pi.registerCommand("ssh-connect", {
-      description: "Connect or switch the current session to an SSH workspace: /ssh-connect <[user@]host[:port][:path]>",
-      handler: async (args, ctx) => {
+    const showStatus = async (ctx: ExtensionContext): Promise<void> => {
+      await refreshConnectionStatus(ctx);
+      ctx.ui.notify(formatStatus(ctx), runtime.kind === "failed" ? "error" : "info");
+    };
+
+    const connectCommand = {
+      description: "Show live status or connect with /ssh [channel/][user@]host[:port][:path] [options]",
+      getArgumentCompletions(prefix: string) {
+        const items = Object.keys(config.channels ?? {})
+          .filter((name) => name.startsWith(prefix))
+          .sort()
+          .map((name) => ({ value: `${name}/`, label: `${name}/` }));
+        return items.length ? items : null;
+      },
+      async handler(args: string, ctx: ExtensionCommandContext) {
+        if (!args.trim()) return showStatus(ctx);
         await ctx.waitForIdle();
-        const target = args.trim();
-        if (!target) {
-          ctx.ui.notify(
-            "Usage: /ssh-connect <[user@]host[:port][:path]>",
-            "warning",
-          );
-          return;
-        }
         if (runtime.kind === "connecting") {
           ctx.ui.notify(`SSH is still connecting to ${runtime.intent.target}`, "warning");
           return;
         }
         try {
-          const intent = createExplicitIntent(target, ctx);
+          const { location, ...options } = resolveConnectionOptions(parseConnectArgs(args), ctx.cwd, channels);
+          if (!location) throw new Error("Missing SSH target");
           ensureRemoteRouting(ctx);
-          await connect(intent, ctx, "command");
+          await connect({ ...location, ...options, persistOnSuccess: true }, ctx, "command");
         } catch (error) {
-          ctx.ui.notify(
-            error instanceof Error ? error.message : String(error),
-            "error",
-          );
+          if (runtime.kind === "disabled") {
+            ensureRemoteRouting(ctx);
+            fail(ctx, error);
+            return;
+          }
+          ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
         }
       },
-    });
+    };
+    pi.registerCommand("ssh", connectCommand);
+    pi.registerCommand("ssh-connect", { ...connectCommand, description: "Alias for /ssh" });
 
     pi.registerCommand("ssh-exit", {
       description: "Exit the SSH workspace and return this session to its local workspace",
@@ -1842,13 +1803,7 @@ export function createSshRemoteExtension(
 
     pi.registerCommand("ssh-status", {
       description: "Live-check and show the active local or SSH workspace status",
-      handler: async (_args, ctx) => {
-        await refreshConnectionStatus(ctx);
-        ctx.ui.notify(
-          formatStatus(ctx),
-          runtime.kind === "failed" ? "error" : "info",
-        );
-      },
+      handler: (_args, ctx) => showStatus(ctx),
     });
 
     pi.registerCommand("ssh-reconnect", {
@@ -1924,7 +1879,7 @@ export function createSshRemoteExtension(
         promptSnippet: "Connect or switch the current session to an SSH workspace",
         promptGuidelines: [
           "Use ssh_connect when the user asks to enter an SSH workspace or switch directly from the active SSH target to another one; do not call ssh_exit before switching targets.",
-          "Before calling ssh_connect, tell the user that Pi may show one or more SSH password prompts when AI password auth is enabled and that they must enter each password themselves within 60 seconds; never ask the user to send a password in chat.",
+          "Pass only a target. The user selects any custom remote shell channel locally. When using SSH, tell the user that Pi may show one or more SSH password prompts when AI password auth is enabled and that they must enter each password themselves within 60 seconds; never ask the user to send a password in chat.",
           "If AI password auth is disabled and key authentication fails, ssh_connect fails immediately and recommends configuring SSH key-based login; do not retry until the key or setting changes.",
           "If ssh_connect fails from a local workspace, it returns to local automatically; if a target switch fails, the previous SSH workspace remains active. Do not call ssh_exit just to clean up either failure.",
           "Do not combine ssh_connect with workspace file or shell operations in the same tool batch; connect first, then inspect the resulting SSH environment.",
@@ -1949,7 +1904,20 @@ export function createSshRemoteExtension(
           if (runtime.kind === "connecting") {
             throw new Error(`SSH is still connecting to ${runtime.intent.target}`);
           }
-          const intent = createExplicitIntent(params.target, ctx);
+          // The model can switch targets on a user-selected channel, but
+          // cannot select a launcher or pass user-only connection options.
+          const current = runtime.kind === "disabled" ? undefined : runtime.intent;
+          const parsed = parseSshTarget(params.target, current?.rshId ? "rsh" : "ssh");
+          if (parsed.channel) throw new Error("Only the user can select a channel with /ssh");
+          const intent: ConnectionIntent = {
+            ...parsed,
+            channel: current?.channel,
+            rshId: current?.rshId,
+            configFile: current?.configFile,
+            shellPreference: current?.shellPreference ?? "auto",
+            transportPreference: current?.transportPreference,
+            persistOnSuccess: true,
+          };
           ensureRemoteRouting(ctx);
           const attempt = await connect(
             intent,
@@ -2160,13 +2128,15 @@ export function createSshRemoteExtension(
     });
 
     pi.on("session_tree", async (_event, ctx) => {
-      const environment = findSshEnvironmentState(ctx.sessionManager.getBranch());
       try {
+        const environment = findSshEnvironmentState(ctx.sessionManager.getBranch());
         if (environment?.mode === "remote") {
           const stored = environment.session;
           if (
             runtime.kind === "active"
             && runtime.session.target === stored.target
+            && runtime.session.rshId === stored.rshId
+            && runtime.session.channel === stored.channel
             && runtime.session.port === stored.port
             && runtime.session.remotePlatform === stored.remotePlatform
             && runtime.session.remoteShell === stored.remoteShell
@@ -2176,25 +2146,19 @@ export function createSshRemoteExtension(
             return;
           }
           ensureRemoteRouting(ctx);
-          await connect({
-            target: stored.target,
-            requestedCwd: stored.remoteCwd,
-            configFile: stored.configFile,
-            port: stored.port,
-            shellPreference: stored.remoteShell,
-            storedState: stored,
-            persistOnSuccess: false,
-          }, ctx, "tree");
+          await connect(storedIntent(stored), ctx, "tree");
           return;
         }
         if (runtime.kind !== "disabled") {
           await disconnect(ctx, "tree", { persist: false });
         }
       } catch (error) {
-        ctx.ui.notify(
-          `Could not restore SSH environment for this branch: ${error instanceof Error ? error.message : String(error)}`,
-          "error",
-        );
+        if (runtime.kind === "active") {
+          runtime.removeDisconnectListener?.();
+          await runtime.client.dispose({ preserveBackgroundSessions: true });
+        }
+        ensureRemoteRouting(ctx);
+        fail(ctx, error);
       }
     });
 
@@ -2296,6 +2260,7 @@ export function createSshRemoteExtension(
         content =
           `SSH Remote workspace context (authoritative at the start of this run): ${formatRemoteLocation(runtime.session)} `
           + `(${runtime.session.remotePlatform}/${runtime.session.remoteShell}). `
+          + (runtime.session.rshId ? "This workspace uses a user-selected remote shell channel. " : "")
           + "The read, write, edit, bash, optional grep/find/ls, workspace-file providers, and user ! commands operate on this remote workspace. "
           + `${shellGuidance} Pi's local cwd (${ctx.cwd}) is only the local session anchor; do not treat it as the project filesystem.`;
       } else if (runtime.kind === "failed") {
@@ -2338,6 +2303,12 @@ export {
   parseSshTarget,
   selectRemoteAdapter,
 };
+export {
+  createRemoteShellChannel,
+  RshClient,
+  type ChannelConfig,
+  type RemoteShellChannel,
+} from "./transport/rsh.ts";
 export { Ssh2Client, Ssh2ConnectionError } from "./transport/ssh2-client.ts";
 export {
   Ssh2CompatibilityError,

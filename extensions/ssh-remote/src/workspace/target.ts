@@ -8,23 +8,39 @@ import {
 import { posix, win32 } from "node:path";
 
 export interface ParsedSshTarget {
+  channel?: string;
   target: string;
   port?: number;
   requestedCwd?: string;
 }
 
-function assertSafeTarget(target: string): void {
-  if (!target) throw new Error("SSH target cannot be empty");
-  if (target.startsWith("-")) {
-    throw new Error(`SSH target cannot start with '-': ${target}`);
-  }
-  if (/[\s\0\r\n]/.test(target)) {
-    throw new Error("SSH target cannot contain whitespace or control characters");
-  }
+export function isChannelName(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
 }
 
-function normalizeBracketedTarget(user: string | undefined, host: string): string {
-  return `${user ?? ""}${host}`;
+/** A channel receives the device name as a single argv entry, including internal spaces. */
+export function targetValidationError(target: string, mode: "ssh" | "rsh"): string | undefined {
+  if (!target) return "SSH target cannot be empty";
+  if (target.includes("/")) return "Invalid remote shell channel or target";
+  if (target.startsWith("-")) return "Remote target cannot start with '-'";
+  if (/\p{Cc}|[^\S ]/u.test(target)) return "Remote target cannot contain control characters or non-space whitespace";
+  if (mode === "ssh" && target.includes(" ")) return "SSH target cannot contain whitespace or control characters";
+  if (target.trim() !== target) return "Remote target cannot start or end with a space";
+}
+
+function splitTarget(input: string): { target: string; suffix?: string } {
+  const bracketed = /^(?:([^@\s]+)@)?\[([^\]\s]+)\](?::(.*))?$/.exec(input);
+  if (bracketed) {
+    const user = bracketed[1] ? `${bracketed[1]}@` : "";
+    return { target: user + bracketed[2], suffix: bracketed[3] };
+  }
+
+  const separator = input.indexOf(":");
+  const target = separator === -1 ? input : input.slice(0, separator);
+  if (target.includes("[") || target.includes("]")) {
+    throw new Error(`Malformed bracketed SSH target: ${target}`);
+  }
+  return { target, suffix: separator === -1 ? undefined : input.slice(separator + 1) };
 }
 
 /**
@@ -57,12 +73,12 @@ function parseSuffix(
 }
 
 /**
- * Parse rsync-style SSH locations such as host:/srv/project or unified
- * host:2201:/srv/project targets. IPv6 literals must use brackets, for
+ * Parse [channel/]host:2201:/srv/project targets. A slash after the first
+ * colon belongs to the path. IPv6 literals must use brackets, for
  * example user@[2001:db8::1]:2201:/srv/project.
  */
-export function parseSshTarget(value: string): ParsedSshTarget {
-  const input = value.trim();
+export function parseSshTarget(value: string, mode: "ssh" | "rsh" = "ssh"): ParsedSshTarget {
+  let input = value.trim();
   if (!input) {
     throw new Error(
       "--ssh requires a host, host:path, host:port, or host:port:path value",
@@ -72,27 +88,16 @@ export function parseSshTarget(value: string): ParsedSshTarget {
     throw new Error("SSH location cannot contain control characters");
   }
 
-  const bracketed = /^(?:([^@\s]+)@)?\[([^\]\s]+)\](?::(.*))?$/.exec(input);
-  if (bracketed) {
-    const target = normalizeBracketedTarget(
-      bracketed[1] ? `${bracketed[1]}@` : undefined,
-      bracketed[2],
-    );
-    assertSafeTarget(target);
-    return { target, ...parseSuffix(bracketed[3], input) };
+  const prefix = /^([^:/]*)\//.exec(input);
+  if (prefix) {
+    if (!isChannelName(prefix[1])) throw new Error("Invalid remote shell channel name");
+    input = input.slice(prefix[0].length);
   }
-
-  const separator = input.indexOf(":");
-  const target = separator === -1 ? input : input.slice(0, separator);
-  assertSafeTarget(target);
-  if (target.includes("[") || target.includes("]")) {
-    throw new Error(`Malformed bracketed SSH target: ${target}`);
-  }
-
-  return {
-    target,
-    ...parseSuffix(separator === -1 ? undefined : input.slice(separator + 1), input),
-  };
+  const channel = prefix ? { channel: prefix[1] } : {};
+  const { target, suffix } = splitTarget(input);
+  const error = targetValidationError(target, prefix ? "rsh" : mode);
+  if (error) throw new Error(error);
+  return { ...channel, target, ...parseSuffix(suffix, input) };
 }
 
 export function shellQuote(value: string): string {

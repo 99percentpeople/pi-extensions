@@ -69,13 +69,22 @@ function createRemoteWorkspaceFiles(
 
 export function registerRemoteWorkspaceFiles(
   pi: ExtensionAPI,
-  getConnection: () => RemoteWorkspaceFileConnection | undefined,
+  getConnection: () => RemoteWorkspaceFileConnection | string | undefined,
 ): void {
   registerWorkspaceFileProvider(
     pi,
     "@99percentpeople/pi-ssh-remote",
     ({ cwd }) => {
       const connection = getConnection();
+      // Claim the provider even while unavailable. Declining a claim gives
+      // consumers a writable local filesystem during a failed connection.
+      if (typeof connection === "string") {
+        const unavailable = (): never => { throw new Error(connection); };
+        return {
+          resolvePath: unavailable, extname: unavailable, dirname: unavailable,
+          exists: unavailable, readFile: unavailable, mkdir: unavailable, writeFile: unavailable,
+        };
+      }
       return connection ? createRemoteWorkspaceFiles(connection, cwd) : undefined;
     },
   );

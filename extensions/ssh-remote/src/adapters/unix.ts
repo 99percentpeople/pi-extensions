@@ -1,3 +1,10 @@
+import { randomBytes } from "node:crypto";
+import {
+  buildUnixBackgroundProbeCommand,
+  buildUnixBackgroundShellCommand,
+  buildUnixBackgroundSignalCommand,
+} from "../background/unix.ts";
+import { runControlledCommand } from "./controlled-command.ts";
 import type { SshExecutor, SshRunOptions } from "../transport/client.ts";
 import {
   mapCwdToRemote,
@@ -130,6 +137,31 @@ export function buildUnixBashCommand(
   return `cd -- ${shellQuote(cwd)} && ${remoteSessionExports(env)}exec ${shell} -c ${shellQuote(command)}`;
 }
 
+async function stopUnixCommand(executor: SshExecutor, token: string): Promise<void> {
+  const control = { signal: AbortSignal.timeout(6_000) };
+  const finished = async (): Promise<boolean> => {
+    const probe = await executor.runChecked(buildUnixBackgroundProbeCommand(token), control);
+    const status = probe.stdout.toString("utf8").trim();
+    if (status === "PI_SSH_BG_STATUS=finished") return true;
+    if (status === "PI_SSH_BG_STATUS=running") return false;
+    throw new Error("Invalid remote process status");
+  };
+  // The signal script waits for the supervisor to publish its record and
+  // gives TERM a grace period. Probe before escalating a surviving command.
+  const term = await executor.run(
+    buildUnixBackgroundSignalCommand(token, "SIGTERM", { stopSurvivors: true }),
+    control,
+  );
+  if (term.exitCode !== 0 && term.exitCode !== 77) {
+    throw new Error("Remote TERM failed");
+  }
+  if (await finished()) return;
+  const kill = await executor.run(buildUnixBackgroundSignalCommand(token, "SIGKILL"), control);
+  if ((kill.exitCode !== 0 && kill.exitCode !== 77) || !await finished()) {
+    throw new Error("Remote KILL failed");
+  }
+}
+
 export class UnixBashAdapter implements RemoteAdapter {
   readonly platform = "unix" as const;
   readonly shell: UnixUserShell;
@@ -200,10 +232,18 @@ export class UnixBashAdapter implements RemoteAdapter {
   }
 
   async fileExists(path: string, signal?: AbortSignal): Promise<boolean> {
-    const result = await this.executor.run(
-      `test -e ${shellQuote(this.fromToolPath(path))}`,
-      { signal },
-    );
+    const test = `test -e ${shellQuote(this.fromToolPath(path))}`;
+    if (this.executor.transport === "rsh") {
+      // A launcher may use exit 1 for connection failure as well as a failed test.
+      const result = await this.executor.runChecked(
+        `if ${test}; then printf 1; else printf 0; fi`,
+        { signal },
+      );
+      const exists = result.stdout.toString("utf8");
+      if (exists !== "1" && exists !== "0") throw new Error("Invalid remote file existence response");
+      return exists === "1";
+    }
+    const result = await this.executor.run(test, { signal });
     if (result.exitCode === 255) {
       throw new Error("SSH transport failed (ssh exited with code 255)");
     }
@@ -483,11 +523,19 @@ exit 0
     options: SshRunOptions & { env?: NodeJS.ProcessEnv } = {},
   ): Promise<number | null> {
     const { env, ...runOptions } = options;
-    const result = await this.executor.run(
-      this.buildShellCommand(command, cwd, env),
-      runOptions,
-    );
-    if (result.exitCode === 255) {
+    const script = this.buildShellCommand(command, cwd, env);
+    if (this.executor.transport === "rsh" && (options.signal || options.timeoutSeconds !== undefined)) {
+      const token = randomBytes(16).toString("hex");
+      const result = await runControlledCommand(
+        this.executor,
+        buildUnixBackgroundShellCommand(script, token, true),
+        runOptions,
+        () => stopUnixCommand(this.executor, token),
+      );
+      return result.exitCode;
+    }
+    const result = await this.executor.run(script, runOptions);
+    if (this.executor.transport !== "rsh" && result.exitCode === 255) {
       throw new Error("SSH transport failed (ssh exited with code 255)");
     }
     return result.exitCode;

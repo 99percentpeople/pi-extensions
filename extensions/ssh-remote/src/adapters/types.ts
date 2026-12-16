@@ -78,6 +78,7 @@ export interface RemoteAdapter {
 }
 
 export interface SelectRemoteAdapterOptions {
+  signal?: AbortSignal;
   localPlatform?: NodeJS.Platform;
   preference?: SshShellPreference;
   expectedPlatform?: RemotePlatform;
