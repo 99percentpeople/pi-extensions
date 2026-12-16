@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   SshPasswordCancelledError,
   SshPasswordFailedError,
@@ -25,7 +26,7 @@ function createAdapter(
   executor: SshExecutor,
   shell: RemoteShell,
   localPlatform: NodeJS.Platform,
-): RemoteAdapter {
+): UnixBashAdapter | WindowsPowerShellAdapter {
   return shell === "bash" || shell === "zsh" || shell === "sh"
     ? new UnixBashAdapter(executor, localPlatform, shell)
     : new WindowsPowerShellAdapter(executor, shell, localPlatform);
@@ -42,32 +43,27 @@ function createAdapter(
 async function remoteCommandExists(
   executor: SshExecutor,
   command: string,
+  signal?: AbortSignal,
 ): Promise<boolean | undefined> {
-  const shProbeOptions = { allowUnknownExit255: true } as const;
-  const shProbe = await runUnchecked(() =>
-    executor.run(
-      `sh -c 'command -v ${command} >/dev/null 2>&1 && printf ok || printf no'`,
-      { timeoutSeconds: 10 },
-    ),
-    shProbeOptions,
+  const shProbe = await runProbe(
+    executor,
+    `sh -c 'command -v ${command} >/dev/null 2>&1 && printf ok || printf no'`,
+    { signal, allowUnknownExit255: true },
   );
-  if (shProbe) throwIfFatalProbeFailure(shProbe, shProbeOptions);
   if (shProbe?.exitCode === 0) {
     return shProbe.stdout.toString("utf8").trim() === "ok";
   }
   // The probe did not run because sh is unavailable (normally Windows).
   // Terminal transport/authentication failures were already rethrown. Ask
   // PowerShell; its absence on Unix yields undefined.
-  const psProbe = await runUnchecked(() =>
-    executor.run(
-      buildPowerShellInvocation(
-        "powershell",
-        `if (Get-Command '${command}' -ErrorAction SilentlyContinue) { Write-Output ok }`,
-      ),
-      { timeoutSeconds: 10 },
-    )
+  const psProbe = await runProbe(
+    executor,
+    buildPowerShellInvocation(
+      "powershell",
+      `if (Get-Command '${command}' -ErrorAction SilentlyContinue) { Write-Output ok }`,
+    ),
+    { signal },
   );
-  if (psProbe) throwIfFatalProbeFailure(psProbe);
   if (psProbe?.exitCode === 0) {
     return psProbe.stdout.toString("utf8").trim() === "ok";
   }
@@ -131,10 +127,10 @@ function rawProbeFailure(value: unknown): {
   const message = compactFailureText(
     value instanceof Error ? value.message : String(value),
   );
-  const status = /SSH command failed \((\d+|signal)\)/i.exec(message)?.[1];
+  const status = /(?:SSH|Remote) command failed \((\d+|signal)\)/i.exec(message)?.[1];
   return {
     message,
-    detail: message.replace(/^SSH command failed \([^)]*\):?\s*/i, ""),
+    detail: message.replace(/^(?:SSH|Remote) command failed \([^)]*\):?\s*/i, ""),
     exitCode: status === undefined
       ? undefined
       : status === "signal"
@@ -144,12 +140,43 @@ function rawProbeFailure(value: unknown): {
 }
 
 interface FatalProbeOptions {
+  channel?: boolean;
   /**
    * A remote Windows launcher can return 255 when the probed POSIX shell is
    * missing. Permit only an otherwise-unclassified 255 where that absence is
    * expected; authentication and recognizable transport failures still win.
    */
   allowUnknownExit255?: boolean;
+}
+
+function channelReason(detail: string): string {
+  return compactFailureText(detail.replace(/^error:\s*/i, ""), 200);
+}
+
+// Only classify failures during discovery. An external launcher can return
+// any remote exit code, including 255, for an ordinary command.
+function channelProbeFailure(value: unknown): Error | undefined {
+  if (isRunResult(value) && value.exitCode === 0) return undefined;
+  const { detail, exitCode } = rawProbeFailure(value);
+  const reason = channelReason(detail);
+  if (value instanceof Error) {
+    if (/^(?:aborted|cancelled)$/i.test(value.message)) return value;
+    const timeout = /^timeout:([\d.]+)$/.exec(value.message);
+    if (timeout) return new Error(`Channel probe timed out after ${timeout[1]} seconds.`, { cause: value });
+    if ("code" in value && (value.code === "ENOENT" || value.code === "EACCES")) {
+      const path = "path" in value ? `: ${value.path}` : "";
+      const message = value.code === "ENOENT" ? "Launcher not found" : "Cannot execute launcher";
+      return new Error(message + path, { cause: value });
+    }
+  }
+  if (
+    exitCode === null || SSH_CONNECTION_FAILURE.test(reason) || SSH_AUTHENTICATION_FAILURE.test(reason)
+    || /\bunknown (?:paired )?(?:device|peer|host|target)\b|(?:^|\s)(?:offline|not paired|not connected)\b/i.test(reason)
+    || /^permission denied\b/i.test(reason)
+  ) {
+    return new Error(reason || "Channel closed during connection.", { cause: value });
+  }
+  return undefined;
 }
 
 /**
@@ -161,6 +188,7 @@ function fatalProbeFailure(
   value: unknown,
   options: FatalProbeOptions = {},
 ): Error | undefined {
+  if (options.channel) return channelProbeFailure(value);
   if (value instanceof RemoteCommandError) return undefined;
   if (value instanceof FatalSshProbeError) return value;
   if (value instanceof SshPasswordCancelledError || value instanceof SshPasswordFailedError) {
@@ -243,17 +271,27 @@ export function classifySshTransportFailure(value: unknown): Error | undefined {
   return fatalProbeFailure(value);
 }
 
-/** Run a shell-discovery probe while preserving terminal SSH failures. */
-async function runUnchecked<T>(
-  run: () => Promise<T>,
-  options?: FatalProbeOptions,
-): Promise<T | undefined> {
+/** Apply the same transport checks to a failed exit and a thrown probe error. */
+async function runProbe(
+  executor: SshExecutor,
+  command: string,
+  options: { signal?: AbortSignal; allowUnknownExit255?: boolean },
+): Promise<SshRunResult | undefined> {
+  const check = { channel: executor.transport === "rsh", allowUnknownExit255: options.allowUnknownExit255 };
+  let result: SshRunResult;
   try {
-    return await run();
+    result = await executor.run(command, { timeoutSeconds: 10, signal: options.signal });
   } catch (error) {
-    throwIfFatalProbeFailure(error, options);
+    throwIfFatalProbeFailure(error, check);
+    // Channel run() returns a status for remote command failures. A thrown
+    // launch error here happened before any shell could be identified.
+    if (check.channel && !(error instanceof RemoteCommandError)) {
+      throw new Error(channelReason(rawProbeFailure(error).detail) || "Could not start the channel.", { cause: error });
+    }
     return undefined;
   }
+  if (result.exitCode !== 0) throwIfFatalProbeFailure(result, check);
+  return result;
 }
 
 interface RemoteHostProbe {
@@ -278,20 +316,16 @@ interface RemoteHostProbe {
  * Windows host without `sh` cannot run the probe (empty stdout, non-zero
  * exit) and is reported as "windows".
  */
-async function probeRemoteHost(executor: SshExecutor): Promise<RemoteHostProbe> {
+async function probeRemoteHost(executor: SshExecutor, signal?: AbortSignal): Promise<RemoteHostProbe> {
   const unknown = { kind: "unknown", loginShell: "" } as const;
-  const shProbeOptions = { allowUnknownExit255: true } as const;
-  const result = await runUnchecked(() =>
-    executor.run(
-      `sh -c 'p=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7); `
-        + `[ -n "$p" ] || p=$(readlink -f /bin/sh 2>/dev/null); `
-        + `n="\${p##*/}"; printf "unix:%s" "$n"'`,
-      { timeoutSeconds: 10 },
-    ),
-    shProbeOptions,
+  const result = await runProbe(
+    executor,
+    `sh -c 'p=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7); `
+      + `[ -n "$p" ] || p=$(readlink -f /bin/sh 2>/dev/null); `
+      + `n="\${p##*/}"; printf "unix:%s" "$n"'`,
+    { signal, allowUnknownExit255: true },
   );
   if (!result) return unknown;
-  throwIfFatalProbeFailure(result, shProbeOptions);
   const text = result.stdout.toString("utf8").replace(/\r/g, "").trim();
   const match = /^unix:([^:]*)$/.exec(text);
   if (result.exitCode === 0 && match) {
@@ -305,6 +339,40 @@ async function probeRemoteHost(executor: SshExecutor): Promise<RemoteHostProbe> 
   return unknown;
 }
 
+/**
+ * A Windows channel can resolve sh to an MSYS installation that stalls on
+ * piped input. Give fast POSIX hosts a single probe. If it is still pending,
+ * only a positive native Windows response can supersede it.
+ */
+async function probeChannelHost(executor: SshExecutor, signal?: AbortSignal): Promise<RemoteHostProbe> {
+  const stop = new AbortController();
+  const probeSignal = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+  const posix = probeRemoteHost(executor, probeSignal);
+  const windows = async (): Promise<RemoteHostProbe> => {
+    try {
+      await delay(750, undefined, { signal: probeSignal });
+      const result = await executor.run(
+        buildPowerShellInvocation(
+          "powershell",
+          "if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { Write-Output PI_WINDOWS }",
+        ),
+        { timeoutSeconds: 10, signal: probeSignal },
+      );
+      if (result.exitCode === 0 && result.stdout.toString("utf8").trim() === "PI_WINDOWS") {
+        return { kind: "windows", loginShell: "" };
+      }
+    } catch {
+      // Missing PowerShell or a cancelled secondary probe leaves sh in charge.
+    }
+    return posix;
+  };
+  try {
+    return await Promise.race([posix, windows()]);
+  } finally {
+    stop.abort();
+  }
+}
+
 async function shellCandidates(
   executor: SshExecutor,
   options: SelectRemoteAdapterOptions,
@@ -313,23 +381,16 @@ async function shellCandidates(
   if (options.expectedShell) return [options.expectedShell];
   const preference = options.preference ?? "auto";
   if (preference === "auto") {
-    // One round trip classifies the host and detects the login shell; the
-    // candidate list is then validated for real by inspectWorkspace.
-    const probe = await probeRemoteHost(executor);
-    if (probe.kind === "unix" && probe.loginShell === "zsh") {
-      // A Zsh login shell implies zsh is installed (the passwd entry or the
-      // /bin/sh symlink can only point at a working binary), so use it.
-      return ["zsh"];
+    const probe = executor.transport === "rsh"
+      ? await probeChannelHost(executor, options.signal)
+      : await probeRemoteHost(executor, options.signal);
+    if (probe.kind === "unix") {
+      return probe.loginShell === "zsh" ? ["zsh", "bash", "sh"] : ["bash", "sh"];
     }
     if (probe.kind === "windows") {
-      // No sh on Windows: skip the futile Bash attempt and go straight to
-      // PowerShell.
       return ["pwsh", "powershell"];
     }
-    // Unix without a Zsh login shell, or an unknown host: deterministic
-    // order with Bash first, then sh for ash-only hosts (OpenWrt, Alpine,
-    // busybox containers). Control scripts run through sh on every host,
-    // so the sh candidate fails only when inspectWorkspace can't run.
+    // Only an inconclusive probe needs candidates for both platforms.
     return ["bash", "sh", "pwsh", "powershell"];
   }
 
@@ -337,7 +398,7 @@ async function shellCandidates(
   // probe result (no sh on Windows) leaves the preference in charge; the
   // inspectWorkspace probe below validates it for real.
   if (preference === "zsh" || preference === "bash") {
-    const exists = await remoteCommandExists(executor, preference);
+    const exists = await remoteCommandExists(executor, preference, options.signal);
     if (exists === false) {
       warnings.push(
         `The remote host does not provide ${preference}; falling back to sh`,
@@ -350,7 +411,10 @@ async function shellCandidates(
     const candidates: RemoteShell[] = preference === "pwsh"
       ? ["pwsh", "powershell"]
       : ["powershell", "pwsh"];
-    const exists = await remoteCommandExists(executor, candidates[0]);
+    // The channel can invoke the requested executable directly. Do not
+    // require a working sh just to discover a Windows shell.
+    if (executor.transport === "rsh") return candidates;
+    const exists = await remoteCommandExists(executor, candidates[0], options.signal);
     if (exists === false) {
       warnings.push(
         `The remote host does not provide ${candidates[0]}; falling back to ${candidates[1]}`,
@@ -362,34 +426,30 @@ async function shellCandidates(
   return [preference];
 }
 
-function boundedProbeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return compactFailureText(message, 240);
-}
-
-interface ShellProbeFailure {
-  shell: RemoteShell;
-  reason: string;
-}
-
-function formatProbeFailures(failures: readonly ShellProbeFailure[]): string {
-  const grouped = new Map<string, RemoteShell[]>();
-  for (const failure of failures) {
-    const shells = grouped.get(failure.reason) ?? [];
-    shells.push(failure.shell);
-    grouped.set(failure.reason, shells);
+function shellFailureMessage(failures: unknown[], expected?: RemoteShell): string {
+  // Unfamiliar launchers can have their own diagnostics. Keep a shared
+  // reason once, without printing individual probes or their command text.
+  const first = failures[0];
+  if (failures.length > 1 && first instanceof RemoteCommandError && failures.every(
+    (error) => error instanceof RemoteCommandError && error.message === first.message,
+  )) {
+    const { detail, exitCode } = rawProbeFailure(first);
+    const reason = channelReason(detail);
+    if (reason && exitCode !== 127 && !/PI_SSH_|-EncodedCommand|command -v/i.test(reason)) {
+      return reason;
+    }
   }
-  const details = Array.from(grouped, ([reason, shells]) =>
-    `${shells.join("/")}: ${reason}`
-  ).join(" | ");
-  return details.length > 800 ? `${details.slice(0, 800)}…` : details;
+  return expected
+    ? `The saved remote shell (${expected}) is unavailable.`
+    : "No usable remote shell found. Check the target or set --ssh-shell.";
 }
 
 export async function selectRemoteAdapter(
   executor: SshExecutor,
   options: SelectRemoteAdapterOptions = {},
 ): Promise<SelectedRemote> {
-  const failures: ShellProbeFailure[] = [];
+  const channel = executor.transport === "rsh";
+  const failures: unknown[] = [];
   const warnings: string[] = [];
   for (const shell of await shellCandidates(executor, options, warnings)) {
     const adapter = createAdapter(
@@ -398,38 +458,48 @@ export async function selectRemoteAdapter(
       options.localPlatform ?? process.platform,
     );
     if (options.expectedPlatform && adapter.platform !== options.expectedPlatform) {
-      failures.push({
-        shell,
-        reason: `expected ${options.expectedPlatform}, adapter is ${adapter.platform}`,
-      });
+      failures.push(new Error(`Expected ${options.expectedPlatform}, got ${adapter.platform}`));
       continue;
     }
     let workspace: RemoteWorkspace;
     try {
-      workspace = await adapter.inspectWorkspace(options.requestedCwd);
+      workspace = await adapter.inspectWorkspace();
     } catch (error) {
       // Connection, authentication, and cancellation errors affect every
       // candidate. Stop immediately instead of reporting one copy per shell.
-      throwIfFatalProbeFailure(error);
-      failures.push({ shell, reason: boundedProbeError(error) });
+      throwIfFatalProbeFailure(error, { channel });
+      failures.push(error);
       continue;
     }
-    // A broken channel affects every shell. Never try a different candidate
-    // or publish this workspace after a failed binary round-trip.
-    if (executor.transport === "rsh") {
-      await checkRemoteShellChannel(executor, shell, options.signal);
+    // The environment frame already established a working shell. A bad
+    // directory or a broken launcher cannot be fixed by changing shells.
+    if (options.requestedCwd) {
+      try {
+        workspace = await adapter.resolveDirectory(workspace, options.requestedCwd);
+      } catch (error) {
+        throwIfFatalProbeFailure(error, { channel });
+        const { detail, exitCode } = rawProbeFailure(error);
+        if (exitCode === undefined) throw error;
+        const message = /^Remote directory does not exist:/i.test(detail)
+          ? detail
+          : `Cannot open remote directory: ${options.requestedCwd}`;
+        throw new Error(message, { cause: error });
+      }
+    }
+    if (channel) {
+      try {
+        await checkRemoteShellChannel(executor, shell, options.signal);
+      } catch (error) {
+        throw channelProbeFailure(error) ?? error;
+      }
+      if (failures.length && (options.preference === "pwsh" || options.preference === "powershell")) {
+        warnings.push(`Could not use ${options.preference}; falling back to ${shell}`);
+      }
     }
     return { adapter, workspace, warnings };
   }
 
-  const expected = options.expectedPlatform && options.expectedShell
-    ? ` Expected ${options.expectedPlatform}/${options.expectedShell}.`
-    : "";
-  throw new Error(
-    `Could not find a supported remote shell.${expected} `
-      + "The host must provide Unix Bash, Zsh, or POSIX sh, PowerShell 7, or Windows PowerShell 5.1. "
-      + `Probe results: ${formatProbeFailures(failures)}`,
-  );
+  throw new AggregateError(failures, shellFailureMessage(failures, options.expectedShell));
 }
 
 export { UnixBashAdapter } from "./unix.ts";

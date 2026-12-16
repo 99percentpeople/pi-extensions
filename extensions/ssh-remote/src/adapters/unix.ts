@@ -192,11 +192,12 @@ export class UnixBashAdapter implements RemoteAdapter {
 
     const home = validateUnixPath("HOME", parts[0]);
     const initialCwd = validateUnixPath("working directory", parts[1]);
-    if (!requestedCwd) {
-      return { platform: this.platform, shell: this.shell, home, cwd: initialCwd };
-    }
+    const workspace = { platform: this.platform, shell: this.shell, home, cwd: initialCwd };
+    return requestedCwd ? this.resolveDirectory(workspace, requestedCwd) : workspace;
+  }
 
-    const requested = normalizeRemoteHomePath(requestedCwd, home);
+  async resolveDirectory(workspace: RemoteWorkspace, requestedCwd: string): Promise<RemoteWorkspace> {
+    const requested = normalizeRemoteHomePath(requestedCwd, workspace.home);
     const resolved = await this.executor.runChecked(
       `cd -- ${shellQuote(requested)} && printf '\\036PI_SSH_UNIX_CWD\\037%s\\036' "$(pwd -P)"`,
       { timeoutSeconds: 15 },
@@ -206,7 +207,7 @@ export class UnixBashAdapter implements RemoteAdapter {
       throw new Error(`Could not resolve remote Unix working directory: ${requestedCwd}`);
     }
     const cwd = validateUnixPath("working directory", cwdPayload);
-    return { platform: this.platform, shell: this.shell, home, cwd };
+    return { ...workspace, cwd };
   }
 
   toToolPath(path: string, workspace: RemoteWorkspace): string {

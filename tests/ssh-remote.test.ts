@@ -4563,22 +4563,93 @@ test("auto mode reuses the remote login shell (zsh)", async () => {
   assert.equal(selected.adapter.shell, "bash");
 });
 
-test("selectRemoteAdapter aggregates only genuine shell incompatibilities", async () => {
+test("unsupported shells produce one short error without probe commands or a shell list", async () => {
   const client = new FakeSshClient({ target: "devbox" });
   client.inspectShells.clear();
 
   await assert.rejects(
     selectRemoteAdapter(client, { preference: "auto" }),
     (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /^Could not find a supported remote shell\./);
-      assert.match(error.message, /Unix Bash, Zsh, or POSIX sh/);
-      assert.match(error.message, /Probe results:/);
-      assert.doesNotMatch(error.message, /SSH connection (?:failed|timed out)/);
-      assert.ok(error.message.length <= 1_100, "shell diagnostics should stay bounded");
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors.length, 2);
+      assert.match(error.message, /^No usable remote shell found\./);
+      assert.doesNotMatch(error.message, /Probe results|bash|zsh|pwsh|powershell|command -v|PI_SSH/i);
+      assert.ok(error.message.length < 100);
       return true;
     },
   );
+  assert.ok(client.calls.every(({ command }) => !command.includes("-EncodedCommand")));
+  await assert.rejects(
+    selectRemoteAdapter(client, { expectedPlatform: "unix", expectedShell: "bash" }),
+    { message: "The saved remote shell (bash) is unavailable." },
+  );
+});
+
+test("channel connection failures report one cause without probing other shells", async () => {
+  const unknown = 'Unknown paired device "devbox"';
+  const harness = createExtensionHarness({ flag: "devbox", rsh: "bridge exec" });
+  let attempts = 0;
+  createSshRemoteExtension({
+    createClient: (options) => ({
+      options, transport: "rsh", dispose() {},
+      async run() {
+        attempts++;
+        return { stdout: Buffer.alloc(0), stderr: Buffer.from(`Error: ${unknown}\n`), exitCode: 1 };
+      },
+      async runChecked() { attempts++; throw new Error("unexpected probe"); },
+    }),
+  })(harness.pi);
+  await harness.emit("session_start", { reason: "startup" });
+  assert.equal(attempts, 1);
+  assert.deepEqual(harness.notifications.filter((n) => n.level === "error"), [{ message: unknown, level: "error" }]);
+  assert.equal(harness.statuses.get("ssh-remote"), "RSH: Disconnected");
+  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  assert.ok(harness.notifications.at(-1)!.message.endsWith("error: " + unknown));
+  assert.equal(findSshSessionState(harness.entries), undefined);
+});
+
+test("a shared launcher error is shown once even when it is unfamiliar", async () => {
+  const client = new RshClient({ target: "devbox", rsh: createRemoteShellChannel({ command: "bridge" }) });
+  client.run = async () => ({
+    stdout: Buffer.alloc(0), stderr: Buffer.from("Error: Relay quota exhausted\n"), exitCode: 1,
+  });
+  try {
+    await assert.rejects(selectRemoteAdapter(client), { message: "Relay quota exhausted" });
+  } finally {
+    client.dispose();
+  }
+});
+
+test("channel startup errors do not suggest checking sshd", async () => {
+  for (const [failure, message] of [
+    [new Error("timeout:10"), "Channel probe timed out after 10 seconds."],
+    [new Error("Error: Invalid launcher argument"), "Invalid launcher argument"],
+    [Object.assign(new Error("spawn bridge ENOENT"), { code: "ENOENT", path: "bridge" }), "Launcher not found: bridge"],
+    [Object.assign(new Error("spawn bridge EACCES"), { code: "EACCES", path: "bridge" }), "Cannot execute launcher: bridge"],
+  ] as const) {
+    let attempts = 0;
+    const run = async () => { attempts++; throw failure; };
+    await assert.rejects(selectRemoteAdapter({ transport: "rsh", run, runChecked: run }), { message });
+    assert.equal(attempts, 1);
+  }
+});
+
+test("invalid remote directories stop discovery once the environment is known", async () => {
+  const unix = new FakeSshClient({ target: "devbox" });
+  const windows = new FakeWindowsSshClient();
+  for (const [client, path, detail, message] of [
+    [unix, "/missing", "sh: cd: can't cd to /missing", "Cannot open remote directory: /missing"],
+    [windows, "C:\\missing", "Remote directory does not exist: C:\\missing", "Remote directory does not exist: C:\\missing"],
+  ] as const) {
+    let checks = 0;
+    const inspect = client.runChecked.bind(client);
+    client.runChecked = async (command, options) => {
+      if (++checks === 1) return inspect(command, options);
+      throw new Error("SSH command failed (1): " + detail);
+    };
+    await assert.rejects(selectRemoteAdapter(client, { requestedCwd: path }), { message });
+    assert.equal(checks, 2, "one environment probe and one directory check");
+  }
 });
 
 test("auto mode falls back to the sh symlink target when getent is missing", async () => {
@@ -5287,6 +5358,121 @@ test("a channel must pass a binary and command round-trip before a workspace is 
   }
 });
 
+function channelCheckResponse(options: SshRunOptions): SshRunResult {
+  assert.ok(Buffer.isBuffer(options.input));
+  return {
+    stdout: Buffer.concat([Buffer.from("PI channel check\n"), options.input]),
+    stderr: Buffer.from("PI_CHANNEL_STDERR"),
+    exitCode: 37,
+  };
+}
+
+test("a Windows channel with a stalled sh probe selects PowerShell and cancels sh", { timeout: 5000 }, async () => {
+  const windows = new FakeWindowsSshClient();
+  let cancelled = false;
+  let checked = false;
+  const remote = await selectRemoteAdapter({
+    transport: "rsh",
+    async run(command, options = {}) {
+      if (command.includes("getent passwd")) {
+        return new Promise<SshRunResult>((_, reject) => {
+          options.signal?.addEventListener("abort", () => {
+            cancelled = true;
+            reject(new Error("aborted"));
+          }, { once: true });
+        });
+      }
+      const script = decodePowerShellInvocation(command);
+      if (script.includes("PI_WINDOWS")) {
+        assert.match(script, /Win32NT/);
+        return { stdout: Buffer.from("PI_WINDOWS\r\n"), stderr: Buffer.alloc(0), exitCode: 0 };
+      }
+      checked = true;
+      return channelCheckResponse(options);
+    },
+    runChecked: windows.runChecked.bind(windows),
+  });
+  assert.equal(cancelled, true);
+  assert.equal(checked, true);
+  assert.equal(remote.workspace.platform, "windows");
+  assert.equal(remote.workspace.shell, "pwsh");
+});
+
+test("a channel can discover Windows when missing sh returns 255", async () => {
+  const windows = new FakeWindowsSshClient();
+  const remote = await selectRemoteAdapter({
+    transport: "rsh",
+    async run(command, options = {}) {
+      if (command.includes("getent passwd")) {
+        return { exitCode: 255, stdout: Buffer.alloc(0), stderr: Buffer.from("sh: not found") };
+      }
+      return channelCheckResponse(options);
+    },
+    runChecked: windows.runChecked.bind(windows),
+  });
+  assert.equal(remote.workspace.shell, "pwsh");
+});
+
+test("an explicit PowerShell channel never requires a POSIX probe", async () => {
+  for (const preference of ["pwsh", "powershell"] as const) {
+    const windows = new FakeWindowsSshClient();
+    const commands: string[] = [];
+    const remote = await selectRemoteAdapter({
+      transport: "rsh",
+      async run(command, options = {}) {
+        commands.push(command);
+        return channelCheckResponse(options);
+      },
+      runChecked: windows.runChecked.bind(windows),
+    }, { preference });
+    assert.equal(remote.workspace.shell, preference);
+    assert.equal(windows.calls.length, 1);
+    assert.equal(commands.length, 1);
+    assert.ok(commands[0].startsWith(preference + ".exe "));
+  }
+});
+
+test("cancelling channel discovery stops the pending shell probe without trying another shell", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const pending = selectRemoteAdapter({
+    transport: "rsh",
+    async run(_command, options = {}) {
+      attempts++;
+      return new Promise<SshRunResult>((_, reject) => {
+        options.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+    async runChecked() { throw new Error("unexpected inspection"); },
+  }, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, /aborted/);
+  assert.equal(attempts, 1);
+});
+
+test("a slow Unix channel keeps its login shell if the Windows probe fails", { timeout: 5000 }, async () => {
+  const unix = new FakeSshClient({ target: "devbox" });
+  unix.userShell = "zsh";
+  let resume!: () => void;
+  const ready = new Promise<void>((resolve) => { resume = resolve; });
+  const remote = await selectRemoteAdapter({
+    transport: "rsh",
+    async run(command, options = {}) {
+      if (command.includes("getent passwd")) {
+        await ready;
+        return unix.run(command, options);
+      }
+      if (command.startsWith("powershell.exe ")) {
+        resume();
+        throw new Error("PowerShell unavailable");
+      }
+      return channelCheckResponse(options);
+    },
+    runChecked: unix.runChecked.bind(unix),
+  });
+  assert.equal(remote.workspace.shell, "zsh");
+});
+
 test("PowerShell channel check uses byte streams and a bounded stdin read", async () => {
   const run = async (command: string, options: SshRunOptions = {}) => {
     const script = decodePowerShellInvocation(command);
@@ -5296,11 +5482,7 @@ test("PowerShell channel check uses byte streams and a bounded stdin read", asyn
     assert.match(script, /while \(\$offset -lt \$bytes.Length\)/);
     assert.match(script, new RegExp("New-Object byte\\[\\] " + options.input.length));
     assert.match(script, /exit 37/);
-    return {
-      stdout: Buffer.concat([Buffer.from("PI channel check\n"), options.input]),
-      stderr: Buffer.from("PI_CHANNEL_STDERR"),
-      exitCode: 37,
-    };
+    return channelCheckResponse(options);
   };
   for (const shell of ["pwsh", "powershell"] as const) {
     await checkRemoteShellChannel({ transport: "rsh", run, runChecked: run }, shell);

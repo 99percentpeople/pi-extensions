@@ -681,7 +681,10 @@ export function createSshRemoteExtension(
       const message = error instanceof Error ? error.message : String(error);
       runtime = { kind: "failed", intent, error: message };
       updateStatus(ctx);
-      ctx.ui.notify(`SSH remote unavailable: ${message}`, "error");
+      const diagnostic = intent?.rshId || /^SSH (?:connection|authentication|transport)\b/i.test(message)
+        ? message
+        : `SSH remote unavailable: ${message}`;
+      ctx.ui.notify(diagnostic, "error");
     };
 
     const markConnectionLost = (

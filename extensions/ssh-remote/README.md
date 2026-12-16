@@ -43,16 +43,20 @@ conversation history stay on the local machine.
 
 ## Demo
 
-Switch the same Pi conversation into a disposable SSH workspace and run a
-command in its remote cwd. Every visible host, user, and path is fictional:
+**One conversation, two workspaces.** The demo project's `! ./status`
+shows `2.4.0` locally and `2.3.0` after `/ssh devbox:~/shop`. Select the
+remote file with `@VERSION` and ask Pi to go one patch above the local
+version. Pi remembers `2.4.0` and updates devbox to `2.4.1`. After
+`/ssh-exit`, the same command confirms the local copy is unchanged.
 
-![SSH Remote workspace demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote.gif)
+![Pi updates VERSION on devbox and returns to the unchanged local project](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote.gif)
 
-With Background Tasks installed, start `htop` in a remote PTY, attach to its
-live screen, interact with it, and press `Ctrl+]` to detach without stopping the
-task:
+**Remote tasks stay on their host.** With Background Tasks installed, start
+`htop` on `devbox`, open it with `/bg-attach` and detach with `Ctrl+]`.
+After `/ssh-exit`, use `/bg-attach` again to return to the same running
+process from your local workspace.
 
-![SSH Remote htop demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
+![Pi reattaches to the same remote htop process after switching back to local](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
 
 ## Contents
 
@@ -610,14 +614,20 @@ The default is automatic detection:
 pi --ssh devbox --ssh-shell auto
 ```
 
-SSH Remote first probes through POSIX `sh`, which also distinguishes Unix from
-a native Windows host:
+SSH Remote first probes through POSIX `sh` to identify the host and login shell.
+On external channels, a slow `sh` probe also triggers a native Windows check.
+This handles Windows machines where an MSYS installation provides `sh.exe`
+but it stalls on piped input. An explicit `--ssh-shell pwsh` or
+`--ssh-shell powershell` on a channel skips `sh` entirely.
 
-- a Unix account whose login shell is Zsh uses Zsh;
-- other Unix hosts try Bash, then POSIX `sh` for ash-only systems;
-- Windows hosts try PowerShell 7, then Windows PowerShell 5.1;
-- when probing is inconclusive, the same deterministic candidate order is
-  validated during workspace inspection.
+- Unix accounts with Zsh as their login shell try Zsh, then Bash, then POSIX `sh`.
+- Other Unix hosts try Bash, then POSIX `sh` for ash-only systems.
+- Windows hosts try PowerShell 7, then Windows PowerShell 5.1.
+- If detection is inconclusive, Pi tries the Unix shells before PowerShell.
+
+Pi stops probing on a recognized device, connection or authentication error
+and shows a single diagnostic. Once a shell responds, Pi checks the requested
+directory once and reports any directory error directly.
 
 Choose a shell explicitly when needed:
 

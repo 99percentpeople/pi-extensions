@@ -429,11 +429,12 @@ ${writeFrameScript("PI_SSH_WINDOWS_ENV", ["$homePath", "$cwdPath"])}
     }
     const home = validateWindowsPath("HOME", parts[0]);
     const initialCwd = validateWindowsPath("working directory", parts[1]);
-    if (!requestedCwd) {
-      return { platform: this.platform, shell: this.shell, home, cwd: initialCwd };
-    }
+    const workspace = { platform: this.platform, shell: this.shell, home, cwd: initialCwd };
+    return requestedCwd ? this.resolveDirectory(workspace, requestedCwd) : workspace;
+  }
 
-    const requested = resolveWindowsRemotePath(requestedCwd, home, initialCwd);
+  async resolveDirectory(workspace: RemoteWorkspace, requestedCwd: string): Promise<RemoteWorkspace> {
+    const requested = resolveWindowsRemotePath(requestedCwd, workspace.home, workspace.cwd);
     const cwdBody = `
 $requested = ${utf8BytesExpression(requested)}
 if (-not [IO.Directory]::Exists($requested)) { throw "Remote directory does not exist: $requested" }
@@ -450,7 +451,7 @@ ${writeFrameScript("PI_SSH_WINDOWS_CWD", ["$cwdPath"])}
       throw new Error(`Could not resolve remote Windows working directory: ${requestedCwd}`);
     }
     const cwd = validateWindowsPath("working directory", cwdPayload);
-    return { platform: this.platform, shell: this.shell, home, cwd };
+    return { ...workspace, cwd };
   }
 
   toToolPath(path: string, workspace: RemoteWorkspace): string {

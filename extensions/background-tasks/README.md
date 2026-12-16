@@ -17,8 +17,9 @@ chat, and the status widget tracks it:
 
 ![background-tasks demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/background-tasks.gif)
 
-The same start → attach → detach workflow works for a remote TUI when SSH Remote
-is active—here, `htop` runs in a remote PTY:
+With SSH Remote, start `htop` on `devbox` and attach with `/bg-attach`.
+Detach with `Ctrl+]`, return to your local workspace with `/ssh-exit`, and
+run `/bg-attach` again to pick up the same remote process.
 
 ![background-tasks SSH Remote htop demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
 
