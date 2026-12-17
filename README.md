@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/github/license/99percentpeople/pi-extensions)](LICENSE)
 
 A focused collection of extensions for the [Pi coding agent](https://pi.dev/).
-Add background tasks, remote SSH workspaces, PowerShell support, Codex subscription
+Add desktop automation, background tasks, remote SSH workspaces, PowerShell support, Codex subscription
 tools, cursor effects, folded reasoning, or a compact todo workflow without
 installing an all-in-one bundle.
 
@@ -30,6 +30,7 @@ capabilities you need.
 | --- | --- | --- |
 | [Background Tasks](extensions/background-tasks/README.md) | [![background-tasks](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-background-tasks?label=background-tasks)](https://www.npmjs.com/package/@99percentpeople/pi-background-tasks) | Pipe and PTY background tasks with attach, logs, waits, input, signals, and local or SSH-backed execution |
 | [Codex API](extensions/codex-api/README.md) | [![codex-api](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-codex-api?label=codex-api)](https://www.npmjs.com/package/@99percentpeople/pi-codex-api) | Modern/legacy ChatGPT OAuth delegation, legacy image/search/usage, and Fast mode |
+| [Computer Use](extensions/computer-use/README.md) | [![computer-use](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-computer-use?label=computer-use)](https://www.npmjs.com/package/@99percentpeople/pi-computer-use) | Control a local or remote desktop and verify changes with screenshots or Windows UI Automation |
 | [Cursor Effect](extensions/cursor-effect/README.md) | [![cursor-effect](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-cursor-effect?label=cursor-effect)](https://www.npmjs.com/package/@99percentpeople/pi-cursor-effect) | Configurable status cursor effects, elapsed time, output tokens, and throughput metrics |
 | [PowerShell Adapter](extensions/pwsh-adapter/README.md) | [![pwsh-adapter](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-pwsh-adapter?label=pwsh-adapter)](https://www.npmjs.com/package/@99percentpeople/pi-pwsh-adapter) | PowerShell 7 or Windows PowerShell 5.1 for Pi's shell and background tasks on Windows |
 | [SSH Remote](extensions/ssh-remote/README.md) | [![ssh-remote](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-ssh-remote?label=ssh-remote)](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) | Remote Unix or Windows workspaces through OpenSSH, `ssh2`, or a custom remote shell |
@@ -55,6 +56,7 @@ Choose one or more packages:
 ```bash
 pi install npm:@99percentpeople/pi-background-tasks
 pi install npm:@99percentpeople/pi-codex-api
+pi install npm:@99percentpeople/pi-computer-use
 pi install npm:@99percentpeople/pi-cursor-effect
 pi install npm:@99percentpeople/pi-ssh-remote
 pi install npm:@99percentpeople/pi-thinking-fold
@@ -268,6 +270,16 @@ use the remote binary workspace provider instead of a local staging directory.
 [Read the Codex API documentation →](extensions/codex-api/README.md) ·
 [中文文档 →](extensions/codex-api/README.zh-CN.md)
 
+### Computer Use
+
+Let Pi click, drag, type and verify changes on Windows, Linux X11 or macOS.
+Watch the animated pointer, compare screenshots or operate Windows controls directly.
+
+Use `/computer status` to check the target, `/computer view` to observe only,
+and `/computer stop` to revoke access.
+
+[Computer Use quick start →](extensions/computer-use/README.md#quick-start)
+
 ### Cursor Effect
 
 Style Pi's main working, retry, compaction, and branch-summary cursors without
@@ -318,6 +330,7 @@ Configurable extensions share one atomically written file:
 | --- | --- |
 | `background-tasks` | Collapsed task count, output previews and permission to wake the agent |
 | `codex-api` | Tool switches, Answer detail, Fast mode, usage monitoring, provider access, search, and image quality |
+| `computer-use` | Read-only mode, control indicator and automatic SSH desktop checks |
 | `cursor-effect` | Themes, custom loader/label effects, and runtime metrics |
 | `ssh-remote` | Transport, password behavior, and AI controls |
 | `thinking-fold` | Fold threshold and streaming/completed display behavior |
@@ -422,6 +435,7 @@ normal package loaders.
 ```bash
 pi -e ./extensions/background-tasks/index.ts
 pi -e ./extensions/codex-api/index.ts
+pi -e ./extensions/computer-use/index.ts
 pi -e ./extensions/cursor-effect/index.ts
 pi -e ./extensions/ssh-remote/index.ts --ssh devbox:/srv/project
 pi -e ./extensions/thinking-fold/index.ts
@@ -438,7 +452,7 @@ pi -e ./extensions/pwsh-adapter/index.ts
 
 | Path | Contents |
 | --- | --- |
-| `extensions/` | Seven independently published Pi extensions |
+| `extensions/` | Eight independently packaged Pi extensions |
 | `packages/` | Shared settings and workspace-file runtime libraries |
 | `tests/` | Unit and optional live integration tests |
 | `e2e/` | Local and remote Windows smoke tests |
@@ -455,7 +469,7 @@ Windows SSH integration requires a live test host. See
 from package-specific tags through npm Trusted Publishing and GitHub Actions
 OIDC. No `NPM_TOKEN` is required.
 
-Configure a Trusted Publisher separately for each of the nine active npm packages:
+Configure a Trusted Publisher separately for each of the ten active npm packages:
 
 - **Provider:** GitHub Actions
 - **Organization or user:** `99percentpeople`
@@ -468,6 +482,7 @@ Tags use the source directory name followed by the exact package version:
 ```text
 background-tasks-v2.1.0
 codex-api-v0.2.9
+computer-use-v0.1.1
 ssh-remote-v0.5.3
 workspace-files-v0.1.1
 ```

@@ -94,6 +94,7 @@ test("active extensions are independently publishable workspace packages", async
   assert.deepEqual(root.workspaces, [
     "extensions/background-tasks",
     "extensions/codex-api",
+    "extensions/computer-use",
     "extensions/cursor-effect",
     "extensions/pwsh-adapter",
     "extensions/deepseek-anchor",
@@ -145,6 +146,12 @@ test("active extensions are independently publishable workspace packages", async
   assert.match(codexApiSkill, /Craft and refine production-ready prompts for GPT Image 2/);
   assert.match(codexApiSkill, /prompt-writing skill only/);
   assert.doesNotMatch(codexApiSkill, /codex_search|codex_image|output_path|referenced_(?:image_)?paths/);
+
+  const computer = await readPackage("../extensions/computer-use/package.json");
+  assertSourceExtensionPackage(computer);
+  assert.equal(computer.name, "@99percentpeople/pi-computer-use");
+  assert.deepEqual(computer.piBuild.assets, ["helpers"]);
+  assert.equal(computer.publishConfig?.access, "public");
 
   assert.equal(cursorEffect.name, "@99percentpeople/pi-cursor-effect");
   assertSourceExtensionPackage(cursorEffect);
@@ -218,6 +225,7 @@ test("root dist contains complete minified publish staging packages", async () =
   const packages = [
     { slug: "background-tasks", source: "extensions/background-tasks", extension: true },
     { slug: "codex-api", source: "extensions/codex-api", extension: true },
+    { slug: "computer-use", source: "extensions/computer-use", extension: true },
     { slug: "cursor-effect", source: "extensions/cursor-effect", extension: true },
     { slug: "pwsh-adapter", source: "extensions/pwsh-adapter", extension: true },
     { slug: "ssh-remote", source: "extensions/ssh-remote", extension: true },
@@ -300,6 +308,21 @@ test("root dist contains complete minified publish staging packages", async () =
     }
   }
 
+  const computerStage = await readPackage("../dist/computer-use/package.json");
+  assert.equal(computerStage.dependencies, undefined);
+  assert.equal(computerStage.devDependencies, undefined);
+  for (const peer of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
+    assert.equal(computerStage.peerDependencies[peer], "*");
+    assert.equal(computerStage.peerDependenciesMeta[peer].optional, true);
+  }
+  const map = JSON.parse(await readFile(new URL("../dist/computer-use/index.min.js.map", import.meta.url), "utf8"));
+  assert.ok(map.sources.some((file: string) => file.endsWith("/png-sync.js")));
+  assert.ok(!map.sources.some((file: string) => file.endsWith("/parser-async.js") || file.endsWith("/packer-async.js")));
+  for (const helper of ["linux.py", "capture-linux.py", "windows.ps1", "session-windows.cs", "macos.swift", "dom.cjs",
+    "overlay-linux.py", "overlay-windows.ps1", "overlay-macos.swift"]) {
+    assert.ok(computerStage.files.includes("helpers/" + helper));
+  }
+  assert.equal(computerStage.files.some((file: string) => /\.(png|svg)$/.test(file)), false);
   const codexStage = await readPackage("../dist/codex-api/package.json");
   const thinkingStage = await readPackage("../dist/thinking-fold/package.json");
   const sharedStageFiles = await listRelativeFiles(

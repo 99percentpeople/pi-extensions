@@ -10,6 +10,7 @@ build/
 *.js
 *.js.map
 *.d.ts
+!extensions/computer-use/png-sync.d.ts
 
 # TypeScript
 *.tsbuildinfo

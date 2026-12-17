@@ -58,6 +58,7 @@ import {
   resolveRemoteLimit,
 } from "./workspace/search-tools.ts";
 import { registerRemoteWorkspaceFiles } from "./workspace/files.ts";
+import { registerWorkspaceExec } from "./workspace/exec.ts";
 import {
   findSshEnvironmentState,
   findSshSessionState,
@@ -136,8 +137,9 @@ function renderSshControlToolCall(
   return text;
 }
 
-export type SshEnvironmentAction = "connect" | "exit" | "change-cwd";
+export type SshEnvironmentAction = "connect" | "exit" | "disconnect" | "change-cwd";
 export type SshEnvironmentActionSource =
+  | "transport"
   | "startup"
   | "restore"
   | "tree"
@@ -649,6 +651,8 @@ export function createSshRemoteExtension(
       pi.events.emit(SSH_ENVIRONMENT_EVENT, event);
     };
 
+    registerWorkspaceExec(pi, () => runtime);
+
     registerRemoteWorkspaceFiles(pi, () => {
       if (runtime.kind === "failed") return `SSH remote is unavailable: ${runtime.error}`;
       if (runtime.kind === "connecting") return `SSH is connecting to ${runtime.intent.target}`;
@@ -697,6 +701,14 @@ export function createSshRemoteExtension(
       active.removeDisconnectListener = undefined;
       const message = error instanceof Error ? error.message : String(error);
       runtime = { kind: "failed", intent: active.intent, error: message };
+      emitEnvironmentEvent({
+        action: "disconnect",
+        source: "transport",
+        status: "failed",
+        target: active.session.target,
+        remoteCwd: active.session.remoteCwd,
+        error: message,
+      });
       updateStatus(ctx);
       ctx.ui.notify(`SSH connection lost: ${message}`, "error");
       void (async () => {

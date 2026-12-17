@@ -60,7 +60,7 @@ jobs:
 
     - name: Windows-specific tests
       if: runner.os == 'Windows'
-      run: node --import tsx --test --test-isolation=process tests/background-tasks.test.ts tests/pwsh-adapter.test.ts tests/ssh-remote.test.ts
+      run: node --import tsx --test --test-isolation=process tests/background-tasks.test.ts tests/computer-use.test.ts tests/pwsh-adapter.test.ts tests/ssh-remote.test.ts
 
   packages:
     needs: validate

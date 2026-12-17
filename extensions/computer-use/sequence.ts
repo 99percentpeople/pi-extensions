@@ -1,0 +1,127 @@
+import type { Args } from "./computer.ts";
+import { geometry, travel, type Desktop, type Point } from "./coordinates.ts";
+import { chord, pointerModifiers, typing } from "./keyboard.ts";
+
+type Step = NonNullable<Args["steps"]>[number];
+
+function timing({ durationMs, moveSteps, easing, mode }: Step | Args) {
+  if (durationMs !== undefined && (!Number.isInteger(durationMs) || durationMs < 1 || durationMs > 5000)) throw new Error("durationMs must be 1–5000");
+  if (moveSteps !== undefined && (!Number.isInteger(moveSteps) || moveSteps < 1 || moveSteps > 240)) throw new Error("moveSteps must be 1–240");
+  if (easing !== undefined && easing !== "linear" && easing !== "easeInOut") throw new Error("Unknown easing");
+  const custom = durationMs !== undefined || moveSteps !== undefined || easing !== undefined;
+  if (custom && mode === "instant") throw new Error("Instant movement cannot use motion timing");
+  return custom;
+}
+
+export function pointerCommand(step: Step | Args, from: Point | undefined, to: Point | undefined, animated: boolean) {
+  const { action, button, count, mode, delta } = step;
+  if (action === "scroll" && !delta) throw new Error("Use a nonzero scroll delta");
+  const custom = timing(step);
+  if (!to && (mode || custom)) throw new Error("Movement options require x and y");
+  if (step.holdMs !== undefined && (!Number.isInteger(step.holdMs) || step.holdMs < 0 || step.holdMs > 5000)) throw new Error("holdMs must be 0–5000");
+  const nativeAction = action === "doubleclick" ? "click" : action;
+  const motion = to && mode !== "instant" && (custom || animated || mode === "smooth")
+    ? travel(from, to, nativeAction === "click" ? "quick" : "normal", step) : undefined;
+  const durationMs = custom ? step.durationMs ?? Math.round(((motion?.length ?? 0) + 1) * 1000 / 60) : undefined;
+  return {
+    action: nativeAction, ...to, motion, durationMs, holdMs: step.holdMs, button: button ?? "left",
+    count: action === "doubleclick" ? 2 : count ?? 1, delta, modifiers: pointerModifiers(step.modifiers),
+  };
+}
+
+const movement = ["mode", "durationMs", "moveSteps", "easing"];
+const pointFields = ["x", "y", ...movement];
+const fields: Record<Step["action"], string[]> = {
+  drag: [...pointFields, "button", "toX", "toY", "modifiers"],
+  mousedown: [...pointFields, "button", "modifiers"],
+  move: pointFields,
+  mouseup: ["button"],
+  click: [...pointFields, "button", "count", "holdMs", "modifiers"],
+  doubleclick: [...pointFields, "button", "holdMs", "modifiers"],
+  scroll: [...pointFields, "button", "delta", "modifiers"],
+  wait: ["ms"],
+  key: ["key", "focusId"],
+  type: ["text", "focusId", "typeDelayMs"],
+};
+
+// Validate the complete gesture before dispatching anything. Never leave a
+// button held between tool calls, where the next call might not arrive.
+export function planSequence(args: Args, d: Desktop, animated: boolean) {
+  if (!args.steps?.length || args.steps.length > 128) throw new Error("Use 1–128 sequence steps");
+  timing(args);
+  for (const key of Object.keys(args)) {
+    if (!["action", "steps", ...movement, "window", "monitor", "waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", "minChangedPixels", "minChangedWidth", "minChangedHeight", "verifyRegions", "tolerance"].includes(key)) throw new Error("Unexpected sequence field: " + key);
+  }
+  let cursor = d.cursor;
+  let held: Step["button"];
+  let duration = 0;
+  // Expand only after validating the user's step. Preserve its original index
+  // for both preflight diagnostics and failures reported by the native helper.
+  const source: number[] = [];
+  const expanded = args.steps.flatMap((step, index): Step[] => {
+    const { action, x, y, toX, toY, button, mode, durationMs, moveSteps, easing } = step;
+    const prefix = `Step ${index + 1}: `;
+    if (!Object.hasOwn(fields, action)) throw new Error(prefix + "Unknown sequence action");
+    const extra = Object.keys(step).find(k => k !== "action" && !fields[action].includes(k));
+    if (extra) throw new Error(prefix + "Unexpected " + action + " field: " + extra);
+    source.push(index + 1);
+    if (action !== "drag") return [step];
+    if ([x, y, toX, toY].includes(undefined)) throw new Error(prefix + "drag needs x,y,toX,toY");
+    source.push(index + 1, index + 1);
+    return [
+      { action: "mousedown", x, y, button, mode: "instant", modifiers: step.modifiers },
+      { action: "move", x: toX, y: toY, mode: mode ?? "smooth", durationMs, moveSteps, easing },
+      { action: "mouseup" },
+    ];
+  });
+  const result = expanded.map((step, index) => {
+    try {
+      const { action, x, y, mode, button, delta, ms, focusId } = step;
+      if (held && !["move", "wait", "mouseup"].includes(action)) throw new Error("Release the held button with mouseup first");
+      if (action === "wait") {
+        if (ms === undefined || !Number.isInteger(ms) || ms < 0 || ms > 5000) throw new Error("wait needs ms between 0 and 5000");
+        duration += ms;
+        return { action, ms };
+      }
+      if (action === "key" || action === "type") {
+        if (!d.keyboard || !d.focusAvailable) throw new Error("Keyboard or focus unavailable. " + d.notes.join(" "));
+        if (action === "key") {
+          duration += 80;
+          return { action, chord: chord(step.key), focusId };
+        }
+        const typed = typing(step.text, step.typeDelayMs);
+        duration += typed.duration;
+        return { action, ...typed.input, focusId };
+      }
+      if (!d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));
+      if (action === "mouseup") {
+        if (!held || (button && button !== held)) throw new Error("mouseup must match a preceding mousedown");
+        const release = { action, button: held };
+        held = undefined;
+        return release;
+      }
+      const point = x !== undefined || y !== undefined || action === "move"
+        ? geometry({ ...d, cursor }, { x, y, window: args.window, monitor: args.monitor }).point()
+        : undefined;
+      const inherit = point && mode !== "instant";
+      const command = pointerCommand({
+        ...step, mode: mode ?? (point && (timing(step) ? "smooth" : args.mode)),
+        durationMs: step.durationMs ?? (inherit ? args.durationMs : undefined),
+        moveSteps: step.moveSteps ?? (inherit ? args.moveSteps : undefined),
+        easing: step.easing ?? (inherit ? args.easing : undefined),
+      }, cursor, point, animated || !!held);
+      if (action === "mousedown") held = command.button;
+      if (point) cursor = point;
+      duration += (command.durationMs ?? (command.motion?.length ?? 0) * 1000 / 60)
+        + (delta ? Math.abs(delta) * 40 : 50) + (command.holdMs ?? 0) * command.count
+        + (command.count === 2 ? 100 : 0);
+      return command;
+    } catch (error) {
+      throw new Error("Step " + source[index] + ": " + (error instanceof Error ? error.message : String(error)));
+    }
+  });
+  if (held) throw new Error("End the sequence with a matching mouseup");
+  // Leave time for the helper to start and release input before its 25 s timeout.
+  if (duration > 18_000) throw new Error("Sequence too long. Shorten waits or split it between gestures.");
+  return { steps: result, source };
+}

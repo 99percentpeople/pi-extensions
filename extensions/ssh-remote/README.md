@@ -11,6 +11,13 @@ conversation history stay on the local machine.
 - **Remote Unix hosts:** POSIX `sh`, including Bash, Zsh, ash, and BusyBox
 - **Remote Windows hosts:** PowerShell 7 or Windows PowerShell 5.1
 
+## Computer Use integration
+
+Starting in 0.8.0, [Computer Use](https://www.npmjs.com/package/@99percentpeople/pi-computer-use)
+can follow the active SSH workspace through `exec-v1`. Run `/computer status`
+after connecting. Windows requires the same unlocked desktop session.
+Disconnecting cancels pending desktop actions; control never falls back to the local desktop.
+
 ## Highlights
 
 - Routes `read`, `write`, `edit`, `bash`, optional `grep`/`find`/`ls`, user

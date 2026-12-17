@@ -5,6 +5,7 @@ on:
     tags:
       - "background-tasks-v*"
       - "codex-api-v*"
+      - "computer-use-v*"
       - "cursor-effect-v*"
       - "pwsh-adapter-v*"
       - "ssh-remote-v*"
@@ -58,6 +59,7 @@ jobs:
           const releases = [
             { prefix: "background-tasks-v", directory: "extensions/background-tasks" },
             { prefix: "codex-api-v", directory: "extensions/codex-api" },
+            { prefix: "computer-use-v", directory: "extensions/computer-use" },
             { prefix: "cursor-effect-v", directory: "extensions/cursor-effect" },
             { prefix: "pwsh-adapter-v", directory: "extensions/pwsh-adapter" },
             { prefix: "ssh-remote-v", directory: "extensions/ssh-remote" },

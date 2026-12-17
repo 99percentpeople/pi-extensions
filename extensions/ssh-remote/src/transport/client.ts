@@ -52,6 +52,8 @@ export interface SshClientOptions {
 
 export interface SshRunOptions {
   input?: string | Buffer;
+  /** Keep a pipe open after the initial input. Call write() without data for EOF. */
+  onStdin?: (write: (data?: Buffer) => void) => void;
   signal?: AbortSignal;
   timeoutSeconds?: number;
   /** Keep stdout/stderr in the returned result. Disable for long streaming commands. */
@@ -514,7 +516,7 @@ export class OpenSshClient implements SshRemoteClient {
     }
 
     const sshProgram = this.options.executable ?? "ssh";
-    const hasInput = options.input !== undefined;
+    const hasInput = options.input !== undefined || !!options.onStdin;
     const windowsClient = isWindowsSshExecutable(this.options.executable);
     // Password authentication is needed only while establishing a dedicated
     // ControlMaster. Multiplexed command channels reuse that authenticated
@@ -699,6 +701,7 @@ export class RemoteProcessRunner {
     options: SshRunOptions,
     windowsClient = false,
   ): Promise<SshRunResult> {
+    if (windowsClient && options.onStdin) throw new Error("ssh.exe does not support duplex pipes");
     const completionFilter = options.completion
       ? new SshCompletionFrameFilter(options.completion)
       : undefined;
@@ -966,7 +969,17 @@ export class RemoteProcessRunner {
       if (options.signal?.aborted) onAbort();
 
       child.stdin?.on("error", () => {});
-      child.stdin?.end(options.input);
+      if (options.onStdin && child.stdin && !terminationRequested) {
+        const pipe = child.stdin;
+        if (options.input !== undefined) pipe.write(options.input);
+        try {
+          options.onStdin(data => {
+            if (data === undefined) pipe.end();
+            else if (settled || terminationRequested || !pipe.writable) throw new Error("Remote stdin closed");
+            else pipe.write(data);
+          });
+        } catch { onAbort(); }
+      } else child.stdin?.end(options.input);
     });
   }
 }

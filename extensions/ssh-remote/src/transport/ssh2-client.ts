@@ -656,7 +656,16 @@ export class Ssh2Client implements SshRemoteClient {
             );
           });
           channel.on("error", () => {});
-          channel.end(options.input);
+          if (options.onStdin && !terminationRequested && !options.signal?.aborted) {
+            try {
+              if (options.input !== undefined) channel.write(options.input);
+              options.onStdin(data => {
+                if (data === undefined) channel.end();
+                else if (settled || terminationRequested || !channel.writable) throw new Error("Remote stdin closed");
+                else channel.write(data);
+              });
+            } catch { requestTermination(); }
+          } else channel.end(options.input);
           if (options.signal?.aborted || timedOut || terminationRequested) {
             requestTermination();
           }

@@ -1363,10 +1363,13 @@ class FakeSsh2Channel extends EventEmitter {
   input = Buffer.alloc(0);
   private closed = false;
 
+  get writable() { return !this.closed; }
+  write(input: string | Buffer) {
+    this.input = Buffer.concat([this.input, Buffer.from(input)]);
+  }
+
   end(input?: string | Buffer): void {
-    this.input = input === undefined
-      ? Buffer.alloc(0)
-      : Buffer.isBuffer(input) ? input : Buffer.from(input);
+    if (input !== undefined) this.write(input);
     queueMicrotask(() => {
       if (this.closed) return;
       this.emit("data", Buffer.from("stdout:"));
@@ -1501,6 +1504,26 @@ test("Ssh2Client reuses one authenticated connection for multiple command channe
   assert.match(disconnects[0].message, /ssh2 connection.*closed/i);
   await client.dispose();
   assert.equal(raw.closed, true);
+});
+
+test("ssh2 supports a long-lived input pipe alongside ordinary commands", async () => {
+  const raw = new FakeRawSsh2Client();
+  const client = new Ssh2Client({ target: "devbox" }, {
+    createClient: () => raw as any,
+    resolveConnection: async () => ({ config: { host: "devbox" }, hostLabel: "devbox:22", warnings: [], verification: {} }),
+  });
+  try {
+    const ready = Promise.withResolvers<(data?: Buffer) => void>();
+    const running = client.run("worker", { input: "init\n", onStdin: ready.resolve });
+    const write = await ready.promise;
+    write(Buffer.from("one\n"));
+    await client.run("other");
+    write(Buffer.from("two\n"));
+    write();
+    assert.equal((await running).exitCode, 0);
+    assert.equal(raw.channels[0].input.toString(), "init\none\ntwo\n");
+    assert.throws(() => write(Buffer.from("late")), /closed/);
+  } finally { await client.dispose(); }
 });
 
 test("Ssh2Client hard-aborts a channel that ignores SSH signals and close", async () => {
@@ -6081,6 +6104,12 @@ test("persistent SSH disconnect events update the footer without polling", async
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Connected");
   client.emitDisconnect();
 
+  const lost = harness.events.filter(event =>
+    event.name === SSH_ENVIRONMENT_EVENT && event.payload.action === "disconnect");
+  assert.equal(lost.length, 1);
+  assert.equal(lost[0].payload.source, "transport");
+  assert.equal(lost[0].payload.status, "failed");
+  assert.equal(lost[0].payload.target, "router");
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Disconnected");
   assert.ok(harness.notifications.some((notification) =>
     /SSH connection lost:.*connection closed/i.test(notification.message)

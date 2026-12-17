@@ -58,3 +58,31 @@ automatically.
 
 For a standalone end-to-end smoke script (no test runner, 36 checks, exit
 codes), see [e2e/README.md](../e2e/README.md).
+
+## Computer Use
+
+The default suite tests geometry, desktop routing, explicit and automatic
+session starts, indicator failures, tool stop, agent completion, Esc, SSH
+disconnects, view-only limits and capture storage with fake desktops.
+Native macOS and Windows tests compile the platform helpers without taking
+screenshots or moving the mouse. Windows also tests drag event order, session
+binding, lock, disconnection and desktop changes with stubbed native imports. Set `PI_TEST_PWSH` to a PowerShell executable to run
+the Windows parser, compiler and input simulation tests on another OS.
+
+On Linux, the optional live test needs Xvfb, Openbox, Chromium, xmessage, xinput, ImageMagick `convert` and `import` (independent test references only), and the
+[X11 helper dependencies](../extensions/computer-use/README.md). Use an
+isolated X server because the test moves, clicks, drags and types. It creates
+a temporary browser profile and page, then verifies the DOM after clicking
+through the indicator. It also checks double-click events, multi-point drags,
+instant and smooth moves, mixed keyboard sequences, Unicode text, shortcut
+handling, keymap restoration, DOM focus, rejection after a focus switch,
+shared pointer tracking after manual movement, capture of the application behind
+the visible banner without unmapping any indicator window (using `xev`), button
+release after pressing Esc during a drag, and indicator cleanup on tool stop
+and agent completion.
+To test the transparent glow, start `xcompmgr -n` inside the same Xvfb session
+before running the test.
+
+```sh
+PI_TEST_COMPUTER_X11=1 xvfb-run -a sh -c 'openbox >/dev/null 2>&1 & node --import tsx --test tests/computer-use.test.ts'
+```

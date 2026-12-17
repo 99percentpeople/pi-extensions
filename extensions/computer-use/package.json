@@ -1,0 +1,68 @@
+{
+  "name": "@99percentpeople/pi-computer-use",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Screen coordinates, screenshots, mouse and keyboard input, focus and UI inspection on local or SSH Remote desktops",
+  "type": "module",
+  "scripts": {
+    "build": "bun run ../../scripts/build-package.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "piBuild": {
+    "bundlePackages": [
+      "@99percentpeople/pi-shared-settings",
+      "@99percentpeople/pi-workspace-files",
+      "pngjs"
+    ],
+    "assets": [
+      "helpers"
+    ]
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "coding-agent",
+    "computer-use",
+    "desktop",
+    "mouse",
+    "keyboard",
+    "screenshot",
+    "automation"
+  ],
+  "author": "99percentpeople",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/99percentpeople/pi-extensions.git",
+    "directory": "extensions/computer-use"
+  },
+  "bugs": {
+    "url": "https://github.com/99percentpeople/pi-extensions/issues"
+  },
+  "homepage": "https://github.com/99percentpeople/pi-extensions#computer-use",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "dependencies": {
+    "@99percentpeople/pi-shared-settings": "0.1.4",
+    "@99percentpeople/pi-workspace-files": "0.1.1",
+    "pngjs": "7.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": { "optional": true },
+    "@earendil-works/pi-coding-agent": { "optional": true },
+    "@earendil-works/pi-tui": { "optional": true },
+    "typebox": { "optional": true }
+  }
+}

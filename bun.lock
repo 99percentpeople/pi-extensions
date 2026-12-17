@@ -45,6 +45,27 @@
         "typebox": "*",
       },
     },
+    "extensions/computer-use": {
+      "name": "@99percentpeople/pi-computer-use",
+      "version": "0.1.1",
+      "dependencies": {
+        "@99percentpeople/pi-shared-settings": "0.1.4",
+        "@99percentpeople/pi-workspace-files": "0.1.1",
+        "pngjs": "7.0.0",
+      },
+      "peerDependencies": {
+        "@earendil-works/pi-ai": "*",
+        "@earendil-works/pi-coding-agent": "*",
+        "@earendil-works/pi-tui": "*",
+        "typebox": "*",
+      },
+      "optionalPeers": [
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "@earendil-works/pi-tui",
+        "typebox",
+      ],
+    },
     "extensions/cursor-effect": {
       "name": "@99percentpeople/pi-cursor-effect",
       "version": "0.1.8",
@@ -79,7 +100,7 @@
     },
     "extensions/ssh-remote": {
       "name": "@99percentpeople/pi-ssh-remote",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.4",
         "@99percentpeople/pi-workspace-files": "0.1.1",
@@ -138,6 +159,8 @@
     "@99percentpeople/pi-background-tasks": ["@99percentpeople/pi-background-tasks@workspace:extensions/background-tasks"],
 
     "@99percentpeople/pi-codex-api": ["@99percentpeople/pi-codex-api@workspace:extensions/codex-api"],
+
+    "@99percentpeople/pi-computer-use": ["@99percentpeople/pi-computer-use@workspace:extensions/computer-use"],
 
     "@99percentpeople/pi-cursor-effect": ["@99percentpeople/pi-cursor-effect@workspace:extensions/cursor-effect"],
 
@@ -424,6 +447,8 @@
     "partial-json": ["partial-json@0.1.7", "", {}, "sha512-Njv/59hHaokb/hRUjce3Hdv12wd60MtM9Z5Olmn+nehe0QDAsRtRbJPvJ0Z91TusF0SuZRIvnM+S4l6EIP8leA=="],
 
     "path-key": ["path-key@3.1.1", "", {}, "sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q=="],
+
+    "pngjs": ["pngjs@7.0.0", "", {}, "sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow=="],
 
     "proper-lockfile": ["proper-lockfile@4.1.2", "", { "dependencies": { "graceful-fs": "^4.2.4", "retry": "^0.12.0", "signal-exit": "^3.0.2" } }, "sha512-TjNPblN4BwAWMXU8s9AEz4JmQxnD1NNL7bNOY/AKUzyamc379FWASUhc/K1pL2noVb+XmZKLL68cjzLsiOAMaA=="],
 
