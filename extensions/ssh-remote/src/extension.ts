@@ -623,6 +623,8 @@ export function createSshRemoteExtension(
 
     const readConnectionFlags = registerConnectionFlags(pi);
     const channels = new RemoteShellChannels(config.channels);
+    const channelNames = Object.keys(config.channels ?? {}).sort();
+    const channelSummary = `Configured channels: ${channelNames.join(", ") || "none"}`;
 
     let runtime: RuntimeState = { kind: "disabled" };
     let autoSessionName: string | undefined;
@@ -1750,9 +1752,8 @@ export function createSshRemoteExtension(
     const connectCommand = {
       description: "Show live status or connect with /ssh [channel/][user@]host[:port][:path] [options]",
       getArgumentCompletions(prefix: string) {
-        const items = Object.keys(config.channels ?? {})
+        const items = channelNames
           .filter((name) => name.startsWith(prefix))
-          .sort()
           .map((name) => ({ value: `${name}/`, label: `${name}/` }));
         return items.length ? items : null;
       },
@@ -1890,21 +1891,22 @@ export function createSshRemoteExtension(
       pi.registerTool({
         name: "ssh_connect",
         label: "SSH Connect",
-        description: "Connect the current Pi session to an SSH workspace, replacing an active SSH target without requiring ssh_exit first. The target accepts [user@]host, [user@]host:port, [user@]host:path, or [user@]host:port:path. When AI password authentication is enabled, each password required by the target or its ProxyJump chain must be entered by the user in Pi's UI within 60 seconds; otherwise key-based login is required.",
-        promptSnippet: "Connect or switch the current session to an SSH workspace",
+        description: "Connect or switch workspaces over SSH or a configured remote shell channel without calling ssh_exit first. For SSH, the user must enter each required password in Pi's UI within 60 seconds when AI password authentication is enabled. Otherwise SSH requires key-based login.",
+        promptSnippet: "Connect or switch workspaces over SSH or a configured remote shell channel",
         promptGuidelines: [
           "Use ssh_connect when the user asks to enter an SSH workspace or switch directly from the active SSH target to another one; do not call ssh_exit before switching targets.",
-          "Pass only a target. The user selects any custom remote shell channel locally. When using SSH, tell the user that Pi may show one or more SSH password prompts when AI password auth is enabled and that they must enter each password themselves within 60 seconds; never ask the user to send a password in chat.",
+          "Pass the same target as /ssh. Include the channel/ prefix on every channel connection, even when switching devices. A plain target uses SSH. Never pass a launcher command or CLI options.",
+          "When using SSH, tell the user that Pi may show one or more SSH password prompts when AI password auth is enabled and that they must enter each password themselves within 60 seconds; never ask the user to send a password in chat.",
           "If AI password auth is disabled and key authentication fails, ssh_connect fails immediately and recommends configuring SSH key-based login; do not retry until the key or setting changes.",
           "If ssh_connect fails from a local workspace, it returns to local automatically; if a target switch fails, the previous SSH workspace remains active. Do not call ssh_exit just to clean up either failure.",
           "Do not combine ssh_connect with workspace file or shell operations in the same tool batch; connect first, then inspect the resulting SSH environment.",
         ],
         parameters: Type.Object({
           target: Type.String({
-            description: "SSH target as [user@]host, [user@]host:port, [user@]host:path, or [user@]host:port:path",
+            description: `[channel/][user@]host[:port][:path]. ${channelSummary}`,
             minLength: 1,
           }),
-        }),
+        }, { additionalProperties: false }),
         executionMode: "sequential",
         renderCall(args, theme, context) {
           return renderSshControlToolCall(
@@ -1919,20 +1921,9 @@ export function createSshRemoteExtension(
           if (runtime.kind === "connecting") {
             throw new Error(`SSH is still connecting to ${runtime.intent.target}`);
           }
-          // The model can switch targets on a user-selected channel, but
-          // cannot select a launcher or pass user-only connection options.
-          const current = runtime.kind === "disabled" ? undefined : runtime.intent;
-          const parsed = parseSshTarget(params.target, current?.rshId ? "rsh" : "ssh");
-          if (parsed.channel) throw new Error("Only the user can select a channel with /ssh");
-          const intent: ConnectionIntent = {
-            ...parsed,
-            channel: current?.channel,
-            rshId: current?.rshId,
-            configFile: current?.configFile,
-            shellPreference: current?.shellPreference ?? "auto",
-            transportPreference: current?.transportPreference,
-            persistOnSuccess: true,
-          };
+          const { location, ...options } = resolveConnectionOptions({ target: params.target }, ctx.cwd, channels);
+          if (!location) throw new Error("Missing SSH target");
+          const intent: ConnectionIntent = { ...location, ...options, persistOnSuccess: true };
           ensureRemoteRouting(ctx);
           const attempt = await connect(
             intent,
@@ -1975,11 +1966,12 @@ export function createSshRemoteExtension(
           return {
             content: [{
               type: "text",
-              text: `SSH workspace active: ${formatRemoteLocation(active.session)} (${active.session.remotePlatform}/${active.session.remoteShell})`,
+              text: `${active.session.rshId ? "Remote shell" : "SSH"} workspace active: ${formatRemoteLocation(active.session)} (${active.session.remotePlatform}/${active.session.remoteShell})`,
             }],
             details: {
               action: "connect",
               target: active.session.target,
+              ...(active.session.channel && { channel: active.session.channel }),
               cwd: active.session.remoteCwd,
             },
           };
@@ -2062,7 +2054,7 @@ export function createSshRemoteExtension(
       pi.registerTool({
         name: "ssh_status",
         label: "SSH Status",
-        description: "Live-check and report whether the current Pi session uses its local workspace or an SSH workspace, including target, cwd, shell, and transport.",
+        description: "Check the current local or remote workspace, including target, cwd, shell and transport. List configured remote shell channel names.",
         promptSnippet: "Inspect the current local or SSH workspace environment",
         promptGuidelines: [
           "Use ssh_status when the current local or SSH workspace environment is unclear.",
@@ -2081,9 +2073,10 @@ export function createSshRemoteExtension(
           assertAiControlToolsEnabled();
           await refreshConnectionStatus(ctx, signal);
           return {
-            content: [{ type: "text", text: formatStatus(ctx) }],
+            content: [{ type: "text", text: `${formatStatus(ctx)}\n${channelSummary}` }],
             details: {
               kind: runtime.kind,
+              channels: channelNames,
               session: runtime.kind === "active" ? runtime.session : undefined,
             },
           };
@@ -2275,7 +2268,7 @@ export function createSshRemoteExtension(
         content =
           `SSH Remote workspace context (authoritative at the start of this run): ${formatRemoteLocation(runtime.session)} `
           + `(${runtime.session.remotePlatform}/${runtime.session.remoteShell}). `
-          + (runtime.session.rshId ? "This workspace uses a user-selected remote shell channel. " : "")
+          + (runtime.session.rshId ? "This workspace uses a remote shell channel. " : "")
           + "The read, write, edit, bash, optional grep/find/ls, workspace-file providers, and user ! commands operate on this remote workspace. "
           + `${shellGuidance} Pi's local cwd (${ctx.cwd}) is only the local session anchor; do not treat it as the project filesystem.`;
       } else if (runtime.kind === "failed") {

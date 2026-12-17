@@ -5733,6 +5733,68 @@ test("invalid /ssh switches do not run a client or replace the active workspace"
   }
 });
 
+test("AI ssh_connect uses a single explicit /ssh target for each connection", async () => {
+  const harness = createExtensionHarness();
+  const clients: FakeSshClient[] = [];
+  createSshRemoteExtension({
+    loadConfig: () => ({
+      ...DEFAULT_SSH_REMOTE_CONFIG,
+      aiControlTools: true,
+      channels: {
+        relay: { command: "relay run" },
+        paxri: { command: "bridge run --pipe", pty: "bridge tty" },
+      },
+    }),
+    createTransportClient: (opts, factory) => {
+      if (opts.rsh) assert.equal(factory.passwordProvider, undefined);
+      const client = new FakeSshClient(opts);
+      clients.push(client);
+      return client;
+    },
+  })(harness.pi);
+  await harness.emit("session_start", { reason: "startup" });
+  const tool = harness.tools.get("ssh_connect");
+  const connect = (target: string) =>
+    tool.execute("connect", { target }, undefined, undefined, harness.ctx);
+  const status = () => harness.tools.get("ssh_status").execute("status", {}, undefined, undefined, harness.ctx);
+  const local = await status();
+  assert.deepEqual(local.details.channels, ["paxri", "relay"]);
+  assert.match(local.content[0].text, /Configured channels: paxri, relay/);
+  assert.match(tool.parameters.properties.target.description, /paxri, relay/);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["target"]);
+  assert.deepEqual(tool.parameters.required, ["target"]);
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.doesNotMatch(JSON.stringify([tool.parameters, local]), /bridge/);
+
+  const first = await connect("paxri/Demo Phone:/srv/project");
+  assert.equal(first.details.channel, "paxri");
+  assert.match(first.content[0].text, /paxri\/Demo Phone/);
+  assert.equal(clients[0].options.target, "Demo Phone");
+  assert.deepEqual(clients[0].options.rsh?.command, ["bridge", "run", "--pipe"]);
+  assert.equal(findSshSessionState(harness.entries)?.requestedCwd, "/srv/project");
+  assert.match((await status()).content[0].text, /channel: paxri/);
+  await connect("relay/Demo Phone");
+  assert.deepEqual(clients.at(-1)?.options.rsh?.command, ["relay", "run"]);
+  const count = clients.length;
+  await assert.rejects(connect("missing/devbox"), /Unknown remote shell channel/);
+  await assert.rejects(connect("Other Phone"), /whitespace/);
+  assert.equal(clients.length, count);
+  assert.equal(clients.at(-1)?.disposed, false);
+  assert.equal(findSshSessionState(harness.entries)?.channel, "relay");
+
+  await connect("devbox:/srv/project");
+  assert.equal(clients.at(-1)?.options.rsh, undefined);
+  assert.equal(findSshSessionState(harness.entries)?.channel, undefined);
+  const plain = clients.at(-1)?.options;
+  await harness.commands.get("ssh").handler("devbox:/srv/project", harness.ctx);
+  assert.deepEqual(clients.at(-1)?.options, plain);
+
+  await harness.commands.get("ssh").handler("devbox --ssh-config work --ssh-transport ssh2", harness.ctx);
+  assert.ok(clients.at(-1)?.options.configFile);
+  await connect("paxri/Demo Phone:/srv/project");
+  assert.deepEqual(clients.at(-1)?.options, clients[0].options);
+});
+
 test("manual channels restore only from a matching trusted local definition", async () => {
   const config = { ...DEFAULT_SSH_REMOTE_CONFIG, aiControlTools: true, channels: {
     example: { command: "bridge run --pipe", pty: "bridge run" },
@@ -5774,7 +5836,7 @@ test("manual channels restore only from a matching trusted local definition", as
   assert.equal(restored.statuses.get("ssh-remote"), "RSH: Connected");
   assert.equal(clients.at(-1)?.options.target, "Demo Phone");
   await restored.tools.get("ssh_connect").execute(
-    "switch", { target: "Other Phone" }, undefined, undefined, restored.ctx,
+    "switch", { target: "example/Other Phone" }, undefined, undefined, restored.ctx,
   );
   assert.equal(clients.at(-1)?.options.target, "Other Phone");
   assert.equal(clients.at(-1)?.options.rsh?.label, "bridge");
@@ -5790,8 +5852,8 @@ test("manual channels restore only from a matching trusted local definition", as
     "bad", { target: "-e 'other launcher' devbox" }, undefined, undefined, resumed.ctx,
   ), /cannot start/);
   await assert.rejects(resumed.tools.get("ssh_connect").execute(
-    "bad", { target: "example/devbox" }, undefined, undefined, resumed.ctx,
-  ), /Only the user/);
+    "bad", { target: "missing/devbox" }, undefined, undefined, resumed.ctx,
+  ), /Unknown remote shell channel/);
   const mismatched = setup({ branch: sshBranch, flag: "example/devbox" });
   await mismatched.emit("session_start", { reason: "resume" });
   assert.match(mismatched.notifications.at(-1)!.message, /different remote shell channel/);
@@ -6322,6 +6384,10 @@ test("AI control setting exposes sequential SSH environment tools without built-
   assert.equal(
     renderToolCall("ssh_connect", { target: "devbox:/srv/project" }),
     "ssh_connect devbox:/srv/project",
+  );
+  assert.equal(
+    renderToolCall("ssh_connect", { target: "paxri/devbox" }),
+    "ssh_connect paxri/devbox",
   );
   assert.equal(
     renderToolCall("ssh_cd", { path: "../service api" }),

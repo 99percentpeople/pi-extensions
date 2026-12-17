@@ -60,7 +60,7 @@ export function registerSshRemoteSettings(
     }, {
       id: "aiControlTools",
       label: "AI control tools",
-      description: "Let the model connect, exit, inspect, and change the cwd of SSH environments",
+      description: "Let the model connect over SSH or any configured channel, inspect the workspace, change cwd and exit",
       currentValue: booleanLabel(controller.getConfig().aiControlTools),
       values: ["On", "Off"],
     }, {

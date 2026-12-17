@@ -435,9 +435,9 @@ Pi saves a fingerprint of the launcher arguments in the session. Named
 channels can resume directly. For a one-off command, supply the same
 `--rsh` and any `--rsh-pty` when resuming in a new process, or save a
 matching local channel. If the definition is missing or has changed, Pi blocks
-remote tools. The model's `ssh_connect` tool can use the active channel to
-change targets. Only the user can specify a local program. Use trusted
-launchers and keep credentials out of their arguments.
+remote tools. With [AI control tools](#ai-control-tools) enabled, the model
+can select any configured channel by name. Only the user can specify a local
+program. Use trusted launchers and keep credentials out of their arguments.
 
 ## SSH transports
 
@@ -779,10 +779,20 @@ A user-assigned `/name` is never overwritten.
 
 | Tool | Purpose |
 | --- | --- |
-| `ssh_connect { target }` | Enter SSH or switch directly to another `[user@]host[:port][:path]` target |
+| `ssh_connect { target }` | Connect or switch using the same target syntax as `/ssh` |
 | `ssh_exit {}` | Return to the local workspace |
 | `ssh_cd { path }` | Change the active remote cwd |
-| `ssh_status {}` | Inspect the current environment |
+| `ssh_status {}` | Inspect the current environment and list configured channel names |
+
+For example, `/ssh paxri/devbox:~/project` corresponds to this `ssh_connect` call.
+
+```json
+{ "target": "paxri/devbox:~/project" }
+```
+
+Include the `channel/` prefix on every channel connection, even when switching
+devices on the same channel. A plain target such as `devbox` uses SSH.
+An unknown channel leaves the workspace unchanged.
 
 Disabling the setting removes these tools from the active tool set without
 affecting manual commands or an active SSH workspace. `ssh_connect`, `ssh_exit`,

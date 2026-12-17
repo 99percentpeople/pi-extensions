@@ -217,9 +217,10 @@ remote tools instead of falling back to Pi's local workspace.
 | `/ssh-exit` | Return explicitly to the local workspace |
 | `/ssh-forget-password [all]` | Remove cached password entries |
 
-Model-facing environment controls are disabled by default. Model-triggered
-password input has a 60-second deadline; manual connections can wait until the
-user responds.
+Model-facing environment controls are disabled by default. When enabled,
+`ssh_status` lists configured channels and `ssh_connect` accepts targets such
+as `paxri/devbox`. Model-triggered password input has a 60-second deadline.
+Manual connections can wait until the user responds.
 
 [Read the SSH Remote documentation →](extensions/ssh-remote/README.md)
 
