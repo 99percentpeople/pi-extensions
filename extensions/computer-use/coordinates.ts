@@ -125,7 +125,7 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
   const invalid = (): never => { throw new Error(`Invalid ${name}. Use a screen integer or an expression like window.x + 20.`); };
   if (typeof value !== "string" || value.length > 128) return invalid();
-  const tokens = value.match(/[a-zA-Z]+\.[a-zA-Z]+|\d+(?:\.\d+)?|\S/g) ?? [];
+  const tokens = value.match(/[a-zA-Z]+\.[a-zA-Z]+|\d+(?:\.\d+)?|\.\d+|\S/g) ?? [];
   let index = 0;
   function atom(): number {
     const token = tokens[index++];
@@ -136,7 +136,10 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
       if (tokens[index++] !== ")") return invalid();
       return n;
     }
-    if (/^\d/.test(token)) return Number(token);
+    if (/^(?:\d|\.\d)/.test(token)) return Number(token);
+    if (token?.startsWith("window.") && !vars.has("window.x")) {
+      throw new Error(`Invalid ${name}. Set window to an ID from windows before using window.* expressions.`);
+    }
     return vars.get(token) ?? invalid();
   }
   function product(): number {
@@ -171,6 +174,8 @@ export function geometry(d: Desktop, args: Selection) {
   const vars = new Map<string, number>();
   function add(name: string, r: Rect) {
     for (const key of ["x", "y", "width", "height"] as const) vars.set(name + "." + key, r[key]);
+    vars.set(name + ".left", r.x);
+    vars.set(name + ".top", r.y);
     vars.set(name + ".right", r.x + r.width);
     vars.set(name + ".bottom", r.y + r.height);
     vars.set(name + ".centerX", r.x + Math.floor(r.width / 2));

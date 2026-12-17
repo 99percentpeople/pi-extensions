@@ -30,7 +30,7 @@ export function pointerCommand(step: Step | Args, from: Point | undefined, to: P
 }
 
 const movement = ["mode", "durationMs", "moveSteps", "easing"];
-const pointFields = ["x", "y", ...movement];
+const pointFields = ["x", "y", "window", "monitor", ...movement];
 const fields: Record<Step["action"], string[]> = {
   drag: [...pointFields, "button", "toX", "toY", "modifiers"],
   mousedown: [...pointFields, "button", "modifiers"],
@@ -43,6 +43,21 @@ const fields: Record<Step["action"], string[]> = {
   key: ["key", "focusId"],
   type: ["text", "focusId", "typeDelayMs"],
 };
+
+// Helpers enforce one window guard for the entire batch. Resolve a window ID
+// supplied on a pointer step before probing the desktop; never silently drop
+// a guard or split the batch to accommodate a conflicting ID.
+export function sequenceWindow(args: Args) {
+  let window = args.window;
+  for (const [i, step] of (args.steps ?? []).entries()) {
+    if (step.window === undefined) continue;
+    if (window !== undefined && step.window !== window) {
+      throw new Error(`Step ${i + 1}: Use one window ID per sequence. Split actions for different windows.`);
+    }
+    window = step.window;
+  }
+  return window;
+}
 
 // Validate the complete gesture before dispatching anything. Never leave a
 // button held between tool calls, where the next call might not arrive.
@@ -59,7 +74,7 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
   // for both preflight diagnostics and failures reported by the native helper.
   const source: number[] = [];
   const expanded = args.steps.flatMap((step, index): Step[] => {
-    const { action, x, y, toX, toY, button, mode, durationMs, moveSteps, easing } = step;
+    const { action, x, y, toX, toY, monitor, button, mode, durationMs, moveSteps, easing } = step;
     const prefix = `Step ${index + 1}: `;
     if (!Object.hasOwn(fields, action)) throw new Error(prefix + "Unknown sequence action");
     const extra = Object.keys(step).find(k => k !== "action" && !fields[action].includes(k));
@@ -69,8 +84,8 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
     if ([x, y, toX, toY].includes(undefined)) throw new Error(prefix + "drag needs x,y,toX,toY");
     source.push(index + 1, index + 1);
     return [
-      { action: "mousedown", x, y, button, mode: "instant", modifiers: step.modifiers },
-      { action: "move", x: toX, y: toY, mode: mode ?? "smooth", durationMs, moveSteps, easing },
+      { action: "mousedown", x, y, monitor, button, mode: "instant", modifiers: step.modifiers },
+      { action: "move", x: toX, y: toY, monitor, mode: mode ?? "smooth", durationMs, moveSteps, easing },
       { action: "mouseup" },
     ];
   });
@@ -100,8 +115,10 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
         held = undefined;
         return release;
       }
-      const point = x !== undefined || y !== undefined || action === "move"
-        ? geometry({ ...d, cursor }, { x, y, window: args.window, monitor: args.monitor }).point()
+      const positioned = x !== undefined || y !== undefined || action === "move";
+      if (step.monitor !== undefined && !positioned) throw new Error("Step monitor requires x and y");
+      const point = positioned
+        ? geometry({ ...d, cursor }, { x, y, window: args.window, monitor: step.monitor ?? args.monitor }).point()
         : undefined;
       const inherit = point && mode !== "instant";
       const command = pointerCommand({

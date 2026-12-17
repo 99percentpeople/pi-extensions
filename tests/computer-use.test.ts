@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { PNG } from "pngjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
@@ -499,6 +500,51 @@ test("one remote input request follows the whole path, then double-clicks and ty
   assert.equal(data.completed, 7);
   assert.deepEqual(data.cursor, { x: 30, y: 220 });
   assert.ok(!JSON.stringify(result).includes("Test text"));
+});
+
+test("sequence accepts window, screen and monitor expressions through the tool schema, drag endpoints and captureAfter", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const remote = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => remote);
+  const run = (args: Args) => h.run(validateToolArguments(h.tool, { name: "computer", id: "expressions", arguments: args }));
+  const result = await run({ action: "sequence", monitor: "main", settleMs: 0, steps: [
+    { action: "move", x: "screen.centerX", y: "monitor.height / 4" },
+    { action: "drag", window: "123", monitor: "left", x: "window.left + 20", y: "window.top + 30",
+      toX: "monitor.right - 25", toY: "cursor.y + window.height * .5" },
+    { action: "click", x: "(window.x + window.right) / 2", y: "monitor.centerY - 300" },
+    { action: "scroll", x: "cursor.x + 10", y: "window.centerY", delta: -1 },
+  ], captureAfter: { x: "window.x + 12", y: "window.y + 10", width: "window.width / 2", height: "monitor.height / 6" } });
+  const batch = requests.find(r => r.action === "sequence");
+  assert.deepEqual(batch.guard, desktop.windows![0]);
+  assert.deepEqual(batch.steps.map((s: any) => [s.action, s.x, s.y]), [
+    ["move", 320, 270], ["mousedown", -380, 130], ["move", -25, 280], ["mouseup", undefined, undefined],
+    ["click", 0, 240], ["scroll", 10, 250],
+  ]);
+  assert.ok(batch.steps.every((s: any) => !("window" in s) && !("monitor" in s) && !("toX" in s)));
+  assert.deepEqual(JSON.parse(result.content[0].text).area, { x: -388, y: 110, width: 400, height: 180 });
+  assert.deepEqual(requests.at(-1).guard, batch.guard);
+  await run({ action: "sequence", window: "123", monitor: "left", settleMs: 0,
+    steps: [{ action: "move", x: "window.centerX - 1", y: "screen.top + 450" }],
+    captureAfter: { x: "monitor.x + 10", y: 100, width: 10, height: 10 } });
+  assert.equal(requests.at(-1).x, -1270);
+  assert.equal(requests.at(-1).guard, undefined, "a monitor-only crop must not acquire a window guard");
+});
+
+test("sequence rejects unresolved or conflicting expression contexts before the first input", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const remote = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => remote);
+  const move = { action: "move", x: "screen.centerX", y: "screen.centerY" } as const;
+  const run = (steps: Args["steps"]) => h.run({ action: "sequence", steps });
+  await assert.rejects(run([move, { ...move, x: "window.x + 5" }]), /Step 2: Invalid x\. Set window/);
+  await assert.rejects(run([{ ...move, window: "123" }, { ...move, window: "456" }]), /Step 2: Use one window ID/);
+  await assert.rejects(run([move, { ...move, monitor: "missing" }]), /Step 2: Unknown monitor/);
+  await assert.rejects(run([move, { action: "drag", x: 1, y: 2, toX: "screen.width / 0", toY: 2 }]), /Step 2: Invalid x/);
+  assert.ok(requests.every(r => ["status", "overlay", "windows"].includes(r.action)));
 });
 
 test("gesture modifiers stay on the press; paced multiline input stays one guarded command", async t => {

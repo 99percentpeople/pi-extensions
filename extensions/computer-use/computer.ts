@@ -3,7 +3,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { geometry, isRect, type Desktop } from "./coordinates.ts";
 import { chord, typing } from "./keyboard.ts";
-import { planSequence, pointerCommand } from "./sequence.ts";
+import { planSequence, pointerCommand, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
 import { checkComparison, eventResult, frame, inputWait, verified, waitUntil, type Result } from "./observe.ts";
 
@@ -41,6 +41,8 @@ const keyboard = {
 const step = Type.Object({
   action: choices(["drag", "mousedown", "move", "mouseup", "click", "doubleclick", "scroll", "wait", "key", "type"],
     "drag requires x,y,toX,toY. move requires x,y. mousedown, click, doubleclick and scroll may omit both for the current pointer. Pair each mousedown with mouseup. wait needs ms."),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Pointer steps only. Binds window.* and guards the entire sequence. Use one window ID per sequence." })),
+  monitor: Type.Optional(Type.String({ minLength: 1, description: "Override monitor.* for this step, including both ends of a drag." })),
   toX: coord, toY: coord,
   ...pointer, ...keyboard,
   ms: waitMs,
@@ -60,7 +62,7 @@ const control = Type.Optional(Type.Object({
 export const parameters = Type.Object({
   action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "tabs", "dom"],
     "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target."),
-  steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. Use drag for straight strokes; mousedown, moves and mouseup for paths. Long press with wait between down and up." })),
+  steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
   window: Type.Optional(Type.String({ minLength: 1, description: "ID from windows or focus. For typing, require this window to already have focus." })),
@@ -133,9 +135,21 @@ export async function perform(
   session: { readonly lease?: string } = {},
 ): Promise<Result> {
   const { action } = args;
+  if (action === "sequence") {
+    const window = sequenceWindow(args);
+    if (window !== args.window) args = { ...args, window };
+  }
   const shot: Args | undefined = args.captureAfter ? {
     ...(args.captureAfter === true ? { window: args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
   } : undefined;
+  if (shot && args.captureAfter !== true) {
+    // Only inherit selectors that the crop actually references. An unrelated
+    // absolute crop must not become a window capture or gain a stale guard.
+    const fields = [shot.x, shot.y, shot.width, shot.height];
+    const references = (prefix: string) => fields.some(v => typeof v === "string" && v.includes(prefix));
+    if (references("window.") || shot.scope === "window") shot.window ??= args.window;
+    if (references("monitor.") || shot.scope === "monitor") shot.monitor ??= args.monitor;
+  }
   if (args.typeDelayMs !== undefined && action !== "type") throw new Error("typeDelayMs requires type");
   if (args.modifiers !== undefined && !["click", "doubleclick", "scroll"].includes(action)) throw new Error("Use modifiers on a click, scroll or drag step");
   if (action === "uia") {

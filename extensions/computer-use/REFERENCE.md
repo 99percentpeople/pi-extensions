@@ -228,8 +228,8 @@ The plugin checks for existing files before writing.
 
 Expressions support decimal literals, parentheses, unary signs and
 `+ - * /`. Use `screen`, `monitor` or `window` with `.x`, `.y`, `.width`,
-`.height`, `.right`, `.bottom`, `.centerX` or `.centerY`. Right and bottom are
-exclusive. `cursor.x` and `cursor.y` use the system position sampled when an
+`.height`, `.right`, `.bottom`, `.centerX` or `.centerY`. `.left` and `.top`
+are aliases for `.x` and `.y`. Right and bottom are exclusive. `cursor.x` and `cursor.y` use the system position sampled when an
 action is prepared. Animation starts at the actual position on the target
 when the request arrives. Both `cursor` and `systemCursor` report the same
 observed position.
@@ -241,6 +241,8 @@ Add `captureAfter` to an input action, `sequence` or standalone `wait` to return
 one PNG together with the action result. `true` captures the specified window,
 otherwise the selected monitor (primary by default). An object specifies a
 separate screenshot using `scope`, `monitor`, `window` or a complete region.
+A region referencing `window.*` or `monitor.*` inherits the corresponding
+outer ID unless the crop supplies its own. Absolute regions stay independent.
 Use the outer `path` to also save the PNG. Capture is opt-in.
 
 ```json
@@ -410,6 +412,21 @@ double-click. A long hold may prevent an app from detecting a double-click.
 }
 ```
 
+All positioned steps accept arithmetic in `x` and `y`, including both
+`toX` and `toY` on a drag. For example, move to a window-relative point,
+then drag from there towards the right edge of the selected monitor:
+
+```json
+{
+  "action": "sequence", "window": "123",
+  "steps": [
+    {"action":"move", "x":"window.left + 40", "y":"window.centerY"},
+    {"action":"drag", "x":"cursor.x", "y":"cursor.y", "toX":"monitor.right - 40", "toY":"screen.centerY"}
+  ],
+  "captureAfter": {"x":"window.x + 20", "y":"window.centerY - 40", "width":160, "height":80}
+}
+```
+
 Use a `drag` **step inside `sequence`** for each straight stroke. It jumps to
 `x,y`, presses once, moves to `toX,toY` and releases. Motion options apply to
 the stroke, which is smooth even in an instant sequence unless the step itself
@@ -468,8 +485,11 @@ moves through two points and releases once.
   motion, just like the stroke. This preserves the first stroke after switching
   tools in Paint, including `move` followed by `mousedown` at the current point.
   No additional click or retry is sent.
-- Set `window` and `monitor` on the sequence. Coordinates use the same screen
-  grid throughout. In expressions, `cursor.x` and `cursor.y` start at the
+- Set `window` on the sequence or a pointer step to use `window.*`. A single
+  window guards **all** steps, even if its ID is supplied on a later step.
+  Conflicting IDs are rejected before input. A step can override `monitor`
+  for its own coordinates, including both ends of a drag. Coordinates use
+  the same screen grid throughout. `cursor.x` and `cursor.y` start at the
   observed position and advance to each planned point. Actual movement
   starts at the live pointer, which the user can still move.
 - The plugin checks all steps before input, then sends one input request
