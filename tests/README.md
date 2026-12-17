@@ -69,6 +69,15 @@ screenshots or moving the mouse. Windows also tests drag event order, session
 binding, lock, disconnection and desktop changes with stubbed native imports. Set `PI_TEST_PWSH` to a PowerShell executable to run
 the Windows parser, compiler and input simulation tests on another OS.
 
+Only in a dedicated, unlocked Windows 10 2004+ or Windows 11 test VM, set
+`PI_TEST_COMPUTER_WIN32_LIVE=1` and run with `--test-name-pattern='live isolated Windows'`.
+The tests display the real HUD. The default PowerShell backend compares pixels
+under the pointer and banner in full-monitor, virtual-screen and `captureAfter`
+PNGs. Keep the pointer still over a static background on the primary
+display at least 64 pixels from its edges. Use a virtual desktop under 25 MP.
+These live tests are not enabled in CI. Windows CI tests RGB encoding with an
+offscreen bitmap instead, without accessing desktop pixels.
+
 On Linux, the optional live test needs Xvfb, Openbox, Chromium, xmessage, xinput, ImageMagick `convert` and `import` (independent test references only), and the
 [X11 helper dependencies](../extensions/computer-use/README.md). Use an
 isolated X server because the test moves, clicks, drags and types. It creates

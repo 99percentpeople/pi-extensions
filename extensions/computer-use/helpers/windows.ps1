@@ -444,15 +444,21 @@ function Send-KeyboardStep($step) {
     }
 }
 function Write-Capture($area, [byte[]]$prefix) {
-    $bmp = [Drawing.Bitmap]::new([int]$area.width, [int]$area.height)
+    # A screen DC supplies RGB, not valid per-pixel alpha. The default Bitmap
+    # is ARGB: encoding its spare byte can turn a translucent cursor halo into
+    # a disk in the PNG. Capture opaque pixels, without CAPTUREBLT or a cursor.
+    $bmp = [Drawing.Bitmap]::new([int]$area.width, [int]$area.height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $encoded = [IO.MemoryStream]::new()
-    $g = [Drawing.Graphics]::FromImage($bmp)
     try {
         Assert-Control
         if ($state -and !$state.ReadInt32(8)) {
             throw "Windows cannot exclude the control indicator from capture. Check desktop composition and Windows 10 version 2004 or later."
         }
-        $g.CopyFromScreen([int]$area.x, [int]$area.y, 0, 0, $bmp.Size)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.CopyFromScreen([int]$area.x, [int]$area.y, 0, 0, $bmp.Size, [Drawing.CopyPixelOperation]::SourceCopy)
+        } finally { $g.Dispose() }
+        Assert-Control
         $bmp.Save($encoded, [Drawing.Imaging.ImageFormat]::Png)
         Assert-Control
         $length = $encoded.Length + $prefix.Length
@@ -465,7 +471,7 @@ function Write-Capture($area, [byte[]]$prefix) {
         $encoded.WriteTo($outputStream)
         $outputStream.Flush()
     } finally {
-        $encoded.Dispose(); $g.Dispose(); $bmp.Dispose()
+        $encoded.Dispose(); $bmp.Dispose()
     }
 }
 function Read-UiaItem($element, $depth, $window, $filter) {

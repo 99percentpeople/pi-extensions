@@ -1505,6 +1505,106 @@ test("native macOS helper typechecks against the installed SDK", {
   }
 });
 
+test("live isolated Windows: default full-screen PNG preserves the pixels under the pointer and the banner", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_LIVE !== "1", timeout: 45_000,
+}, async t => {
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => { await hud.close(); await target.close?.(); });
+  const d = (await perform(target, { action: "status" }, t.signal)).data as Desktop;
+  const m = d.monitors.find(m => m.primary)!;
+  const cursor = d.cursor!;
+  const pointer = { x: cursor.x - 64, y: cursor.y - 64, width: 128, height: 128 };
+  const banner = { x: m.x + Math.floor(m.width / 2) - 50, y: m.y, width: 100, height: 110 };
+  assert.ok(pointer.x >= m.x && pointer.y >= m.y && pointer.x + 128 <= m.x + m.width && pointer.y + 128 <= m.y + m.height,
+    "Place the test pointer on the primary monitor at least 64 pixels from any edge");
+  const shot = async (args: Args) => {
+    const { data, png } = await perform(target, args, t.signal, undefined, hud);
+    assert.deepEqual((data as Desktop).cursor, cursor);
+    const image = PNG.sync.read(png!);
+    const { area } = data as { area: typeof pointer };
+    return [pointer, banner].map(rect => {
+      const pixels = new PNG({ width: rect.width, height: rect.height });
+      PNG.bitblt(image, pixels, rect.x - area.x, rect.y - area.y, rect.width, rect.height, 0, 0);
+      assert.ok(pixels.data.every((byte, i) => i % 4 !== 3 || byte === 255), "screen pixels must be opaque");
+      return pixels.data;
+    });
+  };
+  const before = await shot({ action: "screenshot" });
+  await hud.show(target, d, t.signal);
+  for (const args of [{ action: "screenshot" }, { action: "screenshot", scope: "all" },
+    { action: "sequence", steps: [{ action: "wait", ms: 20 }], captureAfter: true }] as Args[]) {
+    const actual = await shot(args);
+    assert.ok(actual[0].equals(before[0]), "the cursor or its halo leaked into the full-screen PNG");
+    assert.ok(actual[1].equals(before[1]), "the banner leaked into the full-screen PNG");
+  }
+});
+
+test("Windows script encodes opaque RGB in plain and inline PNGs without reading the desktop", {
+  skip: process.platform !== "win32", timeout: 30_000,
+}, async () => {
+  const src = await readFile(new URL("../extensions/computer-use/helpers/windows.ps1", import.meta.url), "utf8");
+  // Use the real bitmap, encoder and response writer, substituting only the DC
+  // read. An odd width exercises 24-bit row padding. Never touch the screen.
+  const capture = src.match(/function Write-Capture\([\s\S]*?(?=function Read-UiaItem)/)![0]
+    .replace(/\$g\.CopyFromScreen\([^\r\n]+\)/, `
+      if ($bmp.PixelFormat -ne [Drawing.Imaging.PixelFormat]::Format24bppRgb) { throw 'Unexpected alpha channel' }
+      $g.Clear([Drawing.Color]::FromArgb(10, 20, 30))`);
+  assert.doesNotMatch(capture, /CopyFromScreen/);
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Drawing
+    function Assert-Control {}
+    $state = $null
+    $area = @{x=-4; y=2; width=73; height=31}
+    $outputStream = [IO.MemoryStream]::new()
+    ${capture}
+    $serving = $false
+    Write-Capture $area $null
+    [Console]::WriteLine([Convert]::ToBase64String($outputStream.ToArray()))
+    $outputStream.SetLength(0)
+    $serving = $true
+    Write-Capture $area ([byte[]](123,125,10))
+    [Console]::WriteLine([Convert]::ToBase64String($outputStream.ToArray()))
+  `;
+  const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+    Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 25_000 });
+  const [raw, inline] = output.trim().split(/\r?\n/).map(s => Buffer.from(s, "base64"));
+  assert.deepEqual(inline, Buffer.concat([Buffer.from(`PI1 ${raw.length + 3}\n{}\n`), raw]));
+  const image = PNG.sync.read(raw);
+  assert.equal(image.width, 73);
+  assert.equal(image.height, 31);
+  assert.deepEqual(image.data, Buffer.alloc(73 * 31 * 4, Buffer.from([10, 20, 30, 255])));
+});
+
+test("Windows script confirms exclusion of every layer after composition and rejects blackout or stale affinity", {
+  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
+}, async () => {
+  const src = await readFile(new URL("../extensions/computer-use/helpers/overlay-windows.ps1", import.meta.url), "utf8");
+  const code = src.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
+  const mocked = code.replace(/\[DllImport\([^\n]+?\)\] (.*?)extern ([^;]+);/g, (_, prefix, signature: string) => {
+    const stub = prefix + signature;
+    if (signature.startsWith("bool SetWindowDisplayAffinity(")) return stub + " { return affinity == 0x11; }";
+    if (signature.startsWith("bool GetWindowDisplayAffinity(")) return stub + " { affinity = (uint)h.ToInt32(); return true; }";
+    if (signature.startsWith("int DwmFlush(")) return "public static int fail; " + stub + " { return fail; }";
+    return stub + " { throw new NotSupportedException(); }";
+  });
+  assert.doesNotMatch(mocked, /DllImport|\bextern\b/);
+  const script = `
+    $ErrorActionPreference='Stop'
+    Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
+    if (![VisualNative]::Exclude([IntPtr]17)) { throw 'Missing exclusion' }
+    if ([VisualNative]::Exclude([IntPtr]1)) { throw 'Accepted WDA_MONITOR' }
+    if (![VisualNative]::CaptureReady([IntPtr[]]@(17,17))) { throw 'Expected two excluded layers' }
+    if ([VisualNative]::CaptureReady([IntPtr[]]@(17,0))) { throw 'Accepted stale cursor layer' }
+    if ([VisualNative]::CaptureReady([IntPtr[]]@())) { throw 'Accepted missing layers' }
+    [VisualNative]::fail = -1
+    if ([VisualNative]::CaptureReady([IntPtr[]]@(17,17))) { throw 'Ignored composition failure' }
+  `;
+  execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+    Buffer.from(script, "utf16le").toString("base64")], { input: mocked, timeout: 30_000 });
+});
+
 test("Windows sends the approach and stroke as uncoalesced input without an extra press", {
   skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
 }, async () => {

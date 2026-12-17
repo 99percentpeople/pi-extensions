@@ -164,9 +164,12 @@ a region or window overlaps the banner. Closing a session dismisses the
 indicator and restores the native cursor. If a lost connection prevents dismissal, the target cleans up after
 35 seconds without renewal.
 
-- Windows excludes the overlay windows from screen capture. Other recording
-  and screen-sharing apps may also omit the indicator. If exclusion is
-  unavailable, the screenshot fails with an explanation.
+- Windows captures opaque RGB pixels, not a cursor or an alpha mask. The
+  default helper verifies exclusion of every indicator layer after the first
+  composed frame. Other recording and screen-sharing apps may also omit the
+  indicator. If exclusion is unavailable, the screenshot fails with an
+  explanation. Marks drawn by the application itself, such as a brush preview,
+  remain part of its visible content.
 - X11 uses XComposite to render the mapped windows in stacking order,
   skipping the indicator windows. Compositor-specific effects such as
   shadows and background blur may differ from the displayed desktop.

@@ -28,7 +28,24 @@ public static class VisualNative {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr mode);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
-    [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+    [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint affinity);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    public static bool Exclude(IntPtr h) {
+        const uint exclude = 0x11; // WDA_EXCLUDEFROMCAPTURE, not WDA_MONITOR
+        uint actual;
+        return SetWindowDisplayAffinity(h, exclude) && GetWindowDisplayAffinity(h, out actual) && actual == exclude;
+    }
+    public static bool CaptureReady(IntPtr[] layers) {
+        // Wait once for the first composed frame, after the arrow has become
+        // visible. A successful setter alone does not confirm exclusion.
+        if (layers.Length == 0 || DwmFlush() != 0) return false;
+        foreach (IntPtr h in layers) {
+            uint actual;
+            if (!GetWindowDisplayAffinity(h, out actual) || actual != 0x11) return false;
+        }
+        return true;
+    }
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int index, int value);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
@@ -141,6 +158,7 @@ function New-Arrow {
 }
 
 $windows = [Collections.ArrayList]::new()
+$layers = [Collections.Generic.List[IntPtr]]::new()
 function New-Layer($content, $x, $y, $w, $height) {
     $win = [Windows.Window]::new()
     [void]$windows.Add($win)
@@ -163,9 +181,8 @@ function New-Layer($content, $x, $y, $w, $height) {
     [VisualNative]::Place($handle, $x, $y, $w, $height)
     # WDA_EXCLUDEFROMCAPTURE keeps the layer on the monitor. Older Windows
     # builds treat it as WDA_MONITOR, which blacks out the entire frame.
-    if (!$r.preview -and ([Environment]::OSVersion.Version.Build -lt 19041 -or
-        ![VisualNative]::SetWindowDisplayAffinity($handle, 0x11))) {
-        $state.Write(8, [int]0)
+    if (!$r.preview -and [Environment]::OSVersion.Version.Build -ge 19041 -and [VisualNative]::Exclude($handle)) {
+        $layers.Add($handle)
     }
     return $handle
 }
@@ -175,7 +192,7 @@ $state = $map.CreateViewAccessor()
 $magnifier = $false
 $masked = $false
 $state.Write(0, [int]1)
-$state.Write(8, [int]1)
+$state.Write(8, [int]0)
 try {
     foreach ($m in $r.monitors) {
         [void](New-Layer (New-Frame) $m.x $m.y $m.width $m.height)
@@ -246,6 +263,10 @@ try {
             $lastY = $y
         }
         if ($clock.ElapsedMilliseconds -ge $ping) {
+            if ($message -eq 'PI-HUD-READY' -and !$r.preview -and $layers.Count -eq $windows.Count -and
+                [VisualNative]::CaptureReady($layers.ToArray())) {
+                $state.Write(8, [int]1)
+            }
             [Console]::WriteLine($message)
             [Console]::Out.Flush()
             $message = '.'
