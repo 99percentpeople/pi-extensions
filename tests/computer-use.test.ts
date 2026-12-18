@@ -33,17 +33,18 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "computer-cdp-"));
   const profile = join(root, "profile");
-  const file = join(root, "fixture.html");
-  await writeFile(file, `<!doctype html><title>Pi CDP fixture</title>
+  // Keep this isolated fixture independent of file:// privileges and networking.
+  const fixture = `<!doctype html><meta charset="utf-8"><title>Pi CDP fixture</title>
     <input aria-label="omitted-name" value="omitted-value" type="password">
     <input id="entry" autofocus value="omitted-value">
     <textarea>omitted-initial</textarea><p contenteditable>omitted-editable</p>
     <button aria-label="Example action">Read only 中文 😀</button>
     ${"<div><span></span></div>".repeat(300)}<button id="late"><span>Nested action</span></button>
-    <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>`);
+    <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>`;
+  const source = `data:text/html;charset=utf-8,${encodeURIComponent(fixture)}`;
   const chrome = spawn(process.env.PI_TEST_CHROMIUM || "chromium", ["--headless=new", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-address=127.0.0.1",
-    "--remote-debugging-port=0", "--user-data-dir=" + profile, pathToFileURL(file).href], { stdio: "ignore" });
+    "--remote-debugging-port=0", "--user-data-dir=" + profile, source], { stdio: "ignore" });
   const runner = new RemoteProcessRunner();
   const original = process.env.PI_COMPUTER_CDP_PORT;
   t.after(async () => {
@@ -83,7 +84,7 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
   assert.equal(late.elements[0].automationId, "late");
   assert.equal(late.scanIncomplete, false);
   assert.equal(reference.nodes, undefined);
-  assert.doesNotMatch(JSON.stringify(reference), /omitted-|fixture\.html|attachShadow/);
+  assert.doesNotMatch(JSON.stringify(reference), /omitted-|data:text|attachShadow/);
   assert.match(JSON.stringify(reference), /Read only 中文 😀/);
   assert.match(JSON.stringify(reference), /Shadow text/);
   assert.equal(reference.truncated, false);
@@ -905,7 +906,7 @@ test("find and control use exact provider-bound references and never fall back t
     const window = desktop.windows![0].id;
     const element = provider + ":" + "a".repeat(24);
     const calls: string[] = [];
-    const target = { ...createTarget(), async invoke(req: any) {
+    const target = { label: "fixture", remote: false, async invoke(req: any) {
       calls.push(req.action);
       if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, controls: provider, uia: provider === "uia", uiaActions: provider === "uia" }));
       assert.deepEqual(req.guard, desktop.windows![0]);
@@ -1102,7 +1103,7 @@ test("window operations plan a guarded request and long input stops at the first
   await assert.rejects(h.run({ ...args, operation: "invoke" }), /operation/);
   assert.equal(requests.filter(r => r.action === "window").length, 2);
   const parts: string[] = [];
-  const target = { ...createTarget(), async invoke(req: any) {
+  const target = { label: "fixture", remote: false, async invoke(req: any) {
     if (req.action === "focus") return Buffer.from(JSON.stringify({ ...desktop, focused: { focusId: "fixed", window } }));
     assert.ok(req.keyboardOnly && req.focusId === "fixed");
     parts.push(req.text);
@@ -2837,8 +2838,12 @@ test("native Windows rejects a different session over local and bootstrapped Win
       run(command, options) {
         // Isolate cache files without replacing any ACL or digest checks.
         const script = windowsSource(command).replace("[Environment]::GetFolderPath('LocalApplicationData')", "$env:PI_CACHE_FIXTURE");
+        // The Actions runner launches Node from pwsh. Let Windows PowerShell
+        // resolve its own inbox Security module instead of importing PS7's.
+        const env = { ...process.env, PI_CACHE_FIXTURE: root } as NodeJS.ProcessEnv;
+        for (const key of Object.keys(env)) if (key.toLowerCase() === "psmodulepath") delete env[key];
         return runner.run({ file: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-          Buffer.from(script, "utf16le").toString("base64")], env: { ...process.env, PI_CACHE_FIXTURE: root } }, options);
+          Buffer.from(script, "utf16le").toString("base64")], env }, options);
       },
     }, duplex);
     try {

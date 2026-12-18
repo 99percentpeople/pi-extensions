@@ -63,17 +63,35 @@ pub fn settle<T>(
 
 pub fn settle_with_budget<T>(
     extended: bool,
+    live: impl FnMut() -> Result<()>,
+    sample: impl FnMut() -> Option<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<Option<T>> {
+    settle_timed(
+        extended,
+        live,
+        sample,
+        same,
+        std::thread::sleep,
+        Instant::now,
+    )
+}
+
+fn settle_timed<T>(
+    extended: bool,
     mut live: impl FnMut() -> Result<()>,
     mut sample: impl FnMut() -> Option<T>,
     same: impl Fn(&T, &T) -> bool,
+    sleep: impl Fn(Duration),
+    clock: impl Fn() -> Instant,
 ) -> Result<Option<T>> {
     let (attempts, budget) = if extended { (24, 800) } else { (8, 300) };
-    let until = Instant::now() + Duration::from_millis(budget);
+    let until = clock() + Duration::from_millis(budget);
     let mut last = None;
     for i in 0..attempts {
         let delay = if i == 0 { 40 } else { 30 };
         live()?;
-        std::thread::sleep(Duration::from_millis(delay));
+        sleep(Duration::from_millis(delay));
         live()?;
         let now = sample();
         live()?;
@@ -82,7 +100,7 @@ pub fn settle_with_budget<T>(
         {
             return Ok(now);
         }
-        if Instant::now() >= until {
+        if clock() >= until {
             break;
         }
         last = now;
@@ -185,7 +203,10 @@ mod tests {
             Some(&cell),
             Some(&cell),
         ]);
-        let result = settle_with_budget(
+        // Test the sampling policy independent of scheduling delays on CI.
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let result = settle_timed(
             true,
             || Ok(()),
             || {
@@ -195,8 +216,11 @@ mod tests {
                     .filter(|e| policy.accepts_field(Some(e), 7))
             },
             PartialEq::eq,
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
         )
         .unwrap();
+        assert_eq!(clock.get() - start, Duration::from_millis(370));
         assert_eq!(result, Some(&cell));
         assert!(samples.next().is_none());
         assert!(
