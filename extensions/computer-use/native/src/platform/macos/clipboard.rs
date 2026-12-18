@@ -30,6 +30,53 @@ fn write(p: &NSPasteboard, text: Option<&str>) -> Result<isize> {
 pub(super) fn run(d: &Desktop, op: &ClipboardOp) -> Result<Value> {
     let p = NSPasteboard::generalPasteboard();
     match op {
+        ClipboardOp::Status => {
+            let version = p.changeCount();
+            let types = p.types().context("Cannot check clipboard formats")?;
+            let has = |names: &[&str]| {
+                types
+                    .iter()
+                    .any(|t| names.contains(&t.to_string().as_str()))
+            };
+            let result = json!({"empty":types.is_empty(),
+                "hasText":has(&["public.utf8-plain-text", "NSStringPboardType", "public.plain-text"]),
+                "hasImage":has(&["public.png", "public.tiff", "public.jpeg", "public.heic", "com.compuserve.gif"]),
+                "hasFiles":has(&["public.file-url", "NSFilenamesPboardType"])});
+            ensure!(p.changeCount() == version, "Clipboard changed");
+            Ok(result)
+        }
+        ClipboardOp::Clear => {
+            d.live()?;
+            let version = write(&p, None)?;
+            ensure!(p.changeCount() == version, "Clipboard changed");
+            Ok(json!({"cleared":true}))
+        }
+        ClipboardOp::Copy { focus_id } | ClipboardOp::PasteCurrent { focus_id } => {
+            let copy = matches!(op, ClipboardOp::Copy { .. });
+            let before = p.changeCount();
+            if !copy {
+                ensure!(
+                    p.types().is_some_and(|t| !t.is_empty()),
+                    "Clipboard is empty or unavailable"
+                );
+            }
+            let target = focus::read()?;
+            ensure!(
+                CGPreflightPostEventAccess() && target.can_type() && target.focus_id == *focus_id,
+                "Focus changed or protected field"
+            );
+            d.live()?;
+            ensure!(p.changeCount() == before, "Clipboard changed");
+            input::press(if copy { 8 } else { 9 }, CGEventFlags::MaskCommand, &[])?;
+            if copy {
+                crate::plan::observe_copy(|| {
+                    d.live()?;
+                    Ok(p.changeCount() != before && p.types().is_some_and(|t| !t.is_empty()))
+                })
+            } else {
+                Ok(json!({"sent":true}))
+            }
+        }
         ClipboardOp::Read => Ok(json!({"text":read(&p)?})),
         ClipboardOp::Write { text } => {
             check_text(text, true)?;

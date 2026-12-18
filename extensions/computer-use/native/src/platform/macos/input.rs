@@ -236,6 +236,25 @@ impl Gesture<'_> {
         self.d.live()?;
         let p = match step {
             Step::Wait { ms } => return self.wait(*ms),
+            Step::Paste { text, focus_id } => {
+                if let Some(w) = self.guard {
+                    self.d.prepare_keyboard(w, self.auto_activate)?;
+                }
+                let target = focus::read()?;
+                ensure!(
+                    self.guard.is_none_or(|w| *w == target.window)
+                        && focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
+                    "Focus changed. Run focus again."
+                );
+                return super::clipboard::run(
+                    self.d,
+                    &crate::protocol::ClipboardOp::Paste {
+                        text: text.clone(),
+                        focus_id: target.focus_id,
+                    },
+                )
+                .map(drop);
+            }
             Step::Key { chord, focus_id } => {
                 return self.keyboard(focus_id.as_deref(), Some(&chord.mac), "", None);
             }
@@ -329,7 +348,8 @@ pub(super) fn run(d: &Desktop, req: &Request) -> Result<Value> {
         CGPreflightPostEventAccess(),
         "Accessibility permission required"
     );
-    let keyboard = |s: &Step| matches!(s, Step::Type { .. } | Step::Key { .. });
+    let keyboard =
+        |s: &Step| matches!(s, Step::Type { .. } | Step::Key { .. } | Step::Paste { .. });
     ensure!(
         !steps.iter().any(keyboard) || focus::trusted(),
         "Accessibility permission required for keyboard input"
@@ -341,12 +361,13 @@ pub(super) fn run(d: &Desktop, req: &Request) -> Result<Value> {
     let mut gesture = Gesture {
         d,
         guard: targets.default,
-        auto_activate: targets.auto_activate,
+        auto_activate: false,
         monitors: &req.monitors,
         held: None,
     };
     for (i, step) in steps.iter().enumerate() {
         gesture.guard = targets.at(i);
+        gesture.auto_activate = targets.may_activate(steps, i);
         if let Err(e) = gesture.step(step) {
             gesture.release()?;
             if sequence {

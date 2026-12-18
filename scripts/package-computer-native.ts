@@ -3,6 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { checkWindowsRuntime } from "./check-computer-windows.ts";
 import { digest, executable, integrity, maxAssetBytes, nativePackage, nativeVersion, targets, unpack, type Manifest } from "../extensions/computer-use/npm-asset.ts";
 
 const source = resolve(import.meta.dirname, "../extensions/computer-use");
@@ -25,6 +26,7 @@ for (const target of targets) {
     throw new Error(`Invalid native build for ${target}`);
   }
   const [os, cpu] = target.split("-");
+  if (os === "win32") checkWindowsRuntime(bytes, target);
   const cwd = join(out, target);
   await mkdir(cwd);
   const pkg = {

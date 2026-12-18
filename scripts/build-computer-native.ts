@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { checkWindowsRuntime } from "./check-computer-windows.ts";
 
 const root = resolve(import.meta.dir, "../extensions/computer-use");
 const cwd = join(root, "native");
@@ -13,7 +14,15 @@ const windows = target.includes("-windows-");
 const darwin = target.endsWith("-apple-darwin");
 const name = windows ? "pi-computer.exe" : "pi-computer";
 const arch = target.startsWith("x86_64") ? "x64" : "arm64";
-const env = darwin ? { ...process.env, MACOSX_DEPLOYMENT_TARGET: "14.0" } : process.env;
+const env = { ...process.env };
+if (darwin) env.MACOSX_DEPLOYMENT_TARGET = "14.0";
+if (windows) {
+  // We ship one EXE. Rust must select the static unwinder itself: passing
+  // -static to LLVM-MinGW alone still leaves -lunwind in the dynamic group.
+  const encoded = env.CARGO_ENCODED_RUSTFLAGS !== undefined;
+  const key = encoded ? "CARGO_ENCODED_RUSTFLAGS" : "RUSTFLAGS";
+  env[key] = [env[key], "-Ctarget-feature=+crt-static"].filter(Boolean).join(encoded ? "\x1f" : " ");
+}
 execFileSync("cargo", ["build", "--locked", "--release", "--target", target, "--target-dir", "target"], { cwd, env, stdio: "inherit" });
 const binary = join(cwd, "target", target, "release", name);
 if (darwin) {
@@ -22,6 +31,7 @@ if (darwin) {
   execFileSync("codesign", ["--verify", "--strict", binary]);
 }
 const bytes = await readFile(binary);
+if (windows) checkWindowsRuntime(bytes, target);
 const dir = join(cwd, "bin", (windows ? "win32-" : darwin ? "darwin-" : "linux-") + arch);
 await mkdir(dir, { recursive: true });
 const output = join(dir, name);

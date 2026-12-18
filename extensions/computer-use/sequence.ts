@@ -1,6 +1,6 @@
 import type { Args } from "./computer.ts";
 import { geometry, travel, type Desktop, type DesktopWindow, type Point } from "./coordinates.ts";
-import { chord, pointerModifiers, typing } from "./keyboard.ts";
+import { chord, literal, pointerModifiers, typing } from "./keyboard.ts";
 
 type Step = NonNullable<Args["steps"]>[number];
 
@@ -52,7 +52,7 @@ const fields: Record<Step["action"], string[]> = {
   scroll: [...pointFields, "button", "delta", "modifiers"],
   wait: ["ms"],
   key: ["key", "focusId", "window"],
-  type: ["text", "focusId", "typeDelayMs", "window"],
+  type: ["text", "focusId", "typeDelayMs", "window", "method"],
 };
 
 // Keep single-window batches (including captureAfter) backward compatible.
@@ -118,8 +118,16 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
           duration += 80;
           return { action, chord: chord(step.key), focusId };
         }
+        if (step.method !== undefined) {
+          if (step.method !== "paste" || step.typeDelayMs !== undefined) throw new Error("Use method paste without typeDelayMs in a type step");
+          // X11 may wait up to two seconds for the application to request data.
+          duration += 2100;
+          return { action: "paste", text: literal(step.text), focusId };
+        }
         const typed = typing(step.text, step.typeDelayMs);
-        duration += typed.duration;
+        // Guarded Windows input samples the receiver twice after queued input.
+        // Key and paste budgets already include this settling interval.
+        duration += typed.duration + (window && d.windowsSessionId ? 70 : 0);
         return { action, ...typed.input, focusId };
       }
       if (!d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));

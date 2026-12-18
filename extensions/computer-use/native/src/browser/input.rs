@@ -97,7 +97,9 @@ pub fn act(
     let mut matching = pages
         .into_iter()
         .filter(|p| p.kind == "page" && &p.id == tab);
-    let page = matching.next().context("Unknown tab. Inspect again.")?;
+    let page = matching
+        .next()
+        .context("Unknown tab. Run browser operation tabs again.")?;
     ensure!(
         matching.next().is_none()
             && ["https://", "http://", "file://"]
@@ -131,13 +133,17 @@ pub fn act(
         json!({"nodeId":document.id,"selector":":focus"}),
     )?;
     let (_, target) = document.snapshot(&focused, tab, Some(element))?;
-    let target = target.context("Browser element changed or protected. Inspect again.")?;
+    let target =
+        target.context("Browser element changed or protected. Run browser dom or find again.")?;
     ensure!(
         target.editable != matches!(operation, Operation::Click),
-        "Unsupported browser operation"
+        "Use a listed browser operation: click for a button or link, focus/type for a text field."
     );
     if matches!(operation, Operation::Type) {
-        ensure!(target.focused, "Focus the inspected field first");
+        ensure!(
+            target.focused,
+            "Focus the inspected field first with browser operation focus, using the same window, tab and element."
+        );
     }
     let frame = value(call("Page.getFrameTree", json!({}))?)?;
     let main = &frame["frameTree"]["frame"];
@@ -146,7 +152,7 @@ pub fn act(
             .as_str()
             .is_some_and(|u| page.url.split('#').next() == Some(u))
             && main["id"].is_string(),
-        "Page changed. Inspect again."
+        "Page changed. Run browser dom or find again."
     );
     let world = value(call(
         "Page.createIsolatedWorld",

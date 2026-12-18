@@ -88,7 +88,11 @@ probes are silent. Missing capabilities and failures still warn. The status
 checkmarks describe platform support; read-only mode still blocks input.
 
 In Pi's TUI, collapsed rows show an action and a short outcome rather than the
-full JSON or screenshot. Toggle tool output (default **Ctrl+O**) to expand or
+full JSON or screenshot. `sequence` shows the ordered operations, keeping the
+first and last steps as space permits. In `click → 3 steps → paste → key`, the
+count is the **omitted middle** only. The outcome counts all completed steps.
+Literal input text is not shown in the step preview.
+Toggle tool output (default **Ctrl+O**) to expand or
 collapse. Expanded images respect Pi's image setting and terminal capabilities.
 This display choice does not remove images from the model's recent context or
 from session history. Non-TUI clients still receive standard image blocks.
@@ -170,7 +174,7 @@ keyboard focus alone.
   so moving during an AI drag can change its path. Press Esc to stop control.
 - Input uses Windows system mouse events, XTEST on X11 and Quartz events on
   macOS. An AI click can change foreground windows or keyboard focus. Verify
-  the result and check `focus` before typing.
+  the result and check the returned focus or use `focus` before typing.
 
 The banner, glow and arrow remain visible on the controlled desktop during
 screenshots. The PNG contains the content underneath them, including when
@@ -313,6 +317,10 @@ A checkout uses the local `native/bin/<target>/` builds, not published npm
 artifacts. With Bun, Rust and the platform build tools installed, build the
 host architecture before loading the extension. To build for SSH, pass the
 installed Rust triple to `build:native`, e.g. `aarch64-unknown-linux-musl`.
+For Windows, use `build:native` rather than copying a default Cargo build:
+it links the compiler runtime statically so the single EXE needs no extra DLLs.
+After rebuilding, reload Pi and run `/computer status` on the target. Its new
+SHA-256 selects a fresh cache entry; no manual DLL installation is needed.
 macOS builds require a recent Apple SDK and `codesign`. The JS build packages
 only existing native builds and does not invoke Cargo.
 
@@ -674,6 +682,25 @@ default window, or the selected/primary monitor if there is no default.
 All target IDs must already be visible when the batch starts. Split the
 batch to discover a new popup or reobserve a moved or retitled window.
 
+**AutoCAD on Windows:** If typing on the canvas opens a command editor,
+target the observed **main frame**, not a guessed panel. For example, to
+enter a command name without submitting it:
+
+```json
+{"action":"sequence","window":"123","steps":[{"action":"type","text":"LINE"}],"captureAfter":true}
+```
+
+When a single-line `type` starts on a recognized AutoCAD drawing view,
+the helper can follow **one** focus change to a dynamic edit under that view
+or a directly owned, untitled WPF command panel. It checks the frame, process,
+thread, focused UIA Edit, password state, runtime identity and caret before
+sending the remaining characters. It does not click, reactivate or replay
+the prefix during the handoff. This also applies to a single-part standalone
+`type` with a frame target. An explicit `focusId`, a different application,
+a second editor or an unconfirmed target cannot use this exception.
+Check the result before submitting with a separate `key` step for Enter.
+After an interruption, observe the actual command line before proceeding.
+
 ## Window management
 
 Choose an ID from `windows`. Visible windows and `minimized` windows are separate. Restore a minimized window before other operations. The helper rechecks the window title and bounds right before sending a request. `sent` is not confirmation: a window manager can deny activation, constrain geometry or show a save dialog. Observe `windows` again. `close` never kills the process.
@@ -684,6 +711,8 @@ Choose an ID from `windows`. Visible windows and `minimized` windows are separat
 {"action":"window","window":"123","operation":"resize","width":"monitor.width / 2","height":600}
 ```
 
+On Windows, `activate` checks the exact foreground window. `foreground:true` with `sent:false` means it was already in front. Otherwise the helper requests activation once and observes for up to 600 ms, including when Windows initially reports failure. An unconfirmed request is an error. Check `focus` and `windows`; if Windows blocks activation, bring the target forward manually. The helper never sends Alt, attaches input queues or clicks a page to force activation. A foreground window does not prove that a particular browser tab or field has focus.
+
 Other operations: `minimize`, `maximize`, `restore`, `close`. Move requires an on-screen origin; resize takes positive dimensions. X11 requires a cooperating EWMH window manager. macOS uses Accessibility and maps maximize/restore to zoom where the window exposes its current state; some apps hide minimized windows, omit zoom state, or do not allow resizing. Windows respects foreground activation restrictions. Window-management `captureAfter:true` captures a monitor, since the old window may no longer exist.
 
 ## Clipboard
@@ -691,25 +720,54 @@ Other operations: `minimize`, `maximize`, `restore`, `close`. Move requires an o
 The clipboard belongs to the **target** desktop. Use these actions only when requested. Read and write are independent capabilities and both are blocked in view-only mode. A read returns plain text to the model and history; a write **replaces** the old contents, including non-text formats. The limit is 16,384 UTF-16 units. X11 requires a persistent worker for write: the selection lasts until ownership changes or the worker exits, not across sessions. One-shot X11 transports can read but cannot keep ownership after exit.
 
 ```json
+{"action":"clipboard","operation":"status"}
 {"action":"clipboard","operation":"read"}
 {"action":"clipboard","operation":"write","text":"Example text"}
-{"action":"type","method":"paste","focusId":"FOCUS_ID","text":"Example text"}
+{"action":"clipboard","operation":"copy","focusId":"SOURCE_ID"}
+{"action":"clipboard","operation":"paste","window":"456","focusId":"DESTINATION_ID"}
+{"action":"clipboard","operation":"clear"}
 ```
 
-Temporary paste requires `paste` and `keyboard`, not a clipboard read grant. It does not return previous contents. It uses Ctrl+V or Cmd+V, not direct insertion. X11 requires an empty selection and waits for a data request. Windows and macOS reject unsupported rich formats, preserve empty/plain text locally and attempt restoration after 300 ms only if the clipboard version is unchanged. Clipboard managers and other apps can observe the temporary text. A slow app, competing clipboard change or abrupt worker exit can prevent paste or restoration. Do not use secrets. Never automatically repeat a paste.
+| Operation | Required features | Effect |
+| --- | --- | --- |
+| `status` | `clipboardRead` | `empty`, `hasText`, `hasImage`, `hasFiles` only. Common advertised formats, not a content check or support for reading files/images. |
+| `read` | `clipboardRead` | Return plain text. |
+| `write`, `clear` | `clipboardWrite` | Replace or clear all formats on the active clipboard. This does not clear clipboard history. |
+| `copy` | `keyboard`, `clipboardWrite` | Send Ctrl+C (Cmd+C on Mac) once to copy the selection. |
+| `paste` | `keyboard`, `clipboardRead`, `paste` | Send Ctrl+V (Cmd+V on Mac) once with the existing clipboard, without supplying `text`. |
+
+`copy` and `paste` require an observed `window` or `focusId` and a confirmed non-password target. X11 requires a focused AT-SPI editable field and XFixes. Neither action returns clipboard contents. The receiving application chooses the format; pasting can disclose sensitive data to it. A requested screenshot can show pasted content. `clipboardChanged` means a change was observed within 500 ms of copying, not proof of what was copied. If false, do not paste: the old contents may still be there.
+
+**Temporary paste of supplied text** is a different operation:
+
+```json
+{"action":"type","method":"paste","focusId":"FOCUS_ID","text":"Example text"}
+{"action":"sequence","window":"123","steps":[{"action":"type","method":"paste","text":"Example text"},{"action":"wait","ms":100}]}
+```
+
+In a sequence `paste` is the only explicit `method`. Omit `typeDelayMs`; each paste accepts up to 1,024 UTF-16 units and reserves 2.1 seconds of the 18-second budget. It runs on the target in step order, with the same focus and restoration checks as standalone paste. A failure stops subsequent steps.
+
+Temporary paste requires `paste` and `keyboard`, not a clipboard read grant. It does not return previous contents. It uses Ctrl+V or Cmd+V, not direct insertion.
+
+- X11 requires an empty selection and waits for a data request. macOS accepts an empty clipboard or a single plain-text item.
+- Windows backs up the empty clipboard or supported text formats locally before writing (up to 16 formats, 4 MiB total). This includes Unicode/ANSI/OEM text, locale, common RTF and HTML formats and selected clipboard metadata. Unknown, private, image or file formats are refused before replacement. Copies containing OLE objects may be refused even if they also contain plain text.
+- Windows keeps the temporary owner alive, checks the version after closing the clipboard and attempts restoration even on failure before Ctrl+V. After dispatch it normally waits 300 ms. It will not overwrite a changed owner or version. If restoration fails, check the clipboard as well as the target app. `Ctrl+V not sent` differs from `Ctrl+V may have been sent`.
+
+Clipboard managers and other apps can observe the temporary text. A slow app, competing change, busy clipboard or abrupt worker exit can prevent paste or restoration. Do not use secrets. Never automatically repeat a paste.
 
 ## Keyboard and focus
 
-Use `focus` after clicking a field or changing windows. It returns the current
+You do not need to call `focus` before every keystroke. Use the observed
+`window` for normal keyboard input, or pin one exact field using the latest
+`focusId`. When the input result is uncertain, `focus` returns the current
 `window` with its ID and screen bounds, a `focusId`, and available control
-metadata in `element`. It leaves the active window unchanged. Replace the
-example focus ID with the one returned by the target.
+metadata in `element`. It leaves the active window unchanged. Never carry a
+field ID across a focus change.
 
 ```json
-{"action":"focus"}
-{"action":"key","key":"Ctrl+A","focusId":"FOCUS_ID"}
-{"action":"type","text":"Hello world","focusId":"FOCUS_ID"}
-{"action":"key","key":"Tab","focusId":"FOCUS_ID"}
+{"action":"key","window":"123","key":"Ctrl+A"}
+{"action":"type","window":"123","text":"Hello world","focusId":"CURRENT_FIELD_ID"}
+{"action":"key","window":"123","key":"Tab"}
 ```
 
 - Standalone `type` accepts up to **16,384 UTF-16 units** after CRLF normalization. `method` is `auto` by default. For long text it prefers a single native edit when `focus` reports `nativeInsert`; otherwise it plans Unicode-safe parts with the same focus guard. `keyboard` forces keystrokes; `native` requires a supported direct edit; `paste` is explicit only. Auto never uses the clipboard. None switches input methods. Positive `typeDelayMs` requires auto or keyboard.
@@ -748,6 +806,28 @@ example focus ID with the one returned by the target.
   receiver stops input. Without a window, input uses the current focus.
   `focusId` pins a specific field even when a window is specified. Activation
   can change the desktop before a stale field or unsupported edit is refused.
+- `click`, `doubleclick`, `sequence`, `key`, window activation and native or
+  browser element actions sample the desktop receiver **after** dispatch on the
+  target. Two matching samples return `focusWindow` (window ID), `focusId` and
+  optionally `focusRole`. No extra SSH request or field text is needed. The
+  `key` result's `window` and `inputFocusId` describe the original recipient;
+  they can differ from the post-action focus and the earlier `waitFor` event.
+  `focusStatus:"unavailable"` means no stable hint; use `focus` if needed,
+  never replay the action. A hint is a snapshot, not proof of application state.
+- To follow changes **within** the same window, use `window` and omit the
+  optional `focusId` on the next step. Windows waits for two consistent
+  receiver observations before guarded keyboard input. For example:
+
+  ```json
+  {"action":"sequence","window":"123","steps":[{"action":"click","x":300,"y":220},{"action":"key","key":"Ctrl+L"}]}
+  ```
+
+  Check whether the address bar was focused. If the returned `focusWindow`
+  instead identifies a new dialog, inspect that window and start a new batch
+  with its ID. A subsequent keyboard step targeting the same window does not
+  automatically reactivate it over a dialog. A deliberate switch to another
+  observed window can request activation. `focusId` is not a `dom:` or native
+  `element` reference; use `browser` or `control` for their listed operations.
 - Standalone keyboard input prepares the target **before** the verification
   baseline and event subscription. All parts use that same focus ID; a change
   stops later parts without reactivation. Earlier input may already have
@@ -822,7 +902,9 @@ window/focus waits, `captureAfter` and `verifyChange`.
   `chromium --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir="$(mktemp -d)"`.
   Keep the debugging port private. The plugin does not change your browser,
   enable debugging, or attach to an ordinary non-debug session.
-- Use `{"action":"tabs"}` and then `{"action":"dom","tab":"PAGE_ID"}`.
+- All Chromium page operations use `action:"browser"`. Start with
+  `{"action":"browser","operation":"tabs"}`, then
+  `{"action":"browser","operation":"dom","tab":"PAGE_ID"}`.
   This returns up to 300 DOM entries with depth, selected attributes and text.
   Script bodies, input values and browser-internal shadow trees are omitted.
   The tree has no viewport mouse coordinates. Use a screenshot for positioning.
@@ -838,15 +920,17 @@ window/focus waits, `captureAfter` and `verifyChange`.
   for `:focus`. It omits password labels and editable subtrees. Each request
   has an eight-second deadline. The native limits are 2 MiB for the page
   list, 16 MiB per WebSocket message and 32 levels of visible DOM output.
-- On a headless target, `tabs` and `dom` can open a browser-only session
-  without a display. Desktop actions still require an interactive desktop.
+- `browser` operations `tabs`, `dom` and `find` require only `browserRead` and
+  work in view-only mode or on a headless target without a display. `find`
+  filters the same redacted DOM snapshot, not the native accessibility tree.
+  Desktop actions still require an interactive desktop.
 
 ## Foreground browser input
 
-`/computer start +browserInput` enables **only** `click`, `focus` and `type` on supported main-document elements. This also requires `browserRead`, plus `pointer` for click or `keyboard` for type. Select the actual foreground window from `windows` and page ID from `tabs`. `dom` and `find` are still read-only. For `find` use the DOM `id` as `automationId` or match `name` (aria-label, placeholder or simple button/link text). Only returned `dom:` references are accepted.
+`/computer start +browserInput` enables **only** `click`, `focus` and `type` on supported main-document elements. This also requires `browserRead`, plus `pointer` for click or `keyboard` for type. Select the actual foreground window from `windows` and page ID from `tabs`. `dom` and `find` are still read-only. For `find` use the DOM `id` as `automationId` or match `name` (aria-label, placeholder or simple button/link text). Only returned `dom:` references are accepted. Use `action:"browser"` for those, **not** `control` or `uia`. `window` identifies the foreground desktop window, `tab` identifies a page in that window and `element` identifies a node on the page. These IDs are not interchangeable.
 
 ```json
-{"action":"find","tab":"PAGE_ID","control":{"automationId":"entry"}}
+{"action":"browser","operation":"find","tab":"PAGE_ID","control":{"automationId":"entry"}}
 {"action":"browser","tab":"PAGE_ID","window":"123","element":"dom:0123456789abcdef01234567","operation":"focus"}
 {"action":"browser","tab":"PAGE_ID","window":"123","element":"dom:0123456789abcdef01234567","operation":"type","text":"Hello","verifyText":true}
 ```

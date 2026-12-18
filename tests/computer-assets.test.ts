@@ -12,6 +12,16 @@ import { digest, executable, integrity, maxAssetBytes, targets, unpack, type Man
 import { prepareNative, unixCache } from "../extensions/computer-use/binary.ts";
 import { createTarget } from "../extensions/computer-use/transport.ts";
 import { windowsArchitecture, windowsCache } from "../extensions/computer-use/windows-cache.ts";
+import { checkWindowsRuntime } from "../scripts/check-computer-windows.ts";
+
+test("standalone Windows helpers reject external compiler runtimes before deployment or packaging", () => {
+  const system = "KERNEL32.dll\0api-ms-win-crt-runtime-l1-1-0.dll\0";
+  checkWindowsRuntime(Buffer.from(system), "win32-arm64");
+  for (const dll of ["libunwind.dll", "LIBUNWIND.DLL", "libwinpthread-1.dll", "VCRUNTIME140_1.dll"]) {
+    assert.throws(() => checkWindowsRuntime(Buffer.from(`${system}${dll}\0user32.dll\0`), "win32-x64"),
+      (error: Error) => error.message.includes(`win32-x64 references ${dll}`));
+  }
+});
 
 // These bytes are only hashed or uploaded to a fake executor, never executed.
 const bytes = (target: NativeTarget) => Buffer.from(`fixture:${target}`);

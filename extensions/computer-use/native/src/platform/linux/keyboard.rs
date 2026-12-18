@@ -181,7 +181,11 @@ impl Input<'_> {
         Ok(())
     }
 
-    pub(super) fn keyboard(&mut self, step: &Step) -> Result<()> {
+    pub(super) fn keyboard(
+        &mut self,
+        step: &Step,
+        before_key: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let given = match step {
             Step::Key { focus_id, .. } | Step::Type { focus_id, .. } => focus_id,
             _ => unreachable!(),
@@ -218,6 +222,7 @@ impl Input<'_> {
                     .as_ref()
                     .filter(|_| symbols.last() == Some(&key::Escape))
                     .map(|dir| dir.join("sending-escape"));
+                before_key()?;
                 self.verify_focus(&expected)?;
                 if let Some(file) = &marker {
                     fs::File::create_new(file)?;

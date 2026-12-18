@@ -1,4 +1,5 @@
 import type { Args } from "./computer.ts";
+import { isBrowserRead } from "./browser.ts";
 
 // These are capabilities of this tool, not an OS sandbox. Never accept a
 // grant from a model argument, desktop response or stored conversation.
@@ -10,9 +11,9 @@ export const features = {
   controls: ["Accessibility controls", "Inspect and operate supported native application controls.", true],
   browserRead: ["Browser inspection", "Read tabs and redacted DOM from an existing loopback Chromium debugging port.", true],
   browserInput: ["Browser input", "Operate inspected elements in an active Chromium page. Requires browser inspection.", false],
-  clipboardRead: ["Read clipboard", "Expose target clipboard text to the model and session history.", false],
-  clipboardWrite: ["Write clipboard", "Replace target clipboard contents with plain text.", false],
-  paste: ["Temporary paste", "Temporarily use a plain-text clipboard for explicit paste. Requires keyboard access.", false],
+  clipboardRead: ["Read clipboard", "Check formats, allow pasting existing contents or expose text to the model and session history.", false],
+  clipboardWrite: ["Write clipboard", "Replace or clear the clipboard, including copying a selection.", false],
+  paste: ["Paste", "Paste supplied text temporarily or use existing contents with clipboard read access. Requires keyboard access.", false],
 } as const;
 export type Feature = keyof typeof features;
 export const featureNames = Object.keys(features) as Feature[];
@@ -42,18 +43,25 @@ export function authorize(args: Args, scope: Scope) {
   };
   if (args.action === "screenshot" || args.captureAfter) need("capture");
   if (args.action === "window") need("windowManagement");
-  if (args.action === "clipboard") need(args.operation === "read" ? "clipboardRead" : "clipboardWrite");
-  if (args.tab !== undefined || ["tabs", "dom", "browser"].includes(args.action)) need("browserRead");
-  if (args.action === "browser") {
-    need("browserInput");
-    if (args.operation === "type") need("keyboard");
-    if (args.operation === "click") need("pointer");
+  if (args.action === "clipboard") {
+    const op = args.operation;
+    need(op === "read" || op === "status" || op === "paste" ? "clipboardRead" : "clipboardWrite");
+    if (op === "copy" || op === "paste") need("keyboard");
+    if (op === "paste") need("paste");
   }
-  if (["inspect", "uia", "control"].includes(args.action) || (args.action === "find" && !args.tab)
+  if (args.action === "browser") {
+    need("browserRead");
+    if (!isBrowserRead(args)) {
+      need("browserInput");
+      if (args.operation === "type") need("keyboard");
+      if (args.operation === "click") need("pointer");
+    }
+  }
+  if (["inspect", "find", "uia", "control"].includes(args.action)
     || args.condition?.startsWith("control") || args.waitFor?.event.startsWith("control")) need("controls");
   for (const step of args.action === "sequence" ? args.steps ?? [] : [args]) {
     if (step.action === "type" || step.action === "key") need("keyboard");
+    if (step.method === "paste") need("paste");
     if (["move", "click", "doubleclick", "scroll", "mousedown", "mouseup", "drag"].includes(step.action)) need("pointer");
   }
-  if (args.method === "paste") need("paste");
 }

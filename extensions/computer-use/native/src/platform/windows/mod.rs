@@ -1,5 +1,6 @@
 mod bitmap;
 mod clipboard;
+mod command;
 mod editor;
 mod events;
 mod focus;
@@ -65,6 +66,8 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             | Action::Insert { .. }
             | Action::Clipboard {
                 op: crate::protocol::ClipboardOp::Paste { .. }
+                    | crate::protocol::ClipboardOp::Copy { .. }
+                    | crate::protocol::ClipboardOp::PasteCurrent { .. }
             }
     );
     ensure!(input || req.after.is_none(), "Invalid capture request");
@@ -167,6 +170,9 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             value
         }
     };
+    crate::receiver::after(&req.action, &mut result, || {
+        crate::receiver::settle(|| desktop.live(), focus::hint, PartialEq::eq)
+    })?;
     if let Some(after) = req.after {
         return (|| -> Result<_> {
             desktop.wait(after.settle_ms)?;

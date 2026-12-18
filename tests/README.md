@@ -126,7 +126,11 @@ offscreen bitmap instead, without accessing desktop pixels. Its native tests
 also exercise selection replacement, exact content and Undo on their own
 hidden Edit and RichEdit controls without focusing them. The Linux release job cross-builds
 Windows x64 and ARM64 with LLVM-MinGW and verifies the PE headers and digests
-in the staged package; it does not run either Windows executable.
+in the staged package; it does not run either Windows executable. Both native
+build and npm staging reject references to known external compiler runtimes
+such as `libunwind.dll`. To audit imports after changing toolchains, run
+`llvm-readobj --coff-imports extensions/computer-use/native/bin/win32-*/pi-computer.exe`
+and check that only Windows system libraries are required.
 
 The **separate** `PI_TEST_COMPUTER_WIN32_TYPING=1` test sends real keystrokes.
 Run only in a dedicated, unlocked Windows VM with no other foreground apps,
@@ -135,9 +139,21 @@ fresh RichEdit and Edit fixture in turn, pins window and focus, and checks
 selection replacement and exact text hashes after short, ASCII, 81-character
 mixed, 12-line (two requests) and emoji samples. It requires `replaceSelection`
 for each default-speed sample, then `sendInput` for explicitly paced text.
+It also checks Tab/Shift+Tab focus changes, refusal of a stale pin and a
+window-scoped sequence that follows focus into a second edit control.
 Run separately with the desired IME states; the test never changes the IME.
 Portable Rust tests inspect the actual Windows keyboard packets without sending
 anything. The default JS tests check the same input across the PI1 boundary.
+
+For clipboard tests use **only a disposable, unlocked Windows VM** with
+clipboard sharing, history and synchronization disabled, no other foreground
+apps and an empty clipboard. These tests replace and clear the real clipboard.
+`cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml native_clipboard_round_trip -- --ignored`
+checks Win32 locks, synthesized text formats and exact RTF restoration without
+sending input. Separately set `PI_TEST_COMPUTER_WIN32_PASTE=1` and use
+`--test-name-pattern='live isolated Windows: temporary paste'` to test real
+Ctrl+V into Edit and RichEdit through both sequence and standalone paths.
+Portable Rust tests simulate version changes, competing owners and rollback.
 
 Rust tests exercise read-only CDP against an isolated loopback fixture. They
 check method and selector allowlists, error redaction, page filtering, limits,
@@ -167,6 +183,12 @@ the visible banner without unmapping any indicator window (using `xev`), button
 release after pressing Esc during a drag, and indicator cleanup on tool stop
 and agent completion. The GTK test checks window management, native Unicode
 insertion, X11 clipboard ownership, password exclusion and stale references.
+The GTK and Chromium fixtures check focus hints from real clicks, keyboard
+shortcuts and sequences against the resulting field or a separate `focus`.
+The GTK fixture uses the isolated display's clipboard: it replaces, reads and
+clears synthetic text, checks format flags and repeated selection copies,
+verifies existing and temporary sequence pastes, and rejects password targets.
+Do not enable these tests on a personal desktop.
 A second GTK fixture overlaps two windows. It checks covered native controls,
 blocked pointer clicks, activation permissions, stale focus and exact text
 in each editor after a multi-window sequence.

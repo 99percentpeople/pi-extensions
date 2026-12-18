@@ -1,6 +1,28 @@
 use super::*;
 use crate::protocol::WindowOp;
-use anyhow::bail;
+
+// Explicit activation needs the exact HWND. Keyboard preparation can also
+// recognize an owned panel, subject to a final Focus::matches UIA check.
+pub(super) fn activate(d: &Desktop, w: &Window, keyboard: bool) -> Result<bool> {
+    let hwnd = w.id.parse::<isize>()? as HWND;
+    ensure!(!hwnd.is_null(), "Invalid window ID");
+    crate::plan::activate(
+        true,
+        || {
+            d.live()?;
+            check_window(Some(w))?;
+            ensure!(
+                unsafe { IsWindowEnabled(hwnd) } != 0,
+                "Window disabled. Select the active dialog."
+            );
+            let active = unsafe { GetForegroundWindow() };
+            Ok(active == hwnd
+                || keyboard && describe(active).is_some_and(|panel| owned_panel(w, &panel)))
+        },
+        // Do not attach thread queues, send Alt or click to bypass the OS.
+        || Ok(unsafe { SetForegroundWindow(hwnd) } != 0),
+    )
+}
 
 pub(super) fn manage(d: &Desktop, w: &Window, op: &WindowOp) -> Result<Value> {
     let hwnd = w.id.parse::<isize>()? as HWND;
@@ -25,10 +47,9 @@ pub(super) fn manage(d: &Desktop, w: &Window, op: &WindowOp) -> Result<Value> {
     let sent = unsafe {
         match *op {
             WindowOp::Activate => {
-                if minimized {
-                    bail!("Restore the minimized window before activation");
-                }
-                SetForegroundWindow(hwnd)
+                ensure!(!minimized, "Restore the minimized window before activation");
+                let sent = activate(d, w, false)?;
+                return Ok(json!({"sent":sent,"foreground":true}));
             }
             WindowOp::Minimize => ShowWindowAsync(hwnd, SW_MINIMIZE),
             WindowOp::Maximize => ShowWindowAsync(hwnd, SW_MAXIMIZE),

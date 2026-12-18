@@ -115,7 +115,7 @@ struct Reply<'a> {
 
 impl Browser<'_> {
     fn inspect(&self, tab: Option<&str>) -> Result<Value> {
-        const UNKNOWN: &str = "Unknown tab ID. Run tabs again.";
+        const UNKNOWN: &str = "Unknown tab ID. Run browser operation tabs again.";
         ensure!(tab.is_none_or(valid_id), UNKNOWN);
         let body = self.list()?;
         let pages: Vec<Page> =
@@ -173,7 +173,7 @@ impl Browser<'_> {
             }
             ensure!(
                 reply.error.is_none(),
-                "Browser refused DOM inspection. Run tabs again."
+                "Browser refused DOM inspection. Run browser operation tabs again."
             );
             return Ok(reply.result.context("Missing browser reply")?.to_owned());
         }

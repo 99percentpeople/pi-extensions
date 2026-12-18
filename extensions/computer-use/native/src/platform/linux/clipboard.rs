@@ -1,12 +1,15 @@
 //! An X selection is a live owner, not a server-side string. Keep its X
 //! connection in the PI1 worker, never a detached process on the user's host.
 use super::*;
-use crate::protocol::{Chord, ClipboardOp, Step, check_text};
+use crate::protocol::{ClipboardOp, check_text};
 use std::{
     thread,
     time::{Duration, Instant},
 };
-use x11rb::{protocol::Event, wrapper::ConnectionExt};
+use x11rb::{
+    protocol::{Event, xfixes},
+    wrapper::ConnectionExt,
+};
 
 struct Selection {
     c: RustConnection,
@@ -50,14 +53,19 @@ impl Selection {
             .reply()?
             .owner)
     }
-    fn read(&self, d: &Desktop) -> Result<String> {
-        let owner = self.owner()?;
+    fn request(
+        &self,
+        d: &Desktop,
+        target: u32,
+        kind: u32,
+        owner: u32,
+    ) -> Result<x::GetPropertyReply> {
         ensure!(owner != 0, "Clipboard is empty");
         x::convert_selection(
             &self.c,
             self.window,
             self.selection,
-            self.utf8,
+            target,
             self.selection,
             0u32,
         )?
@@ -69,32 +77,64 @@ impl Selection {
                 ensure!(
                     e.requestor == self.window
                         && e.selection == self.selection
-                        && e.target == self.utf8
+                        && e.target == target
                         && e.property == self.selection
                         && owner == self.owner()?,
-                    "No stable UTF-8 clipboard"
+                    "No stable clipboard of the requested format"
                 );
                 let data = x::get_property(
                     &self.c,
                     true,
                     self.window,
                     self.selection,
-                    self.utf8,
+                    kind,
                     0,
-                    16384,
+                    if target == self.targets { 512 } else { 16384 },
                 )?
                 .reply()?;
                 ensure!(
-                    data.format == 8 && data.type_ == self.utf8 && data.bytes_after == 0,
+                    data.type_ == kind && data.bytes_after == 0 && self.owner()? == owner,
                     "Unsupported or oversized clipboard"
                 );
-                let text = std::str::from_utf8(&data.value).context("Invalid UTF-8 clipboard")?;
-                check_text(text, true)?;
-                return Ok(text.to_owned());
+                return Ok(data);
             }
             thread::sleep(Duration::from_millis(5));
         }
         bail!("Clipboard timed out")
+    }
+    fn read(&self, d: &Desktop) -> Result<String> {
+        let data = self.request(d, self.utf8, self.utf8, self.owner()?)?;
+        ensure!(data.format == 8, "Invalid clipboard format");
+        let text = std::str::from_utf8(&data.value).context("Invalid UTF-8 clipboard")?;
+        check_text(text, true)?;
+        Ok(text.to_owned())
+    }
+    fn status(&self, d: &Desktop) -> Result<Value> {
+        let owner = self.owner()?;
+        if owner == 0 {
+            return Ok(json!({"empty":true,"hasText":false,"hasImage":false,"hasFiles":false}));
+        }
+        let data = self.request(d, self.targets, AtomEnum::ATOM.into(), owner)?;
+        let ids: Vec<_> = data
+            .value32()
+            .context("Invalid clipboard formats")?
+            .collect();
+        // Match fixed atom IDs, never disclose application-defined names.
+        let has = |names: &[&str]| -> Result<bool> {
+            for name in names {
+                let id = x::intern_atom(&self.c, true, name.as_bytes())?
+                    .reply()?
+                    .atom;
+                if id != 0 && ids.contains(&id) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        Ok(json!({"empty":false,
+            "hasText":ids.contains(&self.utf8) || ids.contains(&self.plain) || has(&["STRING", "TEXT", "text/plain"] )?,
+            "hasImage":has(&["image/png", "image/jpeg", "image/bmp", "image/tiff", "image/gif", "image/webp"] )?,
+            "hasFiles":has(&["text/uri-list", "x-special/gnome-copied-files"] )?}))
     }
     fn claim(&self, empty: bool) -> Result<()> {
         // Check and claim without allowing another X client to interleave.
@@ -190,7 +230,36 @@ impl Selection {
         }
     }
 }
+pub(super) fn temporary(
+    d: &Desktop,
+    text: &str,
+    pin: Option<&str>,
+    guard: Option<&Window>,
+) -> Result<Value> {
+    check_text(text, false)?;
+    let s = Selection::new()?;
+    let (w, id) = d.focus()?;
+    let field = d.check_editable(&w)?;
+    let identity = field.identity(&id);
+    ensure!(
+        guard.is_none_or(|expected| *expected == w) && pin.is_none_or(|p| p == identity),
+        "Focus changed. Run focus again."
+    );
+    d.live()?;
+    s.claim(true)?;
+    d.clipboard_shortcut(&w, identity, false, || {
+        field.check()?;
+        ensure!(s.owner()? == s.window, "Clipboard changed");
+        Ok(())
+    })?;
+    s.serve(text, Some(d), None)?;
+    Ok(json!({"sent":true,"typeMethod":"paste"}))
+}
+
 pub(super) fn run(d: &Desktop, op: &ClipboardOp, serve: bool) -> Result<Value> {
+    if let ClipboardOp::Paste { text, focus_id } = op {
+        return temporary(d, text, Some(focus_id), None);
+    }
     let s = Selection::new()?;
     match op {
         ClipboardOp::Read => Ok(json!({"text":s.read(d)?})),
@@ -208,31 +277,50 @@ pub(super) fn run(d: &Desktop, op: &ClipboardOp, serve: bool) -> Result<Value> {
                 })?;
             Ok(json!({"written":true,"sessionOnly":true}))
         }
-        ClipboardOp::Paste { text, focus_id } => {
-            check_text(text, false)?;
-            let (w, id) = d.focus()?;
-            let field = d.check_editable(&w)?;
-            ensure!(
-                field.identity(&id) == *focus_id,
-                "Focus changed. Run focus again."
-            );
+        ClipboardOp::Paste { .. } => unreachable!(),
+        ClipboardOp::Status => s.status(d),
+        ClipboardOp::Clear => {
             d.live()?;
-            s.claim(true)?;
-            field.check()?;
-            ensure!(s.owner()? == s.window, "Clipboard changed");
-            d.input(
-                &[Step::Key {
-                    chord: Chord {
-                        x11: "ctrl+v".into(),
-                    },
-                    focus_id: Some(id),
-                }],
-                crate::plan::Targets::fixed(Some(&w)),
-                &[],
-                false,
-            )?;
-            s.serve(text, Some(d), None)?;
-            Ok(json!({"sent":true,"typeMethod":"paste"}))
+            x::set_selection_owner(&s.c, 0u32, s.selection, 0u32)?.check()?;
+            ensure!(s.owner()? == 0, "Clipboard changed; clear not confirmed");
+            Ok(json!({"cleared":true}))
+        }
+        ClipboardOp::Copy { focus_id } | ClipboardOp::PasteCurrent { focus_id } => {
+            let copy = matches!(op, ClipboardOp::Copy { .. });
+            // Even a repeated copy in the same app can keep the same owner XID.
+            xfixes::query_version(&s.c, 5, 0)?.reply()?;
+            xfixes::select_selection_input(
+                &s.c,
+                s.window,
+                s.selection,
+                xfixes::SelectionEventMask::SET_SELECTION_OWNER,
+            )?
+            .check()?;
+            let before = s.owner()?;
+            ensure!(copy || before != 0, "Clipboard is empty");
+            ensure!(
+                focus_id.contains(":atspi:"),
+                "Cannot confirm non-password editable focus with AT-SPI"
+            );
+            let (w, _) = d.focus()?;
+            d.clipboard_shortcut(&w, focus_id.clone(), copy, || {
+                ensure!(
+                    s.owner()? == before && s.c.poll_for_event()?.is_none(),
+                    "Clipboard changed"
+                );
+                Ok(())
+            })?;
+            if copy {
+                crate::plan::observe_copy(|| {
+                    d.live()?;
+                    Ok(
+                        matches!(s.c.poll_for_event()?, Some(Event::XfixesSelectionNotify(e))
+                        if e.selection == s.selection && e.owner != 0 && e.owner == s.owner()?),
+                    )
+                })
+            } else {
+                Ok(json!({"sent":true}))
+            }
         }
     }
 }

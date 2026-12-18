@@ -68,7 +68,7 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             Action::Status | Action::Windows | Action::Focus | Action::Screenshot(_)
         );
     desktop.live()?;
-    let result = match &req.action {
+    let mut result = match &req.action {
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
         Action::PrepareKeyboard { auto_activate } => {
             let w = req.guard.as_ref().context("Missing keyboard window")?;
@@ -134,6 +134,16 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             desktop.input(steps, targets, &req.monitors, sequence)?
         }
     };
+    crate::receiver::after(&req.action, &mut result, || {
+        let Some((w, base)) =
+            crate::receiver::settle(|| desktop.live(), || desktop.focus().ok(), PartialEq::eq)?
+        else {
+            return Ok(None);
+        };
+        let hint = desktop.focus_hint(&w, &base).ok();
+        desktop.live()?;
+        Ok(hint)
+    })?;
     Ok(serde_json::to_vec(&result)?)
 }
 
@@ -266,7 +276,7 @@ impl<'a> Desktop<'a> {
     }
 
     fn prepare_keyboard(&self, w: &Window, allowed: bool) -> Result<()> {
-        crate::plan::prepare_keyboard(
+        crate::plan::activate(
             allowed,
             || {
                 self.live()?;
@@ -275,9 +285,10 @@ impl<'a> Desktop<'a> {
             },
             || {
                 self.manage(w, &crate::protocol::WindowOp::Activate)
-                    .map(drop)
+                    .map(|_| true)
             },
         )
+        .map(drop)
     }
 
     fn focus(&self) -> Result<(Window, String)> {

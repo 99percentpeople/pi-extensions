@@ -68,6 +68,31 @@ impl<'a> Targets<'a> {
     pub fn at(&self, i: usize) -> Option<&'a Window> {
         self.overrides.and_then(|v| v[i].as_ref()).or(self.default)
     }
+
+    // A click or shortcut can open a new dialog. A continuation in the same
+    // window may follow a different field, but must not yank focus back from
+    // the dialog. A deliberate change of window starts a new target.
+    pub fn may_activate(&self, steps: &[Step], i: usize) -> bool {
+        if !self.auto_activate
+            || !matches!(
+                steps[i],
+                Step::Type { .. } | Step::Key { .. } | Step::Paste { .. }
+            )
+        {
+            return false;
+        }
+        let prior = steps[..i].iter().rposition(|step| {
+            matches!(
+                step,
+                Step::Click(_)
+                    | Step::Mouseup { .. }
+                    | Step::Key { .. }
+                    | Step::Type { .. }
+                    | Step::Paste { .. }
+            )
+        });
+        prior.is_none_or(|j| self.at(j) != self.at(i))
+    }
 }
 impl Request {
     pub fn input_steps(&self) -> Result<(&[Step], bool)> {
@@ -126,7 +151,7 @@ impl Request {
                 match step {
                     Step::Mousedown(_) => held = guard,
                     Step::Mouseup { .. } => held = None,
-                    Step::Key { .. } | Step::Type { .. } => ensure!(
+                    Step::Key { .. } | Step::Type { .. } | Step::Paste { .. } => ensure!(
                         !*auto_activate || guard.is_some(),
                         "Activation requires a keyboard target"
                     ),
@@ -138,32 +163,53 @@ impl Request {
     }
 }
 
-// Ask the OS at most once. Wait only on observations, never repeat a key or
-// redirect it to whatever window happened to receive focus instead.
-pub fn prepare_keyboard(
+// Return whether we actually requested activation. The OS return value is
+// advisory: even a rejected request can race a real foreground transition.
+// Only repeat observations, never the request or any input.
+pub fn activate(
     allowed: bool,
     mut ready: impl FnMut() -> Result<bool>,
-    activate: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+    request: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     if ready()? {
-        return Ok(());
+        return Ok(false);
     }
     ensure!(
         allowed,
         "Focus changed. Window activation is disabled for this session."
     );
-    activate()?;
+    let accepted = request()?;
     let deadline = Instant::now() + Duration::from_millis(600);
     let mut previous = false;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         let current = ready()?;
         if current && previous {
-            return Ok(());
+            return Ok(true);
         }
         previous = current;
     }
-    bail!("Cannot confirm keyboard target after activation. Observe again.")
+    if !accepted {
+        bail!(
+            "Windows did not grant foreground activation. Check focus and windows. Bring the target to the foreground manually if needed; do not click blindly."
+        );
+    }
+    bail!(
+        "Activation requested but the target did not stay in the foreground. Check focus and windows before continuing."
+    )
+}
+
+// A clipboard change is evidence, not proof that a particular selection was
+// copied. Only observe metadata after the single shortcut; never read it back.
+pub fn observe_copy(mut changed: impl FnMut() -> Result<bool>) -> Result<serde_json::Value> {
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        let observed = changed()?;
+        if observed || Instant::now() >= until {
+            return Ok(serde_json::json!({"sent":true,"clipboardChanged":observed}));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 // Validate the complete plan before the first press. Each drag can expand to
@@ -194,6 +240,13 @@ pub fn validate(
                 ensure!(held.take() == Some(*button), "Unmatched button release")
             }
             Step::Key { chord, .. } => chord_check(chord)?,
+            Step::Paste { text, .. } => {
+                ensure!(
+                    sequence && text.encode_utf16().count() <= 1024,
+                    "Invalid paste step"
+                );
+                crate::protocol::check_text(text, false)?;
+            }
             Step::Type {
                 text,
                 type_delay_ms,
@@ -253,24 +306,77 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn keyboard_activation_is_opt_in_and_only_observations_repeat() {
-        assert!(prepare_keyboard(false, || Ok(false), || panic!()).is_err());
-        prepare_keyboard(true, || Ok(true), || panic!()).unwrap();
-        let mut samples = [false, true, false, true, true].into_iter();
-        let mut activations = 0;
-        prepare_keyboard(
-            true,
-            || Ok(samples.next().unwrap()),
-            || {
-                activations += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(activations, 1);
-        assert_eq!(samples.len(), 0);
-        let mut ready = [Ok(false), Err(anyhow::anyhow!("revoked"))].into_iter();
-        assert!(prepare_keyboard(true, || ready.next().unwrap(), || Ok(())).is_err());
+    fn paste_is_a_bounded_sequence_step_not_an_independent_action() {
+        for text in [
+            "Hello 😀".to_string(),
+            "".into(),
+            "a\t".into(),
+            "😀".repeat(513),
+        ] {
+            let step: Step =
+                serde_json::from_value(json!({"action":"paste", "text":text})).unwrap();
+            let steps = [step];
+            assert!(validate(&steps, &[], false, |_| unreachable!()).is_err());
+            assert_eq!(
+                validate(&steps, &[], true, |_| unreachable!()).is_ok(),
+                text == "Hello 😀"
+            );
+        }
+    }
+
+    #[test]
+    fn activation_is_opt_in_and_only_observations_repeat() {
+        assert!(activate(false, || Ok(false), || panic!()).is_err());
+        assert!(!activate(true, || Ok(true), || panic!()).unwrap());
+        for accepted in [false, true] {
+            let mut samples = [false, true, false, true, true].into_iter();
+            let mut activations = 0;
+            let sent = activate(
+                true,
+                || Ok(samples.next().unwrap()),
+                || {
+                    activations += 1;
+                    Ok(accepted)
+                },
+            )
+            .unwrap();
+            assert!(sent);
+            assert_eq!(activations, 1);
+            assert_eq!(samples.len(), 0);
+            let mut ready = [Ok(false), Err(anyhow::anyhow!("revoked"))].into_iter();
+            assert_eq!(
+                activate(true, || ready.next().unwrap(), || Ok(accepted))
+                    .unwrap_err()
+                    .to_string(),
+                "revoked"
+            );
+        }
+    }
+
+    #[test]
+    fn activation_timeout_distinguishes_refusal_from_a_lost_foreground() {
+        for (accepted, message) in [(false, "did not grant"), (true, "did not stay")] {
+            let error = activate(true, || Ok(false), || Ok(accepted)).unwrap_err();
+            assert!(error.to_string().contains(message));
+        }
+    }
+
+    #[test]
+    fn continuing_in_a_window_never_reactivates_it_over_a_new_dialog() {
+        let a = json!({"id":"1","title":"Frame","x":0,"y":0,"width":500,"height":400});
+        let b = json!({"id":"2","title":"Panel","x":50,"y":120,"width":120,"height":20});
+        let req: Request = serde_json::from_value(json!({"action":"sequence","guard":a,"autoActivate":true,"steps":[
+            {"action":"type","text":"a"}, {"action":"click","button":"left","count":1}, {"action":"wait","ms":10},
+            {"action":"type","text":"b"}, {"action":"paste","text":"c"}, {"action":"type","text":"d"}, {"action":"type","text":"e"}],
+            "stepGuards":[null,null,null,null,null,b,b]})).unwrap();
+        let targets = req.targets(|_| Ok(())).unwrap();
+        let (steps, _) = req.input_steps().unwrap();
+        assert_eq!(
+            (0..steps.len())
+                .map(|i| targets.may_activate(steps, i))
+                .collect::<Vec<_>>(),
+            [true, false, false, false, false, true, false]
+        );
     }
 
     #[test]

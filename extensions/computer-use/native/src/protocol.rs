@@ -51,6 +51,9 @@ pub struct Request {
     #[serde(default, rename = "keyboardOnly")]
     pub keyboard_only: bool,
     #[cfg(windows)]
+    #[serde(default, rename = "commandHandoff")]
+    pub command_handoff: bool,
+    #[cfg(windows)]
     #[serde(rename = "eventWait")]
     pub event_wait: Option<crate::platform::EventWait>,
     #[cfg(windows)]
@@ -157,9 +160,23 @@ impl WindowOp {
     rename_all_fields = "camelCase"
 )]
 pub enum ClipboardOp {
+    Status,
+    Clear,
+    Copy {
+        focus_id: String,
+    },
+    #[serde(rename = "pasteCurrent")]
+    PasteCurrent {
+        focus_id: String,
+    },
     Read,
-    Write { text: String },
-    Paste { text: String, focus_id: String },
+    Write {
+        text: String,
+    },
+    Paste {
+        text: String,
+        focus_id: String,
+    },
 }
 
 pub fn check_text(text: &str, clipboard: bool) -> Result<()> {
@@ -185,6 +202,10 @@ pub enum Step {
     },
     Key {
         chord: Chord,
+        focus_id: Option<String>,
+    },
+    Paste {
+        text: String,
         focus_id: Option<String>,
     },
     Type {

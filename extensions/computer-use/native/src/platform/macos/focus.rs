@@ -208,6 +208,15 @@ pub(super) fn insert(d: &Desktop, text: &str, id: &str) -> Result<()> {
     d.live()?;
     set(el, "AXSelectedText", &CFString::from_str(text))
 }
+pub(super) fn hint() -> Option<crate::receiver::Hint> {
+    let f = read().ok()?;
+    Some(crate::receiver::Hint {
+        window: f.window.id,
+        focus_id: f.focus_id,
+        role: f.element.map(|e| e.role),
+    })
+}
+
 pub fn read() -> Result<Focus> {
     ensure!(trusted(), "Accessibility permission required");
     let system = NonNull::new(unsafe { AXUIElementCreateSystemWide() })

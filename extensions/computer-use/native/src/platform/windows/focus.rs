@@ -1,4 +1,4 @@
-use super::{IsWindowEnabled, Window, describe};
+use super::{Window, describe};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -133,6 +133,8 @@ pub struct Focus {
     pub element: Option<Value>,
     #[serde(skip)]
     pub handles: (HWND, HWND),
+    #[serde(skip)]
+    pub(super) has_runtime_id: bool,
 }
 
 impl Focus {
@@ -176,35 +178,56 @@ pub fn handles() -> Result<(HWND, HWND)> {
 
 impl super::Desktop {
     pub(super) fn keyboard_target(&self, guard: Option<&Window>, allowed: bool) -> Result<Focus> {
-        if let Some(w) = guard {
-            crate::plan::prepare_keyboard(
-                allowed,
-                || {
-                    self.live()?;
-                    super::check_window(Some(w))?;
-                    let hwnd = w.id.parse::<isize>()? as HWND;
-                    ensure!(
-                        unsafe { IsWindowEnabled(hwnd) } != 0,
-                        "Window disabled. Select the active dialog."
-                    );
-                    let active = unsafe { GetForegroundWindow() };
-                    Ok(active == hwnd
-                        || describe(active).is_some_and(|panel| super::owned_panel(w, &panel)))
-                },
-                || super::window::manage(self, w, &crate::protocol::WindowOp::Activate).map(drop),
-            )?;
+        let Some(w) = guard else {
+            return read();
+        };
+        if allowed {
+            super::window::activate(self, w, true)?;
         }
-        let target = read()?;
-        super::check_window(guard)?;
-        ensure!(
-            guard.is_none_or(|w| target.matches(w)),
-            "Focus changed. Select the exact keyboard window."
-        );
-        Ok(target)
+        // The foreground HWND may already be right while a previous click or
+        // Ctrl+L is still changing the UIA receiver. Pin the settled field for
+        // this step only. Never follow another window or resend the shortcut.
+        let hwnd = w.id.parse::<isize>()? as HWND;
+        crate::receiver::settle(
+            || {
+                self.live()?;
+                super::check_window(Some(w))?;
+                ensure!(
+                    unsafe { super::IsWindowEnabled(hwnd) } != 0,
+                    "Window disabled. Select the active dialog."
+                );
+                Ok(())
+            },
+            || read_details(false).ok().filter(|f| f.matches(w)),
+            |a, b| a.focus_id == b.focus_id && a.handles == b.handles && a.element == b.element,
+        )?
+        .context(if allowed {
+            "Focus changed or did not settle in the requested window. Check focus or select the new dialog."
+        } else {
+            "Focus changed. Automatic activation is disabled for this step. Check focus or select the new dialog."
+        })
     }
 }
 
+pub(super) fn hint() -> Option<crate::receiver::Hint> {
+    let f = read_details(false).ok()?;
+    let role = f
+        .element
+        .as_ref()
+        .and_then(|e| e["role"].as_str())
+        .map(str::to_owned);
+    Some(crate::receiver::Hint {
+        window: f.window.id,
+        focus_id: f.focus_id,
+        role,
+    })
+}
+
 pub fn read() -> Result<Focus> {
+    read_details(true)
+}
+
+fn read_details(metadata: bool) -> Result<Focus> {
     let pair = handles()?;
     let window = describe(pair.0).context("Cannot identify foreground window")?;
     // Include the process and direct owner so a reparented palette cannot
@@ -216,6 +239,7 @@ pub fn read() -> Result<Focus> {
         window.pid,
         window.owner.as_deref().unwrap_or("-")
     );
+    let mut has_runtime_id = false;
     let element = AUTOMATION.with(|uia| -> Option<Value> {
         let (uia, _) = uia.as_ref()?;
         unsafe {
@@ -228,6 +252,7 @@ pub fn read() -> Result<Focus> {
                 return None;
             }
             if let Ok(id) = runtime_id(&e) {
+                has_runtime_id = true;
                 focus_id.push(':');
                 focus_id.push_str(&id);
             }
@@ -237,6 +262,9 @@ pub fn read() -> Result<Focus> {
                 "role": role(e.CurrentControlType().map(|id| id.0).unwrap_or(0)),
                 "enabled": e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
             });
+            if !metadata {
+                return Some(info);
+            }
             if !password && let Ok(name) = e.CurrentName() {
                 info["name"] = json!(name.to_string().chars().take(160).collect::<String>());
             }
@@ -259,5 +287,6 @@ pub fn read() -> Result<Focus> {
         focus_id,
         element,
         handles: pair,
+        has_runtime_id,
     })
 }

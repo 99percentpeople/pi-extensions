@@ -95,6 +95,56 @@ pub fn typing(mut text: &str, delay: u16) -> impl Iterator<Item = (Keys<'_>, u16
     })
 }
 
+/// A canvas that opens a command editor in response to typing may transfer
+/// *the unsent suffix* once. Never retry a dispatch, even on a focus error.
+pub enum Receiver<T> {
+    Same,
+    Pending,
+    Editor(T),
+}
+
+pub fn send_command<T>(
+    mut target: T,
+    text: &str,
+    delay: u16,
+    mut observe: impl FnMut(&T) -> Result<Receiver<T>>,
+    mut send: impl FnMut(&T, Keys<'_>) -> Result<()>,
+    mut wait: impl FnMut(u16) -> Result<()>,
+) -> Result<Option<T>> {
+    let mut transferred = false;
+    // Never queue the entire ASCII line while the drawing still has focus.
+    for (i, (keys, pause)) in typing(text, delay.max(8)).enumerate() {
+        if i > 0 {
+            let mut ready = false;
+            for _ in 0..=12 {
+                match observe(&target)? {
+                    Receiver::Same => {
+                        ready = true;
+                        break;
+                    }
+                    Receiver::Pending => (),
+                    Receiver::Editor(next) if !transferred => {
+                        target = next;
+                        transferred = true;
+                        // Require another identical, live observation before sending.
+                    }
+                    Receiver::Editor(_) => {
+                        bail!("Command editor changed. Observe before retrying.")
+                    }
+                }
+                wait(15)?;
+            }
+            ensure!(
+                ready,
+                "Command focus did not settle. Observe before retrying."
+            );
+        }
+        send(&target, keys)?;
+        wait(if i == 0 { pause.max(45) } else { pause })?;
+    }
+    Ok(transferred.then_some(target))
+}
+
 #[cfg(test)]
 #[allow(unsafe_code)] // Inspect only the initialized KEYBDINPUT arm.
 mod tests {
@@ -163,6 +213,88 @@ mod tests {
         assert_eq!(text.matches('。').count(), 60);
         check(first, 0);
         check(second, 0);
+    }
+
+    #[test]
+    fn command_handoff_sends_each_scalar_once_and_requires_a_stable_editor() {
+        use Receiver::*;
+        let mut observations = [Same, Pending, Editor(2), Same, Same, Same].into_iter();
+        let mut sent = vec![];
+        send_command(
+            1,
+            "LI😀NE",
+            0,
+            |_| Ok(observations.next().unwrap()),
+            |window, keys| {
+                let Keys::Text(text) = keys else { panic!() };
+                sent.push((*window, text.to_owned()));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            sent.iter().map(|(w, _)| *w).collect::<Vec<_>>(),
+            [1, 1, 2, 2, 2]
+        );
+        assert_eq!(
+            sent.into_iter().map(|(_, s)| s).collect::<String>(),
+            "LI😀NE"
+        );
+        assert!(observations.next().is_none());
+    }
+
+    #[test]
+    fn command_never_replays_after_an_unsafe_switch_timeout_or_uncertain_send() {
+        use Receiver::*;
+        for mode in 0..4 {
+            let mut sends = 0;
+            let mut polls = 0;
+            let result = send_command(
+                1,
+                "LINE",
+                12,
+                |_| {
+                    polls += 1;
+                    match mode {
+                        0 => Ok(Pending),
+                        1 => Ok(Editor(polls + 1)),
+                        2 => bail!("foreign or protected"),
+                        _ => Ok(Same),
+                    }
+                },
+                |_, _| {
+                    sends += 1;
+                    ensure!(mode != 3, "partial dispatch");
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            assert!(result.is_err());
+            assert_eq!(sends, 1);
+            assert!(polls <= 13);
+        }
+    }
+
+    #[test]
+    fn losing_the_editor_mid_suffix_never_resends_or_redirects_a_packet() {
+        use Receiver::*;
+        let mut seen = [Editor(2), Same, Editor(3)].into_iter();
+        let mut sent = Vec::new();
+        let result = send_command(
+            1,
+            "LINE",
+            0,
+            |_| Ok(seen.next().unwrap()),
+            |window, keys| {
+                let Keys::Text(text) = keys else { panic!() };
+                sent.push((*window, text.to_owned()));
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(sent, [(1, "L".to_owned()), (2, "I".to_owned())]);
     }
 
     #[test]

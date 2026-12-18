@@ -30,6 +30,43 @@ struct Input<'a> {
 }
 
 impl Desktop<'_> {
+    fn begin_input<'a>(
+        &'a self,
+        guard: Option<&'a Window>,
+        monitors: &'a [Rect],
+    ) -> Result<Input<'a>> {
+        xtest::get_version(&self.conn, 2, 2)?
+            .reply()
+            .context("XTEST unavailable")?;
+        Ok(Input {
+            desktop: self,
+            guard,
+            monitors,
+            button: None,
+            keys: vec![],
+        })
+    }
+
+    // Check the selection immediately before the shortcut, *after* the
+    // potentially slow AT-SPI focus lookup. Never dispatch a nested plan.
+    pub(super) fn clipboard_shortcut(
+        &self,
+        w: &Window,
+        id: String,
+        copy: bool,
+        ready: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.check_window(Some(w))?;
+        let mut input = self.begin_input(Some(w), &[])?;
+        let step = Step::Key {
+            chord: crate::protocol::Chord {
+                x11: if copy { "ctrl+c" } else { "ctrl+v" }.into(),
+            },
+            focus_id: Some(id),
+        };
+        input.keyboard(&step, ready)
+    }
+
     pub(super) fn input(
         &self,
         steps: &[Step],
@@ -40,19 +77,10 @@ impl Desktop<'_> {
         validate(steps, monitors, sequence, |c| {
             keyboard::chord(&c.x11).map(drop)
         })?;
-        xtest::get_version(&self.conn, 2, 2)?
-            .reply()
-            .context("XTEST unavailable")?;
-        let mut input = Input {
-            desktop: self,
-            guard: targets.default,
-            monitors,
-            button: None,
-            keys: vec![],
-        };
+        let mut input = self.begin_input(targets.default, monitors)?;
         for (i, step) in steps.iter().enumerate() {
             input.guard = targets.at(i);
-            if let Err(err) = input.step(step, targets.auto_activate) {
+            if let Err(err) = input.step(step, targets.may_activate(steps, i)) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {err}", i + 1);
@@ -169,11 +197,23 @@ impl Input<'_> {
         let p = match step {
             Step::Wait { ms } => return self.wait(*ms),
             Step::Mouseup { .. } => return self.release(),
+            Step::Paste { text, focus_id } => {
+                if let Some(w) = self.guard {
+                    self.desktop.prepare_keyboard(w, auto_activate)?;
+                }
+                return super::clipboard::temporary(
+                    self.desktop,
+                    text,
+                    focus_id.as_deref(),
+                    self.guard,
+                )
+                .map(drop);
+            }
             Step::Key { .. } | Step::Type { .. } => {
                 if let Some(w) = self.guard {
                     self.desktop.prepare_keyboard(w, auto_activate)?;
                 }
-                return self.keyboard(step);
+                return self.keyboard(step, || Ok(()));
             }
             Step::Move(p) | Step::Scroll(p) | Step::Click(p) | Step::Mousedown(p) => p,
         };

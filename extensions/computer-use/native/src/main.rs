@@ -18,6 +18,7 @@ mod platform;
 mod protocol;
 #[cfg(any(target_os = "macos", test))]
 mod quartz;
+mod receiver;
 
 #[cfg(unix)]
 mod unix;
@@ -28,6 +29,9 @@ mod windows_editor;
 #[cfg(any(windows, test))]
 #[path = "platform/windows/keys.rs"]
 mod windows_keys;
+#[cfg(any(windows, test))]
+#[path = "platform/windows/paste.rs"]
+mod windows_paste;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("The native desktop helper supports Linux X11, macOS and Windows");

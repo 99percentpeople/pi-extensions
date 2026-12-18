@@ -19,8 +19,7 @@ const TEXT: &str = "org.a11y.atspi.Text";
 const EDIT: &str = "org.a11y.atspi.EditableText";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 type Ref = (String, OwnedObjectPath);
-fn bus() -> Result<Bus> {
-    let timeout = Duration::from_secs(2);
+fn bus(timeout: Duration) -> Result<Bus> {
     let address = if let Ok(address) = env::var("AT_SPI_BUS_ADDRESS") {
         address
     } else {
@@ -71,7 +70,8 @@ fn extent(p: Proxy) -> Result<Rect> {
     })
 }
 impl<'a> View<'a> {
-    fn open(d: &'a Desktop, w: &'a Window) -> Result<(Self, Node)> {
+    fn open(d: &'a Desktop, w: &'a Window, budget: Duration) -> Result<(Self, Node)> {
+        let deadline = Instant::now() + budget;
         d.check_window(Some(w))?;
         let props = d.property(
             window_id(w)?,
@@ -83,7 +83,8 @@ impl<'a> View<'a> {
             .first()
             .context("Window does not expose a process ID")?;
         ensure!(pid > 0 && pid <= i32::MAX as u32, "Invalid process ID");
-        let bus = bus().context("AT-SPI unavailable. Use an accessible X11 session.")?;
+        let bus = bus(budget.min(Duration::from_secs(2)))
+            .context("AT-SPI unavailable. Use an accessible X11 session.")?;
         let registry = Proxy::new(&bus, "org.a11y.atspi.Registry", ROOT, ACCESS)?;
         let apps: Vec<Ref> = registry
             .call("GetChildren", &())
@@ -96,7 +97,6 @@ impl<'a> View<'a> {
             "org.freedesktop.DBus",
         )?;
         let mut found = None;
-        let deadline = Instant::now() + Duration::from_secs(12);
         for (name, path) in apps {
             d.live()?;
             ensure!(Instant::now() < deadline, "AT-SPI timed out");
@@ -112,6 +112,7 @@ impl<'a> View<'a> {
             let wins: Vec<Ref> = app.call("GetChildren", &())?;
             ensure!(wins.len() <= 150, "Too many accessible windows");
             for (sender, child) in wins {
+                ensure!(Instant::now() < deadline, "AT-SPI timed out");
                 if sender != name {
                     continue;
                 }
@@ -237,6 +238,15 @@ impl<'a> View<'a> {
             child = self.next_sibling(&n)?;
         }
         Ok(())
+    }
+    fn field(self, root: &Node) -> Result<Option<Editable<'a>>> {
+        let mut found = None;
+        self.focused(root, 0, &mut 512, &mut found)?;
+        let Some(node) = found else {
+            return Ok(None);
+        };
+        self.editable(&node)?;
+        Ok(Some(Editable(self, node)))
     }
     fn editable(&self, n: &Node) -> Result<()> {
         self.d.live()?;
@@ -365,12 +375,35 @@ impl Editable<'_> {
 }
 impl Desktop<'_> {
     pub(super) fn check_editable<'a>(&'a self, w: &'a Window) -> Result<Editable<'a>> {
-        let (view, root) = View::open(self, w)?;
-        let mut found = None;
-        view.focused(&root, 0, &mut 512, &mut found)?;
-        let n = found.context("Cannot confirm non-password editable focus with AT-SPI")?;
-        view.editable(&n)?;
-        Ok(Editable(view, n))
+        let (view, root) = View::open(self, w, Duration::from_secs(12))?;
+        view.field(&root)?
+            .context("Cannot confirm non-password editable focus with AT-SPI")
+    }
+
+    // Chromium can expose hundreds of nodes under a single X focus window.
+    // Search once, then recheck that exact object rather than doing a second
+    // traversal or treating a timed-out search as a window-only identity.
+    pub(super) fn focus_hint(&self, w: &Window, base: &str) -> Result<crate::receiver::Hint> {
+        let mut focus_id = base.to_owned();
+        let budget = Duration::from_millis(1500);
+        let start = Instant::now();
+        if let Ok((view, root)) = View::open(self, w, budget)
+            && let Some(field) = view.field(&root)?
+        {
+            std::thread::sleep(Duration::from_millis(30));
+            field.check()?;
+            focus_id = field.identity(base);
+        }
+        let (current, id) = self.focus()?;
+        ensure!(
+            start.elapsed() < budget && current == *w && id == base,
+            "Focus changed or lookup timed out"
+        );
+        Ok(crate::receiver::Hint {
+            window: w.id.clone(),
+            focus_id,
+            role: None,
+        })
     }
     pub(super) fn insert(&self, text: &str, id: &str, verify: bool) -> Result<Value> {
         crate::protocol::check_text(text, false)?;
@@ -418,7 +451,7 @@ impl Desktop<'_> {
     }
     pub(super) fn controls(&self, req: &Request) -> Result<Value> {
         let w = req.guard.as_ref().context("Select an X11 window")?;
-        let (view, root) = View::open(self, w)?;
+        let (view, root) = View::open(self, w, Duration::from_secs(12))?;
         let Action::Uia { element, operation } = &req.action else {
             let tree = Tree::read(&view, &root, None, None)?;
             self.check_window(Some(w))?;

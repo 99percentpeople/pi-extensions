@@ -233,15 +233,16 @@ impl Desktop<'_> {
             focus::trusted() && CGPreflightPostEventAccess(),
             "Accessibility permission required"
         );
-        crate::plan::prepare_keyboard(
+        crate::plan::activate(
             allowed,
             || {
                 self.live()?;
                 check_window(Some(w), None)?;
                 Ok(focus::read().is_ok_and(|f| f.window == *w))
             },
-            || focus::manage(self, w, &crate::protocol::WindowOp::Activate).map(drop),
+            || focus::manage(self, w, &crate::protocol::WindowOp::Activate).map(|_| true),
         )
+        .map(drop)
     }
     fn live(&self) -> Result<()> {
         ensure!(
@@ -306,7 +307,7 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
         if !matches!(req.action, Action::Window { .. }) {
             check_window(req.guard.as_ref(), None)?;
         }
-        let value = match &req.action {
+        let mut value = match &req.action {
             Action::Status | Action::Windows | Action::Focus => status(&req.action)?,
             Action::PrepareKeyboard { auto_activate } => {
                 let w = req.guard.as_ref().context("Missing keyboard window")?;
@@ -357,6 +358,9 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             Action::Inspect | Action::Uia { .. } => focus::controls(&d, &req)?,
             Action::Input(_) | Action::Sequence { .. } => input::run(&d, &req)?,
         };
+        crate::receiver::after(&req.action, &mut value, || {
+            crate::receiver::settle(|| d.live(), focus::hint, PartialEq::eq)
+        })?;
         d.live()?;
         Ok(serde_json::to_vec(&value)?)
     })

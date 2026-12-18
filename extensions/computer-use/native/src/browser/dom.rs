@@ -134,7 +134,7 @@ impl Tree<'_> {
             return Ok(());
         }
         if node.document_url.as_deref().is_some_and(internal) {
-            ensure!(depth > 0, "Page changed. Run tabs again.");
+            ensure!(depth > 0, "Page changed. Run browser operation tabs again.");
             return Ok(());
         }
         if node.node_type == 3 {

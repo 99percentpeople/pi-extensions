@@ -1,10 +1,11 @@
 use super::{
-    Desktop, Point, check_window, cursor, cursor_json, editor, focus, layout, lease::timestamp,
+    Desktop, Point, check_window, command, cursor, cursor_json, editor, focus, layout,
+    lease::timestamp,
 };
 use crate::{
     plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
-    windows_keys::{Keys, key, typing},
+    windows_keys::{Keys, key, send_command, typing},
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -167,12 +168,13 @@ impl Desktop {
             req,
             guard: targets.default,
             queued_input: false,
+            handoff: None,
             up: 0,
             mods: 0,
         };
         for (i, step) in steps.iter().enumerate() {
             input.guard = targets.at(i);
-            if let Err(error) = input.step(step, targets.auto_activate) {
+            if let Err(error) = input.step(step, targets.may_activate(steps, i)) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {error}", i + 1);
@@ -186,7 +188,11 @@ impl Desktop {
             } else {
                 "replaceSelection"
             };
-            return Ok(json!({"sent":true,"typeMethod":method}));
+            let mut result = json!({"sent":true,"typeMethod":method});
+            if let Some(f) = input.handoff {
+                result["handoff"] = json!({"window": f.window.id, "focusId": f.focus_id});
+            }
+            return Ok(result);
         }
         if !sequence && matches!(steps[0], Step::Key { .. }) {
             return Ok(json!({"sent":true}));
@@ -222,6 +228,7 @@ struct Input<'a> {
     // A synchronous edit can overtake earlier queued input (e.g. Ctrl+A).
     // Keep the rest of such a sequence in the same input queue.
     queued_input: bool,
+    handoff: Option<focus::Focus>,
     up: u32,
     mods: u32,
 }
@@ -293,13 +300,26 @@ impl Input<'_> {
                 self.desktop.wait(20)?;
                 return self.release();
             }
-            Step::Key { focus_id, .. } | Step::Type { focus_id, .. } => {
+            Step::Key { focus_id, .. }
+            | Step::Type { focus_id, .. }
+            | Step::Paste { focus_id, .. } => {
                 let target = self.desktop.keyboard_target(self.guard, auto_activate)?;
                 ensure!(
                     focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
-                    "Focus changed. Run focus again."
+                    "Focus changed. The supplied focusId no longer matches. Check the latest focusWindow and focusId or run focus again."
                 );
                 return match step {
+                    Step::Paste { text, .. } => {
+                        self.queued_input = true;
+                        super::clipboard::run(
+                            self.desktop,
+                            &crate::protocol::ClipboardOp::Paste {
+                                text: text.clone(),
+                                focus_id: target.focus_id,
+                            },
+                        )
+                        .map(drop)
+                    }
                     Step::Key { chord, .. } => {
                         self.queued_input = true;
                         self.desktop.keyboard(&target, Keys::Chord(&chord.windows))
@@ -322,6 +342,28 @@ impl Input<'_> {
                             return Ok(());
                         }
                         self.queued_input = true;
+                        // A supplied focusId is always strict. Standalone requests
+                        // also carry a host-generated initial pin after preparation.
+                        let unpinned = match &self.req.action {
+                            crate::protocol::Action::Sequence { .. } => focus_id.is_none(),
+                            _ => self.req.command_handoff,
+                        };
+                        if unpinned
+                            && !text.contains('\n')
+                            && let Some(frame) = self.guard
+                            && command::starts_on_canvas(&target, frame)
+                        {
+                            let canvas = target.handles.1;
+                            self.handoff = send_command(
+                                target,
+                                text,
+                                delay,
+                                |prior| command::observe(self.desktop, frame, canvas, prior),
+                                |current, keys| self.desktop.keyboard(current, keys),
+                                |ms| self.desktop.wait(ms),
+                            )?;
+                            return Ok(());
+                        }
                         self.desktop.type_keys(&target, text, delay)
                     }
                     _ => unreachable!(),
