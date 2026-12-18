@@ -1,5 +1,6 @@
 //! Quartz uses global, top-left-origin points, not Retina backing pixels.
 mod capture;
+mod clipboard;
 mod focus;
 mod input;
 mod overlay;
@@ -151,8 +152,10 @@ fn layout(expected: &[Rect]) -> Result<Vec<Monitor>> {
     Ok(actual)
 }
 fn windows() -> Result<Vec<(i32, Window)>> {
-    let options =
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    list_windows(CGWindowListOption::OptionOnScreenOnly)
+}
+fn list_windows(scope: CGWindowListOption) -> Result<Vec<(i32, Window)>> {
+    let options = scope | CGWindowListOption::ExcludeDesktopElements;
     let info = CGWindowListCopyWindowInfo(options, 0).context("Cannot list macOS windows")?;
     // The CGWindowList API guarantees an array of dictionaries. Keep its
     // front-to-back order when checking occlusion, even beyond the UI limit.
@@ -161,7 +164,14 @@ fn windows() -> Result<Vec<(i32, Window)>> {
     for item in list.iter() {
         // These constants are framework-owned CFStrings, not input strings.
         unsafe {
-            if number(&item, kCGWindowLayer) != Some(0) {
+            // Keep app palettes and modal panels in the hit-test stack too.
+            let levels = [
+                kCGNormalWindowLevel,
+                kCGFloatingWindowLevel,
+                kCGModalPanelWindowLevel,
+                kCGUtilityWindowLevel,
+            ];
+            if !number(&item, kCGWindowLayer).is_some_and(|level| levels.contains(&level)) {
                 continue;
             }
             let pid = number(&item, kCGWindowOwnerPID).context("Invalid window owner")?;
@@ -218,6 +228,21 @@ struct Desktop<'a> {
     checked: Cell<Instant>,
 }
 impl Desktop<'_> {
+    fn prepare_keyboard(&self, w: &Window, allowed: bool) -> Result<()> {
+        ensure!(
+            focus::trusted() && CGPreflightPostEventAccess(),
+            "Accessibility permission required"
+        );
+        crate::plan::prepare_keyboard(
+            allowed,
+            || {
+                self.live()?;
+                check_window(Some(w), None)?;
+                Ok(focus::read().is_ok_and(|f| f.window == *w))
+            },
+            || focus::manage(self, w, &crate::protocol::WindowOp::Activate).map(drop),
+        )
+    }
     fn live(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Relaxed),
@@ -248,8 +273,11 @@ fn status(action: &Action) -> Result<Value> {
     let ax = focus::trusted();
     let mut result = json!({"monitors":monitors()?,"cursor":cursor_json()?,"capture":capture,
         "platform":"darwin", "inputMonitoring": CGPreflightListenEventAccess(),
-        "mouse":input,"keyboard":input && ax,"focusAvailable":ax,"listWindows":true,"uia":false});
+        "mouse":input,"keyboard":input && ax,"focusAvailable":ax,"listWindows":true,"uia":false,"controls":ax.then_some("ax"),"nativeText":ax});
     if matches!(action, Action::Windows) {
+        if ax {
+            result["minimized"] = json!(focus::minimized()?);
+        }
         result["windows"] = json!(
             windows()?
                 .into_iter()
@@ -258,7 +286,9 @@ fn status(action: &Action) -> Result<Value> {
                 .collect::<Vec<_>>()
         );
     } else if matches!(action, Action::Focus) && ax {
-        result["focused"] = json!(focus::read()?);
+        let focused = focus::read()?;
+        result["focused"] = json!(focused);
+        result["focused"]["nativeInsert"] = focused.native_insert().into();
     }
     Ok(result)
 }
@@ -273,12 +303,59 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
         // Reject a revoked lease before even querying the graphical session.
         d.live()?;
         session()?;
-        check_window(req.guard.as_ref(), None)?;
+        if !matches!(req.action, Action::Window { .. }) {
+            check_window(req.guard.as_ref(), None)?;
+        }
         let value = match &req.action {
             Action::Status | Action::Windows | Action::Focus => status(&req.action)?,
+            Action::PrepareKeyboard { auto_activate } => {
+                let w = req.guard.as_ref().context("Missing keyboard window")?;
+                d.prepare_keyboard(w, *auto_activate)?;
+                let result = status(&Action::Focus)?;
+                ensure!(
+                    result["focused"]["window"]["id"] == w.id,
+                    "Focus changed. Run focus again."
+                );
+                result
+            }
             Action::Screenshot(area) => return capture::capture(&d, *area, req.guard.as_ref()),
-            Action::Input(step) => input::run(&d, &req, std::slice::from_ref(step), false)?,
-            Action::Sequence { steps } => input::run(&d, &req, steps, true)?,
+            Action::Window { op } => {
+                focus::manage(&d, req.guard.as_ref().context("Missing window")?, op)?
+            }
+            Action::Clipboard { op } => clipboard::run(&d, op)?,
+            Action::Browser(input) => {
+                let w = req.guard.as_ref().context("Select a Chromium window")?;
+                crate::browser::act(input, w, cancelled, || {
+                    d.live()?;
+                    let (pid, _) = windows()?
+                        .into_iter()
+                        .find(|(_, v)| v == w)
+                        .context("Window changed")?;
+                    let id=objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid).and_then(|app|app.bundleIdentifier()).context("Missing application ID")?;
+                    ensure!(
+                        matches!(
+                            id.to_string().as_str(),
+                            "com.google.Chrome"
+                                | "org.chromium.Chromium"
+                                | "com.microsoft.edgemac"
+                                | "com.brave.Browser"
+                        ) && focus::read()?.window == *w,
+                        "Select a foreground Chromium window"
+                    );
+                    Ok(())
+                })?
+            }
+            Action::Insert {
+                text,
+                focus_id,
+                verify_text,
+            } => {
+                ensure!(!verify_text, "Exact AX verification is unavailable");
+                focus::insert(&d, text, focus_id)?;
+                json!({"sent":true,"typeMethod":"replaceSelection"})
+            }
+            Action::Inspect | Action::Uia { .. } => focus::controls(&d, &req)?,
+            Action::Input(_) | Action::Sequence { .. } => input::run(&d, &req)?,
         };
         d.live()?;
         Ok(serde_json::to_vec(&value)?)

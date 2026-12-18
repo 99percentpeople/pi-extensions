@@ -1,4 +1,5 @@
 mod bitmap;
+mod clipboard;
 mod editor;
 mod events;
 mod focus;
@@ -7,6 +8,7 @@ mod lease;
 mod overlay;
 mod session;
 mod uia;
+mod window;
 
 use crate::{
     hud::Point,
@@ -26,13 +28,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{GetLastError, HWND, POINT, RECT, SetLastError},
     Graphics::Gdi::*,
     System::{Console::*, Pipes::PeekNamedPipe},
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
 };
 
-pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
     let session = Session::begin(req.session)?;
     let desktop = Desktop {
         session,
@@ -41,16 +43,29 @@ pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
             && matches!(
                 req.action,
                 Action::Input(_)
+                    | Action::PrepareKeyboard { .. }
                     | Action::Sequence { .. }
                     | Action::WaitUntil
                     | Action::Inspect
+                    | Action::Browser(_)
                     | Action::Uia { .. }
+                    | Action::Window { .. }
+                    | Action::Clipboard { .. }
+                    | Action::Insert { .. }
             ),
     };
     desktop.live()?;
     let input = matches!(
         req.action,
-        Action::Input(_) | Action::Sequence { .. } | Action::Uia { .. }
+        Action::Input(_)
+            | Action::Browser(_)
+            | Action::Sequence { .. }
+            | Action::Uia { .. }
+            | Action::Window { .. }
+            | Action::Insert { .. }
+            | Action::Clipboard {
+                op: crate::protocol::ClipboardOp::Paste { .. }
+            }
     );
     ensure!(input || req.after.is_none(), "Invalid capture request");
     ensure!(
@@ -59,6 +74,13 @@ pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
     );
     let mut result = match &req.action {
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
+        Action::PrepareKeyboard { auto_activate } => {
+            let w = req.guard.as_ref().context("Missing keyboard window")?;
+            let focused = desktop.keyboard_target(Some(w), *auto_activate)?;
+            let mut result = desktop.status(&Action::Status)?;
+            result["focused"] = focused.snapshot();
+            result
+        }
         Action::Screenshot(area) => {
             check_window(req.guard.as_ref())?;
             return desktop.capture(*area, vec![]);
@@ -70,7 +92,13 @@ pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
             let spec = req.event_wait.as_ref().context("Missing desktop event")?;
             events::Listener::subscribe(&desktop, spec, false)?.wait(&desktop)?
         }
-        Action::Input(_) | Action::Sequence { .. } | Action::Uia { .. } => {
+        Action::Input(_)
+        | Action::Browser(_)
+        | Action::Sequence { .. }
+        | Action::Uia { .. }
+        | Action::Window { .. }
+        | Action::Insert { .. }
+        | Action::Clipboard { .. } => {
             if let Some(after) = &req.after {
                 ensure!(after.settle_ms <= 1000, "Invalid settle delay");
                 layout(&after.monitors)?;
@@ -89,6 +117,44 @@ pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
                     element,
                     *operation,
                 )?,
+                Action::Window { op } => {
+                    window::manage(&desktop, req.guard.as_ref().context("Missing window")?, op)?
+                }
+                Action::Clipboard { op } => clipboard::run(&desktop, op)?,
+                Action::Browser(input) => {
+                    let w = req.guard.as_ref().context("Select a Chromium window")?;
+                    crate::browser::act(input, w, cancelled, || {
+                        desktop.live()?;
+                        let hwnd = unsafe { GetForegroundWindow() };
+                        let mut class = [0; 128];
+                        ensure!(
+                            describe(hwnd).as_ref() == Some(w)
+                                && unsafe {
+                                    GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32)
+                                } > 0
+                                && wide(&class).starts_with("Chrome_WidgetWin_"),
+                            "Select a foreground Chromium window"
+                        );
+                        Ok(())
+                    })?
+                }
+                Action::Insert {
+                    text,
+                    focus_id,
+                    verify_text,
+                } => {
+                    crate::protocol::check_text(text, false)?;
+                    let target = focus::read()?;
+                    ensure!(
+                        target.focus_id == *focus_id && !target.protected(),
+                        "Focus changed or protected field"
+                    );
+                    ensure!(
+                        editor::insert(&desktop, &target, text, *verify_text)?,
+                        "Direct insertion requires a supported multiline editor"
+                    );
+                    json!({"sent":true,"typeMethod":"replaceSelection","verified":verify_text})
+                }
                 _ => desktop.input(&req)?,
             };
             if let Some(listener) = listener {
@@ -167,11 +233,20 @@ impl Desktop {
         let mut result = json!({
             "windowsSessionId": self.session.id, "monitors": monitors()?, "cursor": cursor_json()?,
             "mouse": true, "keyboard": true, "focusAvailable": true, "capture": true,
-            "platform": "win32", "listWindows": true, "uia": uia, "uiaActions": uia, "nativeEvents": true
+            "platform": "win32", "listWindows": true, "controls":uia.then_some("uia"), "nativeText":uia, "uia": uia, "uiaActions": uia, "nativeEvents": true
         });
         match action {
-            Action::Windows => result["windows"] = json!(windows()?),
-            Action::Focus => result["focused"] = json!(focus::read()?),
+            Action::Windows => {
+                let (visible, minimized): (Vec<_>, Vec<_>) =
+                    windows()?.into_iter().partition(|w| unsafe {
+                        IsIconic(w.id.parse::<isize>().unwrap_or_default() as HWND) == 0
+                    });
+                result["windows"] = json!(visible);
+                result["minimized"] = json!(minimized);
+            }
+            Action::Focus => {
+                result["focused"] = focus::read()?.snapshot();
+            }
             _ => (),
         }
         Ok(result)
@@ -264,29 +339,75 @@ fn cursor_json() -> Result<Value> {
     Ok(json!({"x":x,"y":y}))
 }
 fn describe(h: HWND) -> Option<Window> {
+    if unsafe { IsIconic(h) } != 0 {
+        return None;
+    }
+    describe_any(h)
+}
+fn process(h: HWND) -> Option<u32> {
+    let mut pid = 0;
+    (unsafe { GetWindowThreadProcessId(h, &mut pid) } != 0 && pid != 0).then_some(pid)
+}
+fn describe_any(h: HWND) -> Option<Window> {
     let mut title = [0; 241];
     let mut bounds = RECT::default();
-    unsafe {
-        if h.is_null()
-            || IsWindowVisible(h) == 0
-            || IsIconic(h) != 0
-            || GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32) <= 0
+    let pid = process(h)?;
+    // A floating command line can be its own top-level HWND with no title.
+    // Record only a direct, same-process relationship to a visible root;
+    // neither sharing a PID nor sharing a distant ancestor is sufficient.
+    let owner = unsafe {
+        if IsWindowVisible(h) == 0
+            || GetAncestor(h, GA_ROOT) != h
             || GetWindowRect(h, &mut bounds) == 0
         {
             return None;
         }
-    }
+        let parent = GetWindow(h, GW_OWNER);
+        let owner = (!parent.is_null()
+            && parent != h
+            && GetAncestor(h, GA_ROOTOWNER) == parent
+            && IsWindowVisible(parent) != 0
+            && process(parent) == Some(pid))
+        .then(|| (parent as isize).to_string());
+        SetLastError(0);
+        if GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32) <= 0
+            && (owner.is_none() || GetLastError() != 0)
+        {
+            return None;
+        }
+        owner
+    };
     Some(Window {
         id: (h as isize).to_string(),
         title: wide(&title),
+        pid,
+        owner,
         bounds: rect(bounds)?,
     })
+}
+
+// Named popups and modal dialogs require their own ID. An untitled palette
+// may stand in for its enabled owner, never the reverse or for a sibling.
+fn owned_panel(w: &Window, panel: &Window) -> bool {
+    if panel.owner.as_ref() != Some(&w.id) || !panel.title.is_empty() || panel.pid != w.pid {
+        return false;
+    }
+    let (Ok(owner), Ok(hwnd)) = (w.id.parse::<isize>(), panel.id.parse::<isize>()) else {
+        return false;
+    };
+    let mut class = [0; 128];
+    unsafe {
+        IsWindowEnabled(owner as HWND) != 0
+            && IsWindowEnabled(hwnd as HWND) != 0
+            && GetClassNameW(hwnd as HWND, class.as_mut_ptr(), class.len() as i32) > 0
+            && wide(&class) != "#32770"
+    }
 }
 fn windows() -> Result<Vec<Window>> {
     unsafe extern "system" fn visit(h: HWND, ctx: isize) -> i32 {
         // EnumWindows calls synchronously and never retains this pointer.
         let found = unsafe { &mut *(ctx as *mut Vec<Window>) };
-        if let Some(w) = describe(h) {
+        if let Some(w) = describe_any(h) {
             found.push(w);
         }
         (found.len() < 150) as i32
@@ -302,7 +423,7 @@ fn windows() -> Result<Vec<Window>> {
 fn check_point(guard: &Window, point: POINT) -> Result<()> {
     let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     ensure!(
-        !root.is_null() && (root as isize).to_string() == guard.id,
+        describe(root).is_some_and(|hit| hit == *guard || owned_panel(guard, &hit)),
         "Target window is covered. Observe again."
     );
     Ok(())

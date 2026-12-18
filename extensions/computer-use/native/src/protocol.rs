@@ -20,6 +20,12 @@ pub struct Rect {
 pub struct Window {
     pub id: String,
     pub title: String,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub pid: u32,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(flatten)]
     pub bounds: Rect,
 }
@@ -35,12 +41,15 @@ pub enum Command {
 
 #[derive(Deserialize)]
 pub struct Request {
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[serde(default)]
     pub remote: bool,
     #[cfg(windows)]
     #[serde(rename = "windowsSessionId")]
     pub session: Option<u32>,
+    #[cfg(windows)]
+    #[serde(default, rename = "keyboardOnly")]
+    pub keyboard_only: bool,
     #[cfg(windows)]
     #[serde(rename = "eventWait")]
     pub event_wait: Option<crate::platform::EventWait>,
@@ -71,10 +80,29 @@ pub enum Action {
     Status,
     Windows,
     Focus,
+    #[serde(rename = "prepareKeyboard", rename_all = "camelCase")]
+    PrepareKeyboard {
+        #[serde(default)]
+        auto_activate: bool,
+    },
     Screenshot(Rect),
-    #[cfg(windows)]
+    Browser(crate::browser::Input),
+    Window {
+        #[serde(flatten)]
+        op: WindowOp,
+    },
+    Clipboard {
+        #[serde(flatten)]
+        op: ClipboardOp,
+    },
+    #[serde(rename_all = "camelCase")]
+    Insert {
+        text: String,
+        focus_id: String,
+        #[serde(default)]
+        verify_text: bool,
+    },
     Inspect,
-    #[cfg(windows)]
     Uia {
         element: String,
         operation: crate::controls::Operation,
@@ -82,11 +110,67 @@ pub enum Action {
     #[cfg(windows)]
     #[serde(rename = "waitUntil")]
     WaitUntil,
+    #[serde(rename_all = "camelCase")]
     Sequence {
         steps: Vec<Step>,
+        #[serde(default)]
+        auto_activate: bool,
+        step_guards: Option<Vec<Option<Window>>>,
     },
     #[serde(untagged)]
     Input(Step),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase")]
+pub enum WindowOp {
+    Activate,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    Move { x: i16, y: i16 },
+    Resize { width: u16, height: u16 },
+}
+
+impl WindowOp {
+    pub fn validate(&self, monitors: &[Rect]) -> anyhow::Result<()> {
+        match *self {
+            Self::Move { x, y } => ensure!(
+                crate::plan::contains(monitors, x, y),
+                "Window origin is outside all monitors"
+            ),
+            Self::Resize { width, height } => ensure!(
+                (1..=32767).contains(&width) && (1..=32767).contains(&height),
+                "Invalid window size"
+            ),
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "operation",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ClipboardOp {
+    Read,
+    Write { text: String },
+    Paste { text: String, focus_id: String },
+}
+
+pub fn check_text(text: &str, clipboard: bool) -> Result<()> {
+    ensure!(
+        !text.is_empty()
+            && text.encode_utf16().count() <= 16384
+            && !text.contains('\0')
+            && (clipboard || !text.chars().any(|c| c.is_control() && c != '\n')),
+        "Invalid or oversized text"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -234,6 +318,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_input_is_always_desktop_bound_and_rejects_arbitrary_commands() {
+        let mut message = serde_json::json!({"action":"browser","operation":"click","tab":"abc","port":9222,"element":"dom:0123456789abcdef01234567","remote":true,"lease":"lease","guard":{"id":"123","title":"Test","x":0,"y":0,"width":600,"height":400}});
+        assert!(
+            matches!(serde_json::from_value::<Command>(message.clone()).unwrap(),Command::Desktop(req) if req.lease.as_deref()==Some("lease") && req.guard.is_some() && matches!(req.action,Action::Browser(_)))
+        );
+        for key in ["expression", "url", "method", "selector", "script"] {
+            message[key] = "not supported".into();
+            assert!(serde_json::from_value::<Command>(message.clone()).is_err());
+            message.as_object_mut().unwrap().remove(key);
+        }
+        assert!(check_text(&"😀".repeat(8192), false).is_ok());
+        for text in ["", "x\0", "x\r", &"😀".repeat(8193)] {
+            assert!(check_text(text, false).is_err())
+        }
+    }
+    #[test]
     fn raw_and_framed_replies_preserve_binary_bytes() {
         let line = format!("{}\n", STANDARD.encode(r#"{"action":"status"}"#));
         let mut out = vec![];
@@ -278,7 +378,7 @@ mod tests {
             serde_json::json!({"x":-5,"y":10,"width":10,"height":10,"settleMs":25,"monitors":[]});
         let req: Request = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(req.after.unwrap().area.x, -5);
-        let Action::Sequence { steps } = req.action else {
+        let Action::Sequence { steps, .. } = req.action else {
             panic!()
         };
         assert!(

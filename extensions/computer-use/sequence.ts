@@ -1,5 +1,5 @@
 import type { Args } from "./computer.ts";
-import { geometry, travel, type Desktop, type Point } from "./coordinates.ts";
+import { geometry, travel, type Desktop, type DesktopWindow, type Point } from "./coordinates.ts";
 import { chord, pointerModifiers, typing } from "./keyboard.ts";
 
 type Step = NonNullable<Args["steps"]>[number];
@@ -46,28 +46,21 @@ const fields: Record<Step["action"], string[]> = {
   drag: [...pointFields, "button", "toX", "toY", "modifiers"],
   mousedown: [...pointFields, "button", "modifiers"],
   move: pointFields,
-  mouseup: ["button"],
+  mouseup: ["button", "window"],
   click: [...pointFields, "button", "count", "holdMs", "modifiers"],
   doubleclick: [...pointFields, "button", "holdMs", "modifiers"],
   scroll: [...pointFields, "button", "delta", "modifiers"],
   wait: ["ms"],
-  key: ["key", "focusId"],
-  type: ["text", "focusId", "typeDelayMs"],
+  key: ["key", "focusId", "window"],
+  type: ["text", "focusId", "typeDelayMs", "window"],
 };
 
-// Helpers enforce one window guard for the entire batch. Resolve a window ID
-// supplied on a pointer step before probing the desktop; never silently drop
-// a guard or split the batch to accommodate a conflicting ID.
+// Keep single-window batches (including captureAfter) backward compatible.
+// With multiple IDs only an explicit top-level default is unambiguous.
 export function sequenceWindow(args: Args) {
-  let window = args.window;
-  for (const [i, step] of (args.steps ?? []).entries()) {
-    if (step.window === undefined) continue;
-    if (window !== undefined && step.window !== window) {
-      throw new Error(`Step ${i + 1}: Use one window ID per sequence. Split actions for different windows.`);
-    }
-    window = step.window;
-  }
-  return window;
+  if (args.window !== undefined) return args.window;
+  const ids = new Set(args.steps?.map(s => s.window).filter(id => id !== undefined));
+  return ids.size === 1 ? ids.values().next().value : undefined;
 }
 
 // Validate the complete gesture before dispatching anything. Never leave a
@@ -80,6 +73,10 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
   }
   let cursor = d.cursor;
   let held: Step["button"];
+  let heldWindow: string | undefined;
+  const defaultWindow = sequenceWindow(args);
+  const multi = args.steps.some(s => s.window !== undefined && s.window !== defaultWindow);
+  const stepGuards: (DesktopWindow | null)[] = [];
   let duration = 0;
   // Expand only after validating the user's step. Preserve its original index
   // for both preflight diagnostics and failures reported by the native helper.
@@ -95,7 +92,7 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
     if ([x, y, toX, toY].includes(undefined)) throw new Error(prefix + "drag needs x,y,toX,toY");
     source.push(index + 1, index + 1);
     return [
-      { action: "mousedown", x, y, monitor, button, mode: "instant", modifiers: step.modifiers },
+      { action: "mousedown", window: step.window, x, y, monitor, button, mode: "instant", modifiers: step.modifiers },
       { action: "move", x: toX, y: toY, monitor, mode: mode ?? "smooth", durationMs, moveSteps, easing },
       { action: "mouseup" },
     ];
@@ -107,8 +104,14 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       if (action === "wait") {
         if (ms === undefined || !Number.isInteger(ms) || ms < 0 || ms > 5000) throw new Error("wait needs ms between 0 and 5000");
         duration += ms;
+        stepGuards.push(null);
         return { action, ms };
       }
+      const window = step.window ?? (held ? heldWindow : defaultWindow);
+      if (held && window !== heldWindow) throw new Error("Cannot change windows while a button is held");
+      if (multi && !window) throw new Error("Specify a window for each input step or set a sequence default");
+      const context = geometry({ ...d, cursor }, { x, y, window, monitor: step.monitor ?? args.monitor });
+      stepGuards.push(window === defaultWindow ? null : context.win!);
       if (action === "key" || action === "type") {
         if (!d.keyboard || !d.focusAvailable) throw new Error("Keyboard or focus unavailable. " + d.notes.join(" "));
         if (action === "key") {
@@ -128,9 +131,7 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       }
       const positioned = x !== undefined || y !== undefined || action === "move";
       if (step.monitor !== undefined && !positioned) throw new Error("Step monitor requires x and y");
-      const point = positioned
-        ? geometry({ ...d, cursor }, { x, y, window: args.window, monitor: step.monitor ?? args.monitor }).point()
-        : undefined;
+      const point = positioned ? context.point() : undefined;
       const inherit = point && mode !== "instant";
       const command = pointerCommand({
         ...step, mode: mode ?? (point && (timing(step) ? "smooth" : args.mode)),
@@ -138,7 +139,10 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
         moveSteps: step.moveSteps ?? (inherit ? args.moveSteps : undefined),
         easing: step.easing ?? (inherit ? args.easing : undefined),
       }, cursor, point, animated || !!held);
-      if (action === "mousedown") held = command.button;
+      if (action === "mousedown") {
+        held = command.button;
+        heldWindow = window;
+      }
       if (point) cursor = point;
       duration += (command.motion?.endUs ?? 0) / 1000
         + (delta ? Math.abs(delta) * 40 : 50) + (command.holdMs ?? 0) * command.count
@@ -151,5 +155,5 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
   if (held) throw new Error("End the sequence with a matching mouseup");
   // Leave time for the helper to start and release input before its 25 s timeout.
   if (duration > 18_000) throw new Error("Sequence too long. Shorten waits or split it between gestures.");
-  return { steps: result, source };
+  return { steps: result, source, stepGuards: multi ? stepGuards : undefined };
 }

@@ -1,6 +1,9 @@
+mod atspi;
 mod capture;
+mod clipboard;
 mod input;
 mod overlay;
+mod window;
 pub use overlay::overlay;
 
 use crate::protocol::{Action, Rect, Request, Window};
@@ -59,22 +62,76 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
     // server-side pictures and named pixmaps if a window vanished mid-capture.
     let mut desktop = Desktop::connect(cancelled)?;
     desktop.lease = lease;
-    desktop.watch_pipe = serve && matches!(req.action, Action::Input(_) | Action::Sequence { .. });
+    desktop.watch_pipe = serve
+        && !matches!(
+            req.action,
+            Action::Status | Action::Windows | Action::Focus | Action::Screenshot(_)
+        );
     desktop.live()?;
     let result = match &req.action {
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
+        Action::PrepareKeyboard { auto_activate } => {
+            let w = req.guard.as_ref().context("Missing keyboard window")?;
+            desktop.prepare_keyboard(w, *auto_activate)?;
+            let status = desktop.status(&Action::Focus)?;
+            ensure!(
+                status["focused"]["window"]["id"] == w.id && desktop.focus()?.0 == *w,
+                "Focus changed. Run focus again."
+            );
+            status
+        }
         Action::Screenshot(area) => {
             desktop.check_window(req.guard.as_ref())?;
             return desktop.capture(*area);
         }
-        Action::Input(step) => desktop.input(
-            std::slice::from_ref(step),
-            req.guard.as_ref(),
-            &req.monitors,
-            false,
-        )?,
-        Action::Sequence { steps } => {
-            desktop.input(steps, req.guard.as_ref(), &req.monitors, true)?
+        Action::Window { op } => {
+            desktop.manage(req.guard.as_ref().context("Missing window")?, op)?
+        }
+        Action::Clipboard { op } => clipboard::run(&desktop, op, serve)?,
+        Action::Browser(input) => {
+            let w = req.guard.as_ref().context("Select a Chromium window")?;
+            crate::browser::act(input, w, cancelled, || {
+                desktop.live()?;
+                let class = x::get_property(
+                    &desktop.conn,
+                    false,
+                    window_id(w)?,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    0,
+                    256,
+                )?
+                .reply()?;
+                let name = class
+                    .value
+                    .split(|b| *b == 0)
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                ensure!(
+                    matches!(
+                        &name[..],
+                        b"chromium"
+                            | b"google-chrome"
+                            | b"microsoft-edge"
+                            | b"brave-browser"
+                            | b"chromium-browser"
+                    ) && desktop.focus()?.0 == *w,
+                    "Select a foreground Chromium window"
+                );
+                Ok(())
+            })?
+        }
+        Action::Inspect | Action::Uia { .. } => desktop.controls(&req)?,
+        Action::Insert {
+            text,
+            focus_id,
+            verify_text,
+        } => desktop.insert(text, focus_id, *verify_text)?,
+        Action::Input(_) | Action::Sequence { .. } => {
+            let targets = req.targets(|w| desktop.check_window(Some(w)))?;
+            let (steps, sequence) = req.input_steps()?;
+            desktop.input(steps, targets, &req.monitors, sequence)?
         }
     };
     Ok(serde_json::to_vec(&result)?)
@@ -145,6 +202,10 @@ impl<'a> Desktop<'a> {
             attr.map_state == MapState::VIEWABLE,
             "Window is no longer visible"
         );
+        self.window_details(id)
+    }
+    fn window_details(&self, id: u32) -> Result<Window> {
+        let c = &self.conn;
         let geom = x::get_geometry(c, id)?.reply()?;
         let pos = x::translate_coordinates(c, id, self.root, 0, 0)?.reply()?;
         let mut title = String::new();
@@ -204,6 +265,21 @@ impl<'a> Desktop<'a> {
             .collect())
     }
 
+    fn prepare_keyboard(&self, w: &Window, allowed: bool) -> Result<()> {
+        crate::plan::prepare_keyboard(
+            allowed,
+            || {
+                self.live()?;
+                self.check_window(Some(w))?;
+                Ok(self.focus().is_ok_and(|(active, _)| active == *w))
+            },
+            || {
+                self.manage(w, &crate::protocol::WindowOp::Activate)
+                    .map(drop)
+            },
+        )
+    }
+
     fn focus(&self) -> Result<(Window, String)> {
         let child = x::get_input_focus(&self.conn)?.reply()?.focus;
         let mut owner = child;
@@ -260,13 +336,22 @@ impl<'a> Desktop<'a> {
         let (x, y) = self.cursor()?;
         let xtest = xtest::get_version(c, 2, 2).is_ok_and(|cookie| cookie.reply().is_ok());
         let mut result = json!({"monitors":monitors,"cursor":{"x":x,"y":y},"platform":"x11",
-            "capture":true,"mouse":xtest,"keyboard":xtest,"focusAvailable":true,"listWindows":true,"uia":false});
+            "capture":true,"mouse":xtest,"keyboard":xtest,"focusAvailable":true,"listWindows":true,"uia":false,"controls":"atspi","nativeText":true});
         // In particular, status never reads titles, focus metadata or pixels.
         match action {
-            Action::Windows => result["windows"] = json!(self.windows()?),
+            Action::Windows => {
+                result["windows"] = json!(self.windows()?);
+                result["minimized"] = json!(self.minimized()?);
+            }
             Action::Focus => {
-                let (window, id) = self.focus()?;
-                result["focused"] = json!({"window":window,"focusId":id});
+                let (window, mut id) = self.focus()?;
+                let mut direct = false;
+                if let Ok(field) = self.check_editable(&window) {
+                    id = field.identity(&id);
+                    direct = field.native_insert().unwrap_or(false);
+                }
+                self.live()?;
+                result["focused"] = json!({"window":window,"focusId":id,"nativeInsert":direct});
             }
             _ => {}
         }

@@ -3,7 +3,7 @@
 mod watch;
 pub(super) use watch::Watch;
 
-use super::{Desktop, Window, check_point, check_window, describe, focus};
+use super::{Desktop, Window, check_window, describe, focus};
 use crate::controls::{Item, Operation, Provider, Selector, Toggle, Tree};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -14,8 +14,11 @@ use windows::Win32::{
 };
 use windows_core::Interface;
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow},
+    Foundation::{HWND, RECT},
+    UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{GA_ROOT, GetAncestor},
+    },
 };
 
 type Element = IUIAutomationElement;
@@ -203,6 +206,17 @@ fn read_item(
             item.operations.push(Operation::Select);
             item.selected = boolean(node, UIA_SelectionItemIsSelectedPropertyId)?;
         }
+        if boolean(node, UIA_IsExpandCollapsePatternAvailablePropertyId)? == Some(true) {
+            let state = node
+                .GetCurrentPropertyValueEx(UIA_ExpandCollapseExpandCollapseStatePropertyId, true)?;
+            if state.vt() == VT_I4 {
+                match i32::try_from(&state)? {
+                    0 => item.operations.push(Operation::Expand),
+                    1 => item.operations.push(Operation::Collapse),
+                    _ => (),
+                }
+            }
+        }
         if item.actionable()
             && let Ok(runtime) = focus::runtime_id(node)
         {
@@ -230,6 +244,8 @@ enum Pattern {
     Invoke(IUIAutomationInvokePattern),
     Toggle(IUIAutomationTogglePattern),
     Select(IUIAutomationSelectionItemPattern),
+    Expand(IUIAutomationExpandCollapsePattern),
+    Collapse(IUIAutomationExpandCollapsePattern),
 }
 impl Pattern {
     fn get(node: &Element, op: Operation) -> windows_core::Result<Self> {
@@ -244,6 +260,12 @@ impl Pattern {
                 Operation::Select => node
                     .GetCurrentPatternAs(UIA_SelectionItemPatternId)
                     .map(Self::Select),
+                Operation::Expand => node
+                    .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                    .map(Self::Expand),
+                Operation::Collapse => node
+                    .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                    .map(Self::Collapse),
             }
         }
     }
@@ -253,6 +275,8 @@ impl Pattern {
                 Self::Invoke(p) => p.Invoke(),
                 Self::Toggle(p) => p.Toggle(),
                 Self::Select(p) => p.Select(),
+                Self::Expand(p) => p.Expand(),
+                Self::Collapse(p) => p.Collapse(),
             }
         }
     }
@@ -262,8 +286,8 @@ pub(super) fn act(d: &Desktop, guard: &Window, wanted: &str, op: Operation) -> R
     check_window(Some(guard))?;
     let root = Root::open(&guard.id)?;
     ensure!(
-        unsafe { GetForegroundWindow() } == root.hwnd,
-        "UIA requires the foreground window"
+        unsafe { IsWindowEnabled(root.hwnd) } != 0,
+        "UIA window is disabled"
     );
     let target = root.read(d, None, Some(wanted))?.target()?;
     d.live()?;
@@ -278,16 +302,14 @@ pub(super) fn act(d: &Desktop, guard: &Window, wanted: &str, op: Operation) -> R
         .context(CHANGED)?
         .verify(wanted, op)?;
     check_window(Some(guard))?;
-    check_point(
-        guard,
-        POINT {
-            x: i32::from(b.x) + i32::from(b.width / 2),
-            y: i32::from(b.y) + i32::from(b.height / 2),
-        },
-    )?;
+    // No hit test: the provider receives the operation, not the covering
+    // window. Still require a live control inside the named, enabled root.
+    let (x, y) = crate::controls::center(b)?;
     ensure!(
-        unsafe { GetForegroundWindow() } == root.hwnd,
-        "UIA requires the foreground window"
+        crate::plan::contains(&[guard.bounds], x, y)
+            && unsafe { IsWindowEnabled(root.hwnd) } != 0
+            && unprotected(),
+        CHANGED
     );
     d.live()?;
     pattern

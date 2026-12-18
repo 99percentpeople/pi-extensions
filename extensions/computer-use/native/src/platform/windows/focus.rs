@@ -1,4 +1,4 @@
-use super::{Window, describe};
+use super::{IsWindowEnabled, Window, describe};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -136,8 +136,25 @@ pub struct Focus {
 }
 
 impl Focus {
+    pub(super) fn snapshot(&self) -> Value {
+        let mut result = json!(self);
+        result["nativeInsert"] = super::editor::available(self).into();
+        result
+    }
+    fn matches(&self, guard: &Window) -> bool {
+        self.window == *guard
+            || (super::owned_panel(guard, &self.window)
+                && self.element.as_ref().is_some_and(|e| {
+                    e["role"] == "ControlType.Edit"
+                        && e["enabled"] == true
+                        && e["password"] == false
+                        && e["pid"] == guard.pid
+                }))
+    }
     pub(super) fn protected(&self) -> bool {
-        self.element.as_ref().is_none_or(|e| e["password"] != false)
+        self.element
+            .as_ref()
+            .is_none_or(|e| e["password"] != false || e["enabled"] != true)
     }
 }
 
@@ -150,16 +167,55 @@ pub fn handles() -> Result<(HWND, HWND)> {
         unsafe { GetGUIThreadInfo(0, &mut gui) } != 0
             && !gui.hwndActive.is_null()
             && !gui.hwndFocus.is_null()
-            && unsafe { GetForegroundWindow() } == gui.hwndActive,
+            && unsafe { GetForegroundWindow() } == gui.hwndActive
+            && unsafe { GetAncestor(gui.hwndFocus, GA_ROOT) } == gui.hwndActive,
         "No stable foreground keyboard target"
     );
     Ok((gui.hwndActive, gui.hwndFocus))
 }
 
+impl super::Desktop {
+    pub(super) fn keyboard_target(&self, guard: Option<&Window>, allowed: bool) -> Result<Focus> {
+        if let Some(w) = guard {
+            crate::plan::prepare_keyboard(
+                allowed,
+                || {
+                    self.live()?;
+                    super::check_window(Some(w))?;
+                    let hwnd = w.id.parse::<isize>()? as HWND;
+                    ensure!(
+                        unsafe { IsWindowEnabled(hwnd) } != 0,
+                        "Window disabled. Select the active dialog."
+                    );
+                    let active = unsafe { GetForegroundWindow() };
+                    Ok(active == hwnd
+                        || describe(active).is_some_and(|panel| super::owned_panel(w, &panel)))
+                },
+                || super::window::manage(self, w, &crate::protocol::WindowOp::Activate).map(drop),
+            )?;
+        }
+        let target = read()?;
+        super::check_window(guard)?;
+        ensure!(
+            guard.is_none_or(|w| target.matches(w)),
+            "Focus changed. Select the exact keyboard window."
+        );
+        Ok(target)
+    }
+}
+
 pub fn read() -> Result<Focus> {
     let pair = handles()?;
     let window = describe(pair.0).context("Cannot identify foreground window")?;
-    let mut focus_id = format!("win:{}:{}", window.id, pair.1 as isize);
+    // Include the process and direct owner so a reparented palette cannot
+    // reuse the preparation token on the actual dispatch or a later part.
+    let mut focus_id = format!(
+        "win:{}:{}:{}:{}",
+        window.id,
+        pair.1 as isize,
+        window.pid,
+        window.owner.as_deref().unwrap_or("-")
+    );
     let element = AUTOMATION.with(|uia| -> Option<Value> {
         let (uia, _) = uia.as_ref()?;
         unsafe {
@@ -167,12 +223,17 @@ pub fn read() -> Result<Focus> {
             // Never request a password name, text, or ValuePattern. Unknown
             // protection state cannot authorize literal typing either.
             let password = e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            let pid = e.CurrentProcessId().ok()?;
+            if pid <= 0 || !e.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()) {
+                return None;
+            }
             if let Ok(id) = runtime_id(&e) {
                 focus_id.push(':');
                 focus_id.push_str(&id);
             }
             let mut info = json!({
                 "password": password,
+                "pid": pid,
                 "role": role(e.CurrentControlType().map(|id| id.0).unwrap_or(0)),
                 "enabled": e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
             });

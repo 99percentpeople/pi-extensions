@@ -1,6 +1,8 @@
-//! Fixed, read-only Chromium queries. The caller supplies a port and page ID,
-//! never a host, debugger URL, method, selector or JavaScript expression.
+//! Fixed Chromium queries. No caller-supplied host, debugger URL, CDP method,
+//! selector or JavaScript expression. Input is a guarded desktop action only.
 mod dom;
+mod input;
+pub use input::{Input, act};
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -145,7 +147,7 @@ impl Browser<'_> {
             "params":{"nodeId":document.id,"selector":":focus"}}),
         )?;
         let _ = socket.close(None);
-        document.describe(&focused)
+        document.snapshot(&focused, tab, None).map(|(tree, _)| tree)
     }
 
     fn call(

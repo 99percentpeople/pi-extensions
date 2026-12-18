@@ -116,8 +116,10 @@ in full-monitor, virtual-screen and `captureAfter` PNGs. They also check a
 fixed crop, event waits, preview, renewal and
 revocation. A separate UIA test opens a temporary WPF window and uses only
 its own checkbox, list and button. It checks password omission, stale references,
-pre-input rejection, event subscriptions and inline PNGs. Let the fixture stay
-in the foreground. Keep the pointer still over a static background on the primary
+pre-input rejection, event subscriptions and inline PNGs. The modeless WPF
+fixture checks an untitled owned command panel, a same-process sibling and
+a covered checkbox without sending any keys or clicks. Let the fixtures
+manage focus. Keep the pointer still over a static background on the primary
 display at least 64 pixels from its edges. Use a virtual desktop under 25 MP.
 These live tests are not enabled in CI. Windows CI tests RGB encoding with an
 offscreen bitmap instead, without accessing desktop pixels. Its native tests
@@ -151,8 +153,10 @@ PI_TEST_COMPUTER_CDP=1 node --import tsx --test --test-name-pattern='live isolat
 ```
 
 On Linux, the optional live desktop test needs Xvfb, Openbox, Chromium,
-xmessage, xinput, xdotool, x11-utils and ImageMagick (independent test
-references only). Use an
+xmessage, xinput, xdotool, x11-utils, ImageMagick, a private D-Bus session
+and AT-SPI (at-spi2-core, with accessibility enabled for the test applications).
+The GTK fixture also needs Python 3 with PyGObject and GTK 3; these are test
+references, not dependencies of the desktop bridge. Use an
 isolated X server because the test moves, clicks, drags and types. It creates
 a temporary browser profile and page, then verifies the DOM after clicking
 through the indicator. It also checks double-click events, multi-point drags,
@@ -161,7 +165,13 @@ handling, keymap restoration, DOM focus, rejection after a focus switch,
 shared pointer tracking after manual movement, capture of the application behind
 the visible banner without unmapping any indicator window (using `xev`), button
 release after pressing Esc during a drag, and indicator cleanup on tool stop
-and agent completion.
+and agent completion. The GTK test checks window management, native Unicode
+insertion, X11 clipboard ownership, password exclusion and stale references.
+A second GTK fixture overlaps two windows. It checks covered native controls,
+blocked pointer clicks, activation permissions, stale focus and exact text
+in each editor after a multi-window sequence.
+The foreground CDP test uses its own temporary profile and checks a same-title
+background tab, covered and stale elements, exact insertion and redaction.
 To test the transparent glow, start `xcompmgr -n` inside the same Xvfb session
 before running the test.
 
@@ -177,5 +187,5 @@ time its last client disconnects.
 cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml
 bun run --cwd extensions/computer-use build:native
 PI_TEST_COMPUTER_X11=1 xvfb-run -a -s '-screen 0 1280x900x24 -noreset -nolisten tcp' \
-  sh -c 'openbox >/dev/null 2>&1 & node --import tsx --test --test-name-pattern="live isolated X11|physical pointer and AI" tests/computer-use.test.ts'
+  dbus-run-session -- sh -c 'openbox >/dev/null 2>&1 & node --import tsx --test --test-name-pattern="live isolated X11|physical pointer and AI" tests/computer-use.test.ts'
 ```

@@ -1,4 +1,4 @@
-//! UIA policy and snapshot identity. Keep provider calls behind a small interface
+//! Shared accessibility policy and snapshot identity. Keep provider calls behind a small interface
 //! so the exact traversal and pre-input checks can be tested without a desktop.
 use crate::protocol::Rect;
 use anyhow::{Context, Result, ensure};
@@ -12,6 +12,8 @@ pub enum Operation {
     Invoke,
     Toggle,
     Select,
+    Expand,
+    Collapse,
 }
 impl Operation {
     fn name(self) -> &'static str {
@@ -19,6 +21,8 @@ impl Operation {
             Self::Invoke => "invoke",
             Self::Toggle => "toggle",
             Self::Select => "select",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
         }
     }
 }
@@ -30,6 +34,7 @@ pub enum Toggle {
     Indeterminate,
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Selector {
@@ -40,6 +45,7 @@ pub struct Selector {
     selected: Option<bool>,
     toggle: Option<Toggle>,
 }
+#[cfg(any(windows, test))]
 impl Selector {
     pub fn validate(&self, state: bool) -> Result<()> {
         ensure!(
@@ -102,7 +108,18 @@ impl Item {
             && (!self.operations.contains(&Operation::Toggle) || self.toggle.is_some())
             && (!self.operations.contains(&Operation::Select) || self.selected.is_some())
     }
+    #[cfg(any(windows, test))]
     pub fn bind(&mut self, window: &str, pid: i32, runtime: &str, class: &str) {
+        self.bind_provider("uia", window, pid, runtime, class);
+    }
+    pub fn bind_provider(
+        &mut self,
+        provider: &str,
+        window: &str,
+        pid: i32,
+        runtime: &str,
+        class: &str,
+    ) {
         self.element = None;
         if !self.actionable() || pid <= 0 || runtime.is_empty() {
             return;
@@ -142,7 +159,7 @@ impl Item {
                 hash.update(unit.to_le_bytes());
             }
         }
-        let mut token = String::from("uia:");
+        let mut token = format!("{provider}:");
         for byte in &hash.finalize()[..12] {
             write!(token, "{byte:02x}").unwrap();
         }
@@ -175,6 +192,13 @@ impl Item {
     }
 }
 
+pub fn center(area: Rect) -> Result<(i16, i16)> {
+    Ok((
+        i16::try_from(i32::from(area.x) + i32::from(area.width / 2))?,
+        i16::try_from(i32::from(area.y) + i32::from(area.height / 2))?,
+    ))
+}
+
 pub trait Provider {
     type Node: Clone;
     fn live(&self) -> Result<()>;
@@ -183,6 +207,14 @@ pub trait Provider {
     -> Result<Option<Item>>;
     fn first_child(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
     fn next_sibling(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
+    #[cfg(unix)]
+    fn recheck(&self, node: &Self::Node, wanted: &str, op: Operation) -> Result<Rect> {
+        self.live()?;
+        ensure!(!self.password(node)?, "Cannot operate a protected element");
+        self.item(node, 0, None)?
+            .context("Missing control")?
+            .verify(wanted, op)
+    }
 }
 
 #[derive(Serialize)]
@@ -269,6 +301,7 @@ impl<N: Clone> Tree<N> {
         self.target
             .context("Stale or unavailable UIA element. Inspect again.")
     }
+    #[cfg(any(windows, test))]
     pub fn condition(mut self, filter: &Selector, gone: bool) -> Result<(bool, Option<Item>)> {
         ensure!(
             !self.truncated,

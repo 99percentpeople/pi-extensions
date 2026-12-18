@@ -186,14 +186,25 @@ impl Input<'_> {
             Step::Key { focus_id, .. } | Step::Type { focus_id, .. } => focus_id,
             _ => unreachable!(),
         };
-        let expected = match given {
-            Some(id) => id.clone(),
-            None => self.desktop.focus()?.1,
-        };
+        let (window, expected) = self.desktop.focus()?;
+        if let Some(id) = given {
+            ensure!(
+                id.split_once(":atspi:").map_or(id.as_str(), |v| v.0) == expected,
+                "Focus changed. Run focus again."
+            );
+        }
         self.verify_focus(&expected)?;
         let mut map = Keymap::read(&self.desktop.conn)?;
         match step {
             Step::Key { chord: spec, .. } => {
+                if let Some(id) = given
+                    && id.contains(":atspi:")
+                {
+                    ensure!(
+                        self.desktop.check_editable(&window)?.identity(&expected) == *id,
+                        "Focus changed. Run focus again."
+                    );
+                }
                 let symbols = chord(&spec.x11)?;
                 let codes = symbols
                     .iter()
@@ -224,6 +235,13 @@ impl Input<'_> {
                 type_delay_ms,
                 ..
             } => {
+                let field = self.desktop.check_editable(&window)?;
+                ensure!(
+                    given
+                        .as_ref()
+                        .is_none_or(|id| *id == field.identity(&expected)),
+                    "Focus changed. Run focus again."
+                );
                 let delay = type_delay_ms.unwrap_or(6);
                 let mut chars = text.chars().peekable();
                 while chars.peek().is_some() {
@@ -246,6 +264,7 @@ impl Input<'_> {
                         self.wait(40)?;
                     }
                     for (ch, codes) in batch {
+                        field.check()?;
                         self.verify_focus(&expected)?;
                         self.press_keys(&codes)?;
                         self.release()?;

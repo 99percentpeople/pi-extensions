@@ -6,7 +6,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
-pub(super) use win32::insert;
+pub(super) use win32::{available, insert};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {

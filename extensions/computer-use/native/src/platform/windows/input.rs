@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     plan::validate,
-    protocol::{Action, Button, Pointer, Request, Step},
+    protocol::{Button, Pointer, Request, Step, Window},
     windows_keys::{Keys, key, typing},
 };
 use anyhow::{Result, bail, ensure};
@@ -117,7 +117,7 @@ impl Desktop {
         );
         Ok(())
     }
-    fn keyboard(&self, target: &focus::Focus, keys: Keys<'_>) -> Result<()> {
+    pub(super) fn keyboard(&self, target: &focus::Focus, keys: Keys<'_>) -> Result<()> {
         self.check_keyboard(target)?;
         keys.send(dispatch)
     }
@@ -145,11 +145,7 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn input(&self, req: &Request) -> Result<Value> {
-        let (steps, sequence) = match &req.action {
-            Action::Input(step) => (std::slice::from_ref(step), false),
-            Action::Sequence { steps } => (steps.as_slice(), true),
-            _ => bail!("Not an input request"),
-        };
+        let (steps, sequence) = req.input_steps()?;
         validate(steps, &req.monitors, sequence, |c| {
             validate_chord(&c.windows)
         })?;
@@ -165,16 +161,18 @@ impl Desktop {
             self.lease.is_some() || !modified,
             "Windows pointer modifiers require the control indicator"
         );
-        check_window(req.guard.as_ref())?;
+        let targets = req.targets(|w| check_window(Some(w)))?;
         let mut input = Input {
             desktop: self,
             req,
+            guard: targets.default,
             queued_input: false,
             up: 0,
             mods: 0,
         };
         for (i, step) in steps.iter().enumerate() {
-            if let Err(error) = input.step(step) {
+            input.guard = targets.at(i);
+            if let Err(error) = input.step(step, targets.auto_activate) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {error}", i + 1);
@@ -220,6 +218,7 @@ pub(super) fn emergency_release(up: u32, mods: u32) -> Result<()> {
 struct Input<'a> {
     desktop: &'a Desktop,
     req: &'a Request,
+    guard: Option<&'a Window>,
     // A synchronous edit can overtake earlier queued input (e.g. Ctrl+A).
     // Keep the rest of such a sequence in the same input queue.
     queued_input: bool,
@@ -252,7 +251,7 @@ impl Input<'_> {
     fn target(&self, point: Point) -> Result<()> {
         self.desktop.live()?;
         ensure!(cursor()? == point, "System pointer could not reach target");
-        if let Some(guard) = &self.req.guard {
+        if let Some(guard) = self.guard {
             check_window(Some(guard))?;
             let p = POINT {
                 x: point.0.into(),
@@ -286,7 +285,7 @@ impl Input<'_> {
         send(&[motion((x, y), true)?])?;
         Ok((x, y))
     }
-    fn step(&mut self, step: &Step) -> Result<()> {
+    fn step(&mut self, step: &Step, auto_activate: bool) -> Result<()> {
         self.desktop.live()?;
         let p = match step {
             Step::Wait { ms } => return self.desktop.wait(*ms),
@@ -295,14 +294,9 @@ impl Input<'_> {
                 return self.release();
             }
             Step::Key { focus_id, .. } | Step::Type { focus_id, .. } => {
-                let target = focus::read()?;
+                let target = self.desktop.keyboard_target(self.guard, auto_activate)?;
                 ensure!(
-                    focus_id.as_ref().is_none_or(|id| *id == target.focus_id)
-                        && self
-                            .req
-                            .guard
-                            .as_ref()
-                            .is_none_or(|g| g.id == target.window.id),
+                    focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
                     "Focus changed. Run focus again."
                 );
                 return match step {
@@ -320,9 +314,10 @@ impl Input<'_> {
                             "Cannot type into a protected field or a field with unknown protection state"
                         );
                         let delay = type_delay_ms.unwrap_or(0);
-                        if !self.queued_input
+                        if !self.req.keyboard_only
+                            && !self.queued_input
                             && delay == 0
-                            && editor::insert(self.desktop, &target, text)?
+                            && editor::insert(self.desktop, &target, text, false)?
                         {
                             return Ok(());
                         }

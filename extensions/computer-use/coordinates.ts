@@ -2,9 +2,10 @@ export interface Point { x: number; y: number }
 export interface Frame extends Point { angle: number }
 export interface Rect extends Point { width: number; height: number }
 export interface Monitor extends Rect { id: string; primary: boolean }
-export interface DesktopWindow extends Rect { id: string; title: string }
+export interface DesktopWindow extends Rect { id: string; title: string; pid?: number; owner?: string }
 export interface Focus {
   focusId: string;
+  nativeInsert?: boolean;
   window: DesktopWindow;
   element?: { role?: string; name?: string; password?: boolean; enabled?: boolean; bounds?: Rect };
 }
@@ -14,6 +15,9 @@ export interface Desktop {
   cursor?: Point;
   systemCursor?: Point;
   windows?: DesktopWindow[];
+  minimized?: DesktopWindow[];
+  controls?: "uia" | "ax" | "atspi";
+  nativeText?: boolean;
   capture: boolean;
   mouse: boolean;
   keyboard: boolean;
@@ -215,5 +219,5 @@ export function geometry(d: Desktop, args: Selection) {
     if (r.width * r.height > 25_000_000) throw new Error("Use a smaller region (25 MP maximum)");
     return { x: r.x, y: r.y, width: r.width, height: r.height };
   };
-  return { screen, win, point, capture };
+  return { screen, win, point, capture, dimension: (value: Coordinate | undefined, name: string) => coordinate(value, vars, name) };
 }

@@ -1,5 +1,5 @@
 use super::{Desktop, window_id};
-use crate::plan::validate;
+use crate::plan::{Targets, validate};
 use crate::protocol::{Button, Pointer, Rect, Step, Window};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::time::{ClockId, clock_gettime};
@@ -33,7 +33,7 @@ impl Desktop<'_> {
     pub(super) fn input(
         &self,
         steps: &[Step],
-        guard: Option<&Window>,
+        targets: Targets<'_>,
         monitors: &[Rect],
         sequence: bool,
     ) -> Result<Value> {
@@ -43,16 +43,16 @@ impl Desktop<'_> {
         xtest::get_version(&self.conn, 2, 2)?
             .reply()
             .context("XTEST unavailable")?;
-        self.check_window(guard)?;
         let mut input = Input {
             desktop: self,
-            guard,
+            guard: targets.default,
             monitors,
             button: None,
             keys: vec![],
         };
         for (i, step) in steps.iter().enumerate() {
-            if let Err(err) = input.step(step) {
+            input.guard = targets.at(i);
+            if let Err(err) = input.step(step, targets.auto_activate) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {err}", i + 1);
@@ -61,7 +61,7 @@ impl Desktop<'_> {
             }
         }
         if !sequence && matches!(steps[0], Step::Type { .. } | Step::Key { .. }) {
-            return Ok(json!({"sent":true}));
+            return Ok(json!({"sent":true,"typeMethod":"keyboard"}));
         }
         let (x, y) = self.cursor()?;
         Ok(json!({"cursor":{"x":x,"y":y}, "completed":steps.len()}))
@@ -110,6 +110,10 @@ impl Input<'_> {
     }
 
     fn target(&self, x: i16, y: i16) -> Result<()> {
+        ensure!(
+            self.desktop.cursor()? == (x, y),
+            "System pointer could not reach target"
+        );
         let Some(guard) = self.guard else {
             return Ok(());
         };
@@ -160,12 +164,17 @@ impl Input<'_> {
         Ok((x, y))
     }
 
-    fn step(&mut self, step: &Step) -> Result<()> {
+    fn step(&mut self, step: &Step, auto_activate: bool) -> Result<()> {
         self.desktop.live()?;
         let p = match step {
             Step::Wait { ms } => return self.wait(*ms),
             Step::Mouseup { .. } => return self.release(),
-            Step::Key { .. } | Step::Type { .. } => return self.keyboard(step),
+            Step::Key { .. } | Step::Type { .. } => {
+                if let Some(w) = self.guard {
+                    self.desktop.prepare_keyboard(w, auto_activate)?;
+                }
+                return self.keyboard(step);
+            }
             Step::Move(p) | Step::Scroll(p) | Step::Click(p) | Step::Mousedown(p) => p,
         };
         let (x, y) = self.approach(p)?;

@@ -74,6 +74,46 @@ fn filters_values_and_password_labels_before_walking_text_or_shadow_roots() -> R
 }
 
 #[test]
+fn browser_refs_are_bound_to_document_tab_and_safe_light_dom() -> Result<()> {
+    let node = json!({"nodeId":2,"nodeType":1,"backendNodeId":103,"nodeName":"INPUT","localName":"input","attributes":["id","entry"]});
+    let mut password = node.clone();
+    password["attributes"] = json!(["aria-label", "secret", "type", "password"]);
+    let mut disabled = node.clone();
+    disabled["attributes"] = json!(["disabled", ""]);
+    let mut shadow = node.clone();
+    shadow["nodeName"] = "DIV".into();
+    shadow["localName"] = "div".into();
+    shadow["shadowRoots"] = json!([node]);
+    let raw = to_raw_value(
+        &json!({"root":{"nodeId":1,"nodeType":9,"nodeName":"#document","backendNodeId":102,"children":[node,password,disabled,shadow]}}),
+    )?;
+    let doc = dom::document(&raw)?;
+    let focus = to_raw_value(&json!({"nodeId":2}))?;
+    let (tree, _) = doc.snapshot(&focus, "tab-a", None)?;
+    let reference = tree["nodes"][1]["element"].as_str().unwrap();
+    assert_eq!(reference.len(), 28);
+    assert_eq!(tree["nodes"][1]["operations"], json!(["focus", "type"]));
+    assert_eq!(tree.to_string().matches("dom:").count(), 1);
+    assert!(!tree.to_string().contains("secret"));
+    assert!(doc.snapshot(&focus, "tab-b", Some(reference))?.1.is_none());
+    assert!(
+        doc.snapshot(&focus, "tab-a", Some(reference))?
+            .1
+            .is_some_and(|el| el.focused && el.editable)
+    );
+    let changed = to_raw_value(&serde_json::from_str::<Value>(
+        &raw.get().replace("102", "987"),
+    )?)?;
+    assert!(
+        dom::document(&changed)?
+            .snapshot(&focus, "tab-a", Some(reference))?
+            .1
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn truncation_limits_depth_and_rows_but_not_shallow_siblings() -> Result<()> {
     let prefix = r#"{"nodeType":1,"nodeName":"div","nodeId":1,"children":["#;
     let leaf = r#"{"nodeType":1,"nodeName":"button","nodeId":7}"#;

@@ -1,7 +1,6 @@
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
 
 mod browser;
-#[cfg(any(windows, test))]
 mod controls;
 mod hud;
 mod plan;

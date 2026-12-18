@@ -1,8 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { geometry, isRect, type Desktop } from "./coordinates.ts";
-import { chord, typing } from "./keyboard.ts";
+import { geometry, isRect, type Desktop, type DesktopWindow } from "./coordinates.ts";
+import { chord, literal, textChunks } from "./keyboard.ts";
 import { planSequence, pointerCommand, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
 import { checkComparison, eventResult, frame, inputWait, verified, waitUntil, type Result } from "./observe.ts";
@@ -41,7 +41,7 @@ const keyboard = {
 const step = Type.Object({
   action: choices(["drag", "mousedown", "move", "mouseup", "click", "doubleclick", "scroll", "wait", "key", "type"],
     "drag requires x,y,toX,toY. move requires x,y. mousedown, click, doubleclick and scroll may omit both for the current pointer. Pair each mousedown with mouseup. wait needs ms."),
-  window: Type.Optional(Type.String({ minLength: 1, description: "Pointer steps only. Binds window.* and guards the entire sequence. Use one window ID per sequence." })),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Override the sequence window for a pointer or keyboard step. A held drag keeps its starting window." })),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Override monitor.* for this step, including both ends of a drag." })),
   toX: coord, toY: coord,
   ...pointer, ...keyboard,
@@ -55,20 +55,23 @@ const changeThresholds = {
 const control = Type.Optional(Type.Object({
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
   automationId: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-  role: Type.Optional(Type.String({ pattern: "^ControlType\\.[A-Za-z]+$" })),
+  role: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
   enabled: Type.Optional(Type.Boolean()), selected: Type.Optional(Type.Boolean()),
   toggle: Type.Optional(choices(["On", "Off", "Indeterminate"], "Expected TogglePattern state.")),
-}, { additionalProperties: false, description: "Windows UIA: exact name or automationId and optional role from inspect. For controlState also specify enabled, selected or toggle." }));
+}, { additionalProperties: false, description: "For find, match exact name, automationId, role or state. Windows waits require name or automationId." }));
 export const parameters = Type.Object({
-  action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "tabs", "dom"],
+  action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "tabs", "dom", "window", "clipboard", "find", "control", "browser"],
     "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target."),
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
-  window: Type.Optional(Type.String({ minLength: 1, description: "ID from windows or focus. For typing, require this window to already have focus." })),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Observed window ID. Guards pointer hits, binds window.* and sets the sequence default. Keyboard input may activate this window if permitted." })),
   ...pointer, ...keyboard, width: coord, height: coord, ms: waitMs,
-  element: Type.Optional(Type.String({ pattern: "^uia:[a-f0-9]{24}$", description: "For uia, use the exact element reference from inspect in the same foreground window." })),
-  operation: Type.Optional(choices(["invoke", "toggle", "select"], "For uia only. Choose an operation listed by inspect. No mouse fallback.")),
+  text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
+  method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
+  verifyText: Type.Optional(Type.Boolean({ description: "Require exact target-side verification where supported. Does not return field contents." })),
+  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "Exact reference from inspect or find in this window, or dom in the foreground page." })),
+  operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write"], "control/uia/browser: listed operation only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: read/write.")),
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
     description: "After input or wait, return a PNG. true uses the specified window or monitor; use an object for another area.",
   })),
@@ -99,7 +102,7 @@ export const parameters = Type.Object({
 }, { additionalProperties: false });
 
 export type Args = Static<typeof parameters>;
-export const inputActions = new Set(["move", "click", "doubleclick", "sequence", "scroll", "type", "key", "uia"]);
+export const inputActions = new Set(["move", "click", "doubleclick", "sequence", "scroll", "type", "key", "uia", "control", "window", "browser"]);
 
 function decode(data: Buffer) {
   try {
@@ -110,7 +113,11 @@ function decode(data: Buffer) {
 }
 
 export async function desktop(target: Target, action: "status" | "windows" | "focus", signal: AbortSignal): Promise<Desktop> {
-  const raw = decode(await target.invoke({ action }, signal));
+  return desktopResult(target, action, await target.invoke({ action }, signal));
+}
+
+function desktopResult(target: Target, action: "status" | "windows" | "focus", data: Buffer): Desktop {
+  const raw = decode(data);
   if (!Array.isArray(raw?.monitors) || !raw.monitors.length || !raw.monitors.every(isRect)
     || [raw.capture, raw.mouse, raw.keyboard, raw.focusAvailable, raw.listWindows, raw.uia].some(v => typeof v !== "boolean")
     || (action === "windows" && raw.listWindows && !Array.isArray(raw.windows))) {
@@ -121,6 +128,7 @@ export async function desktop(target: Target, action: "status" | "windows" | "fo
   const { platform, inputMonitoring, ...state } = raw;
   const d: Desktop = { ...state, notes: [] };
   if (platform === "x11" && !d.mouse) d.notes.push("XTEST unavailable");
+  if (d.controls && !["uia", "ax", "atspi"].includes(d.controls)) throw new Error("Invalid control provider");
   if (platform === "darwin") {
     if (!d.capture) d.notes.push("Grant Screen Recording permission");
     if (!d.mouse || !d.focusAvailable) d.notes.push("Grant Accessibility permission");
@@ -143,7 +151,7 @@ function validatePng(png: Buffer, area: { width: number; height: number }) {
 export async function perform(
   target: Target, args: Args, signal: AbortSignal,
   beforeInput?: (desktop: Desktop) => Promise<void>,
-  session: { readonly lease?: string } = {},
+  session: { readonly lease?: string; readonly windowManagement?: boolean } = {},
 ): Promise<Result> {
   const { action } = args;
   if (action === "sequence") {
@@ -151,7 +159,7 @@ export async function perform(
     if (window !== args.window) args = { ...args, window };
   }
   const shot: Args | undefined = args.captureAfter ? {
-    ...(args.captureAfter === true ? { window: args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
+    ...(args.captureAfter === true ? { window: action === "window" ? undefined : args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
   } : undefined;
   if (shot && args.captureAfter !== true) {
     // Only inherit selectors that the crop actually references. An unrelated
@@ -163,14 +171,52 @@ export async function perform(
   }
   if (args.typeDelayMs !== undefined && action !== "type") throw new Error("typeDelayMs requires type");
   if (args.modifiers !== undefined && !["click", "doubleclick", "scroll"].includes(action)) throw new Error("Use modifiers on a click, scroll or drag step");
-  if (action === "uia") {
-    if (!target.windowsEvents || !args.window || !/^\d{1,20}$/.test(args.window)) throw new Error("uia requires a Windows window ID");
-    if (!args.element || !/^uia:[a-f0-9]{24}$/.test(args.element) || !["invoke", "toggle", "select"].includes(args.operation ?? "")) {
+  const only = (...fields: string[]) => {
+    if (Object.keys(args).some(k => k !== "action" && !fields.includes(k))) throw new Error(`Unexpected ${action} field`);
+  };
+  if (args.method !== undefined && action !== "type") throw new Error("method requires standalone type");
+  if (args.verifyText !== undefined && action !== "type" && !(action === "browser" && args.operation === "type")) throw new Error("verifyText requires type");
+  if (args.tab !== undefined && !["dom", "find", "browser", "key", "type", "focus"].includes(action)) throw new Error("Use tab with dom, browser or find");
+  if (action === "clipboard") {
+    only("operation", "text");
+    const { operation, text } = args;
+    if (operation !== "read" && operation !== "write") throw new Error("Use clipboard read or write");
+    if (operation === "write" ? !text || text.length > 16384 || /[\0\uD800-\uDFFF]/u.test(text) : text !== undefined) throw new Error("Use plain text only for clipboard write");
+    const d = await desktop(target, "status", signal);
+    if (operation === "write") await beforeInput?.(d);
+    signal.throwIfAborted();
+    const result = decode(await target.invoke({ action, operation, text, lease: session.lease }, signal));
+    if (operation === "read" && typeof result?.text === "string" && result.text.length <= 16384) return { data: { text: result.text } };
+    if (operation === "write" && result?.written === true) return { data: { written: true, sessionOnly: result.sessionOnly === true } };
+    throw new Error("Clipboard result not confirmed. Check before retrying.");
+  }
+  if (action === "find") {
+    only("window", "tab", "control");
+    const filter = args.control;
+    if (!!args.window === !!args.tab || !filter || !Object.keys(filter).length || Object.values(filter).some(v => v === undefined)) {
+      throw new Error("find requires a control filter and one window or tab");
+    }
+    const result = await perform(target, args.tab ? { action: "dom", tab: args.tab } : { action: "inspect", window: args.window }, signal, undefined, session);
+    const tree = result.data as { elements?: Record<string, unknown>[]; nodes?: Record<string, unknown>[]; truncated?: boolean };
+    const items = (args.tab ? tree.nodes : tree.elements) ?? [];
+    const elements = items.filter(item => Object.entries(filter).every(([key, value]) => item[key] === value));
+    return { data: { elements, truncated: !!tree.truncated } };
+  }
+  const resultFields = ["waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
+  if (action === "window") {
+    const move = args.operation === "move", resize = args.operation === "resize";
+    only("operation", "window", ...resultFields, ...(move ? ["x", "y", "monitor"] : resize ? ["width", "height", "monitor"] : []));
+    if (!args.window || !["activate", "minimize", "maximize", "restore", "move", "resize", "close"].includes(args.operation ?? "")) throw new Error("Specify window ID and operation");
+  } else if (action === "browser") {
+    only("tab", "window", "element", "operation", ...resultFields, ...(args.operation === "type" ? ["text", "verifyText"] : []));
+    if (!args.tab || !args.window || !/^dom:[a-f0-9]{24}$/.test(args.element ?? "") || !["click", "focus", "type"].includes(args.operation ?? "")) throw new Error("Use the foreground browser window, tab and listed DOM operation");
+  } else if (action === "uia" || action === "control") {
+    if (action === "uia" && (!target.windowsEvents || !args.window || !/^\d{1,20}$/.test(args.window))) throw new Error("uia requires a Windows window ID");
+    if (!args.window || !args.element || !/^(uia|ax|atspi):[a-f0-9]{24}$/.test(args.element) || !["invoke", "toggle", "select", "expand", "collapse"].includes(args.operation ?? "")) {
       throw new Error("Use an element and supported operation from inspect");
     }
-    const allowed = ["action", "window", "element", "operation", "waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
-    if (Object.keys(args).some(k => !allowed.includes(k))) throw new Error("Unexpected uia field");
-  } else if (args.element !== undefined || args.operation !== undefined) throw new Error("element and operation require uia");
+    only("window", "element", "operation", ...resultFields);
+  } else if (args.element !== undefined || args.operation !== undefined) throw new Error("element and operation require uia, control or browser");
   const eventWait = args.waitFor === undefined ? undefined : inputWait(args.waitFor, args.window);
   if (eventWait && !inputActions.has(action)) throw new Error("waitFor requires input");
   if (eventWait && !target.windowsEvents) throw new Error("waitFor requires Windows desktop events");
@@ -268,7 +314,7 @@ export async function perform(
     throw new Error("Use mode for movement or a sequence");
   }
   const keyboard = action === "type" || action === "key";
-  if ((args.key !== undefined && action !== "key") || (args.text !== undefined && action !== "type")
+  if ((args.key !== undefined && action !== "key") || (args.text !== undefined && action !== "type" && action !== "browser")
     || (args.focusId !== undefined && !keyboard)) throw new Error("Use text for type, key for a shortcut and focusId only for keyboard input");
   if (action === "wait") {
     if (args.ms === undefined || !Number.isInteger(args.ms) || args.ms < 0 || args.ms > 5000) throw new Error("wait needs ms between 0 and 5000");
@@ -277,49 +323,116 @@ export async function perform(
   }
   if (action === "focus" || keyboard) {
     if (args.tab !== undefined) throw new Error("Keyboard actions use desktop focus. Use dom to inspect a browser tab.");
-    const input = action === "type" ? typing(args.text, args.typeDelayMs).input : action === "key" ? { chord: chord(args.key) } : {};
-    const d = await desktop(target, "focus", signal);
+    const text = action === "type" ? literal(args.text, 16384) : undefined;
+    const method = args.method ?? "auto";
+    if (!["auto", "native", "keyboard", "paste"].includes(method) || ((method === "native" || method === "paste") && args.typeDelayMs)) throw new Error("Invalid type method or incompatible delay");
+    const key = action === "key" ? chord(args.key) : undefined;
+    const requireNative = method === "native" || args.verifyText;
+    if (requireNative && (args.typeDelayMs || method === "keyboard" || method === "paste")) throw new Error("Native insertion or verification is unavailable for this request");
+    const preferNative = method === "auto" && text && text.length > 1024 && !args.typeDelayMs;
+    const planKeys = (value: string) => {
+      const chunks = textChunks(value, args.typeDelayMs);
+      if (chunks.length > 1 && (args.waitFor || args.verifyChange)) throw new Error("Multi-part input cannot combine waitFor or verifyChange; use native or paste instead");
+      return chunks.map(part => ({ action, ...part, ...(method === "keyboard" && { keyboardOnly: true }) }));
+    };
+    const keys = text && method !== "paste" && !requireNative && !preferNative ? planKeys(text) : undefined;
+    // Only explicit keyboard requests may change foreground. Observe the
+    // exact receiver once, then pin all parts to it; never reactivate on drift.
+    let guard: DesktopWindow | undefined;
+    let d: Desktop;
+    if (keyboard && args.window !== undefined) {
+      const list = await desktop(target, "windows", signal);
+      guard = geometry(list, { window: args.window }).win!;
+      if (!list.keyboard || !list.focusAvailable) throw new Error("Keyboard or focus unavailable. " + list.notes.join(" "));
+      if (requireNative && !list.nativeText) throw new Error("Native insertion or verification is unavailable for this request");
+      checkCapture(list);
+      await beforeInput?.(list);
+      signal.throwIfAborted();
+      d = desktopResult(target, "focus", await target.invoke({ action: "prepareKeyboard", guard,
+        lease: session.lease, autoActivate: session.windowManagement === true }, signal));
+    } else {
+      d = await desktop(target, "focus", signal);
+    }
     const f = d.focused;
     if (!d.focusAvailable || !f?.focusId || !f.window?.id || !isRect(f.window)) {
       throw new Error("No keyboard focus detected. " + d.notes.join(" "));
     }
-    if ((args.window !== undefined && args.window !== f.window.id)
+    const owned = d.windowsSessionId && f.window.owner === args.window && f.window.title === "" && f.window.pid
+      && (!guard || f.window.pid === guard.pid);
+    if ((args.window !== undefined && args.window !== f.window.id && !owned)
       || (args.focusId !== undefined && args.focusId !== f.focusId)) throw new Error("Focus changed. Run focus again.");
     if (action === "focus") return { data: f };
     if (!d.keyboard) throw new Error("Keyboard input unavailable. " + d.notes.join(" "));
     if (action === "type" && f.element?.password) throw new Error("Cannot type into a protected field");
-    checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
-    await beforeInput?.(d);
-    signal.throwIfAborted();
-    const result = await sendInput({ action, ...input, focusId: f.focusId });
-    if (result?.sent !== true) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
+    const direct = requireNative || (preferNative && f.nativeInsert === true);
+    if (direct && !d.nativeText) throw new Error("Native insertion or verification is unavailable for this request");
+    const parts = !text ? [{ action, chord: key }] : method === "paste" ? [{ action: "clipboard", operation: "paste", text }]
+      : direct ? [{ action: "insert", text, verifyText: args.verifyText }] : keys ?? planKeys(text);
+    if (!guard) {
+      checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
+      await beforeInput?.(d);
+    }
+    let result;
+    for (const [i, part] of parts.entries()) {
+      signal.throwIfAborted();
+      const command = { ...part, focusId: f.focusId };
+      try {
+        result = i + 1 === parts.length ? await sendInput(command) : decode(await target.invoke({ ...command, lease: session.lease }, signal));
+        if (result?.sent !== true || (args.verifyText && !result.verified)) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
+      } catch (error) {
+        if (!i) throw error;
+        throw new Error(`Part ${i + 1} failed after partial input. Observe before retrying: ${error instanceof Error ? error.message : error}`);
+      }
+    }
     return finish({ sent: true, window: f.window.id, focusId: f.focusId,
-      ...(action === "type" && (result.typeMethod === "replaceSelection" || result.typeMethod === "sendInput") && { typeMethod: result.typeMethod }),
+      ...(parts.length > 1 && { parts: parts.length }), ...(args.verifyText && { verified: true }),
+      ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
       ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result.waitFor);
   }
+  const port = Number(process.env.PI_COMPUTER_CDP_PORT ?? 9222);
+  if (["tabs", "dom", "browser"].includes(action) && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("Invalid PI_COMPUTER_CDP_PORT");
   if (action === "tabs" || action === "dom") {
     if (action === "dom" && !args.tab) throw new Error("Select a tab ID from tabs");
-    const port = Number(process.env.PI_COMPUTER_CDP_PORT ?? 9222);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PI_COMPUTER_CDP_PORT");
     return { data: decode(await target.invoke({ action, tab: args.tab, port }, signal)) };
   }
-  const d = await desktop(target, action === "windows" || args.window !== undefined || shot?.window ? "windows" : "status", signal);
+  const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined);
+  const d = await desktop(target, action === "windows" || hasTargets || shot?.window ? "windows" : "status", signal);
   d.systemCursor = d.cursor;
-  const { screen, win, point, capture } = geometry(d, args);
+  const canRestore = action === "window" && (args.operation === "restore" || args.operation === "activate");
+  const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d, args);
   if (action === "status" || action === "windows") return { data: { ...d, screen } };
   const guard = win ? { guard: win } : {};
   if (action === "inspect") {
-    if (!d.uia) throw new Error("UI Automation requires an interactive Windows desktop");
+    if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
     if (!win) throw new Error("Select a visible window ID from windows");
     return { data: decode(await target.invoke({ action, ...guard, lease: session.lease }, signal)) };
   }
-  if (action === "uia") {
-    if (!win || !d.uia || !d.uiaActions) throw new Error("UI Automation input unavailable. Inspect a visible window first.");
+  if (action === "window" || action === "browser") {
+    if (!win) throw new Error("Select a window first");
+    const { operation, tab, element } = args;
+    let fields = {};
+    if (action === "browser") fields = { port, tab, element, ...(operation === "type" && { text: literal(args.text, 16384), verifyText: args.verifyText }) };
+    if (operation === "move") fields = point();
+    if (operation === "resize") {
+      const width = dimension(args.width, "width"), height = dimension(args.height, "height");
+      if (width < 1 || height < 1 || width > 32767 || height > 32767) throw new Error("Invalid window size");
+      fields = { width, height };
+    }
+    checkCapture(d);
+    await beforeInput?.(d);
+    signal.throwIfAborted();
+    const result = await sendInput({ action, ...guard, operation, ...fields });
+    if (result?.sent !== true || (args.verifyText && result.verified !== true)) throw new Error("Operation not confirmed. Observe before retrying.");
+    return finish({ sent: true, window: win.id, operation, ...(args.verifyText && { verified: true }) }, result.waitFor);
+  }
+  if (action === "uia" || action === "control") {
+    if (!win || !(d.uia && d.uiaActions || d.controls && d.controls !== "uia")) throw new Error("UI Automation input unavailable. Inspect a visible window first.");
+    if (!args.element?.startsWith(`${d.controls ?? "uia"}:`)) throw new Error("Wrong element provider. Inspect again.");
     checkCapture(d);
     await beforeInput?.(d);
     signal.throwIfAborted();
     const { element, operation } = args;
-    const result = await sendInput({ action, ...guard, element, operation });
+    const result = await sendInput({ action: "uia", ...guard, element, operation });
     if (result?.sent !== true) throw new Error("UIA operation not confirmed. Inspect before retrying.");
     return finish({ sent: true, window: win.id, element, operation }, result.waitFor);
   }
@@ -337,7 +450,9 @@ export async function perform(
   const steps = plan?.steps;
   if (!steps && !d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));
   const start = steps ? undefined : point();
-  const command = steps ? { action, steps } : pointerCommand(args, d.cursor, start, !!beforeInput);
+  const command = plan ? { action, steps, stepGuards: plan.stepGuards,
+    autoActivate: !!hasTargets && session.windowManagement === true && plan.steps.some(s => s.action === "key" || s.action === "type") }
+    : pointerCommand(args, d.cursor, start, !!beforeInput);
   await beforeInput?.(d);
   signal.throwIfAborted();
   const result = await sendInput({ ...command, ...guard, monitors }).catch(error => {

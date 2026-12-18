@@ -1,4 +1,4 @@
-use crate::protocol::{Chord, Motion, Rect, Step};
+use crate::protocol::{Action, Chord, Motion, Rect, Request, Step, Window};
 use anyhow::{Result, bail, ensure};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,122 @@ impl Motion {
         }
         frame(at(self.end_us), None)
     }
+}
+
+// The host resolves every override against the same desktop snapshot. Null
+// entries inherit the batch guard, never the previous step's window.
+#[derive(Default)]
+pub struct Targets<'a> {
+    pub default: Option<&'a Window>,
+    overrides: Option<&'a [Option<Window>]>,
+    pub auto_activate: bool,
+}
+impl<'a> Targets<'a> {
+    pub fn fixed(default: Option<&'a Window>) -> Self {
+        Self {
+            default,
+            ..Self::default()
+        }
+    }
+    pub fn at(&self, i: usize) -> Option<&'a Window> {
+        self.overrides.and_then(|v| v[i].as_ref()).or(self.default)
+    }
+}
+impl Request {
+    pub fn input_steps(&self) -> Result<(&[Step], bool)> {
+        match &self.action {
+            Action::Input(step) => Ok((std::slice::from_ref(step), false)),
+            Action::Sequence { steps, .. } => Ok((steps, true)),
+            _ => bail!("Not an input request"),
+        }
+    }
+    pub fn targets(&self, check: impl Fn(&Window) -> Result<()>) -> Result<Targets<'_>> {
+        let mut targets = Targets::fixed(self.guard.as_ref());
+        if let Some(w) = targets.default {
+            check(w)?;
+        }
+        if let Action::Sequence {
+            steps,
+            step_guards,
+            auto_activate,
+        } = &self.action
+        {
+            targets.auto_activate = *auto_activate;
+            targets.overrides = step_guards.as_deref();
+            ensure!(
+                steps.len() <= 384 && step_guards.as_ref().is_none_or(|v| v.len() == steps.len()),
+                "Invalid step guards"
+            );
+            let mut seen = std::collections::HashMap::new();
+            if let Some(w) = targets.default {
+                seen.insert(&w.id, w);
+            }
+            let mut held = None;
+            for (i, step) in steps.iter().enumerate() {
+                let guard = targets.at(i);
+                if matches!(step, Step::Wait { .. }) {
+                    ensure!(
+                        step_guards.as_ref().is_none_or(|v| v[i].is_none()),
+                        "Unexpected wait guard"
+                    );
+                    continue;
+                }
+                ensure!(
+                    step_guards.is_none() || guard.is_some(),
+                    "Missing step guard"
+                );
+                if let Some(w) = guard {
+                    if let Some(previous) = seen.insert(&w.id, w) {
+                        ensure!(previous == w, "Conflicting window snapshots");
+                    } else if let Err(e) = check(w) {
+                        bail!("Step {}: {e}", i + 1);
+                    }
+                }
+                ensure!(
+                    held.is_none_or(|w| guard == Some(w)),
+                    "Cannot switch windows during a drag"
+                );
+                match step {
+                    Step::Mousedown(_) => held = guard,
+                    Step::Mouseup { .. } => held = None,
+                    Step::Key { .. } | Step::Type { .. } => ensure!(
+                        !*auto_activate || guard.is_some(),
+                        "Activation requires a keyboard target"
+                    ),
+                    _ => (),
+                }
+            }
+        }
+        Ok(targets)
+    }
+}
+
+// Ask the OS at most once. Wait only on observations, never repeat a key or
+// redirect it to whatever window happened to receive focus instead.
+pub fn prepare_keyboard(
+    allowed: bool,
+    mut ready: impl FnMut() -> Result<bool>,
+    activate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if ready()? {
+        return Ok(());
+    }
+    ensure!(
+        allowed,
+        "Focus changed. Window activation is disabled for this session."
+    );
+    activate()?;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut previous = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        let current = ready()?;
+        if current && previous {
+            return Ok(());
+        }
+        previous = current;
+    }
+    bail!("Cannot confirm keyboard target after activation. Observe again.")
 }
 
 // Validate the complete plan before the first press. Each drag can expand to
@@ -135,6 +251,73 @@ pub fn validate(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn keyboard_activation_is_opt_in_and_only_observations_repeat() {
+        assert!(prepare_keyboard(false, || Ok(false), || panic!()).is_err());
+        prepare_keyboard(true, || Ok(true), || panic!()).unwrap();
+        let mut samples = [false, true, false, true, true].into_iter();
+        let mut activations = 0;
+        prepare_keyboard(
+            true,
+            || Ok(samples.next().unwrap()),
+            || {
+                activations += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(activations, 1);
+        assert_eq!(samples.len(), 0);
+        let mut ready = [Ok(false), Err(anyhow::anyhow!("revoked"))].into_iter();
+        assert!(prepare_keyboard(true, || ready.next().unwrap(), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn targets_validate_all_snapshots_and_keep_drags_on_the_press_window() {
+        let a = json!({"id":"1","title":"Frame","x":0,"y":0,"width":500,"height":400});
+        let b = json!({"id":"2","title":"","x":50,"y":120,"width":120,"height":20});
+        let mut batch = json!({"action":"sequence","guard":a,"autoActivate":true,"steps":[
+            {"action":"mousedown","button":"left","count":1}, {"action":"wait","ms":10},
+            {"action":"move","button":"left","count":1,"x":45,"y":80}, {"action":"mouseup","button":"left"},
+            {"action":"type","text":"example"}], "stepGuards":[b,null,b,b,null]});
+        let parse =
+            |batch: &serde_json::Value| serde_json::from_value::<Request>(batch.clone()).unwrap();
+        let req = parse(&batch);
+        let targets = req.targets(|_| Ok(())).unwrap();
+        assert!(targets.auto_activate);
+        assert_eq!(targets.at(0).unwrap().id, "2");
+        assert_eq!(targets.at(4).unwrap().id, "1");
+        assert!(
+            req.targets(|w| {
+                ensure!(w.id != "2", "stale");
+                Ok(())
+            })
+            .is_err()
+        );
+        for guards in [
+            json!([b]),
+            json!([b, null, null, b, null]),
+            json!([b, null, b, a, null]),
+            json!([b, b, b, b, null]),
+        ] {
+            batch["stepGuards"] = guards;
+            assert!(parse(&batch).targets(|_| Ok(())).is_err());
+        }
+        batch["stepGuards"] = json!([b, null, b, b, null]);
+        batch["guard"] = serde_json::Value::Null;
+        assert!(parse(&batch).targets(|_| Ok(())).is_err());
+        batch["stepGuards"][4] = b;
+        batch["stepGuards"][4]["width"] = 20.into();
+        assert!(parse(&batch).targets(|_| Ok(())).is_err());
+        let p = parse(&json!({"action":"prepareKeyboard","guard":a}));
+        assert!(matches!(
+            p.action,
+            Action::PrepareKeyboard {
+                auto_activate: false
+            }
+        ));
+    }
 
     #[test]
     fn apply_host_offsets_from_live_pointer_without_crossing_monitor_gaps() {

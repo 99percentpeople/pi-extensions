@@ -1,6 +1,8 @@
-//! AX is queried only for focus identity and protection. Never request AXValue,
+//! AX focus, windows and controls. Never request editable AXValue,
 //! selected text, a password field's title or an unknown field's label.
-use super::{Window, rect, windows};
+mod tree;
+mod window;
+use super::{Desktop, Window, rect, windows};
 use crate::{protocol::Rect, quartz::Element};
 use anyhow::{Context, Result, ensure};
 use objc2_core_foundation::{
@@ -11,10 +13,16 @@ use std::{
     ffi::c_void,
     ptr::{NonNull, null_mut},
 };
+pub(super) use tree::controls;
+pub(super) use window::{manage, minimized};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> *mut CFType;
+    fn AXUIElementPerformAction(element: &CFType, action: &CFString) -> i32;
+    fn AXUIElementSetAttributeValue(element: &CFType, key: &CFString, value: &CFType) -> i32;
+    fn AXValueCreate(kind: u32, data: *const c_void) -> *mut CFType;
     fn AXUIElementCreateSystemWide() -> *mut CFType;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: &CFType, pid: *mut i32) -> i32;
@@ -26,18 +34,84 @@ unsafe extern "C" {
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: &CFType, kind: u32, data: *mut c_void) -> bool;
 }
+fn array(el: &CFType, key: &str) -> Result<Vec<CFRetained<CFType>>> {
+    let Some(value) = attribute(el, key)? else {
+        return Ok(vec![]);
+    };
+    value
+        .downcast_ref::<objc2_core_foundation::CFArray>()
+        .context("Invalid AX children")?;
+    // AXChildren/AXWindows are arrays of Core Foundation objects. Verify
+    // each CF type before passing it to an AXUIElement function.
+    let list: CFRetained<objc2_core_foundation::CFArray<CFType>> =
+        unsafe { CFRetained::cast_unchecked(value) };
+    list.iter()
+        .take(201)
+        .map(|v| {
+            ensure!(
+                CFGetTypeID(Some(&v)) == unsafe { AXUIElementGetTypeID() },
+                "Invalid AX child"
+            );
+            Ok(v)
+        })
+        .collect()
+}
+fn flag(el: &CFType, key: &str) -> Option<bool> {
+    attribute(el, key)
+        .ok()??
+        .downcast_ref::<CFBoolean>()
+        .map(|v| v.as_bool())
+}
+fn perform(el: &CFType, name: &str) -> Result<()> {
+    ensure!(
+        unsafe { AXUIElementPerformAction(el, &CFString::from_str(name)) } == 0,
+        "AX action not confirmed. Observe before retrying."
+    );
+    Ok(())
+}
+fn set(el: &CFType, key: &str, value: &CFType) -> Result<()> {
+    ensure!(
+        unsafe { AXUIElementSetAttributeValue(el, &CFString::from_str(key), value) } == 0,
+        "AX change not confirmed. Observe before retrying."
+    );
+    Ok(())
+}
+fn boolean(value: bool) -> Result<&'static CFBoolean> {
+    use objc2_core_foundation::{kCFBooleanFalse, kCFBooleanTrue};
+    unsafe {
+        if value {
+            kCFBooleanTrue
+        } else {
+            kCFBooleanFalse
+        }
+    }
+    .context("Missing AX boolean")
+}
 pub fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
+#[derive(Debug)]
+struct Unsupported;
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unsupported Accessibility attribute")
+    }
+}
+impl std::error::Error for Unsupported {}
 fn attribute(element: &CFType, key: &str) -> Result<Option<CFRetained<CFType>>> {
     let mut ptr = null_mut();
     // Only checked AXUIElement references enter this function. A successful
     // Copy transfers one owned reference. NoValue is not an AX/IPC failure.
     let code =
         unsafe { AXUIElementCopyAttributeValue(element, &CFString::from_str(key), &mut ptr) };
-    if code == -25212 {
+    // Leaf elements may legitimately lack AXChildren. Distinguish a
+    // documented unsupported attribute from provider/IPC failure.
+    if code == -25212 || (code == -25205 && key == "AXChildren") {
         return Ok(None);
-    } // kAXErrorNoValue
+    }
+    if code == -25205 {
+        return Err(Unsupported.into());
+    }
     ensure!(code == 0, "Cannot determine Accessibility attribute");
     let ptr = NonNull::new(ptr).context("Missing Accessibility attribute")?;
     Ok(Some(unsafe { CFRetained::from_raw(ptr) }))
@@ -98,6 +172,13 @@ impl Focus {
     pub fn can_type(&self) -> bool {
         self.element.as_ref().is_some_and(Element::can_type)
     }
+    pub fn native_insert(&self) -> bool {
+        self.can_type()
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|el| tree::settable(el, "AXSelectedText"))
+    }
     pub fn same(&self, other: &Self) -> bool {
         self.focus_id == other.focus_id
             && match (&self.target, &other.target) {
@@ -106,6 +187,26 @@ impl Focus {
                 _ => false,
             }
     }
+}
+pub(super) fn insert(d: &Desktop, text: &str, id: &str) -> Result<()> {
+    crate::protocol::check_text(text, false)?;
+    let initial = read()?;
+    ensure!(
+        initial.can_type() && initial.focus_id == id,
+        "Focus changed or protected field"
+    );
+    let el = initial.target.as_ref().context("No AX target")?;
+    ensure!(
+        tree::settable(el, "AXSelectedText"),
+        "Direct AX insertion unavailable"
+    );
+    let current = read()?;
+    ensure!(
+        current.can_type() && initial.same(&current),
+        "Focus changed or protected field"
+    );
+    d.live()?;
+    set(el, "AXSelectedText", &CFString::from_str(text))
 }
 pub fn read() -> Result<Focus> {
     ensure!(trusted(), "Accessibility permission required");

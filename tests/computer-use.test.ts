@@ -7,11 +7,13 @@ import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
 import { test } from "node:test";
 import { PNG } from "pngjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { initTheme, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getKeybindings } from "@earendil-works/pi-tui";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
 import { unixCache } from "../extensions/computer-use/binary.ts";
@@ -21,7 +23,8 @@ import { windowsArchitecture, windowsCache } from "../extensions/computer-use/wi
 import { perform, type Args } from "../extensions/computer-use/computer.ts";
 import { approach, coordinate, geometry, travel, type Desktop, type Focus } from "../extensions/computer-use/coordinates.ts";
 import { chord, literal } from "../extensions/computer-use/keyboard.ts";
-import { createTarget, resolveTarget } from "../extensions/computer-use/transport.ts";
+import { authorize, featureDefaults, withGrants } from "../extensions/computer-use/features.ts";
+import { createTarget, resolveTarget, type Target } from "../extensions/computer-use/transport.ts";
 import { RemoteProcessRunner } from "../extensions/ssh-remote/src/transport/client.ts";
 import { registerWorkspaceExec, SSH_EXEC_REQUEST } from "../extensions/ssh-remote/src/workspace/exec.ts";
 
@@ -106,6 +109,222 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
   assert.equal(uploads, 1);
 });
 
+test("live isolated X11: GTK window, AT-SPI, native edits and session clipboard", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 35_000,
+}, async t => {
+  const title = "Pi accessibility fixture";
+  const app = spawn(process.env.PI_TEST_GTK_PYTHON || "python3", ["-c", `
+import gi
+import sys
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk
+w = Gtk.Window(title=sys.argv[1]); w.set_default_size(360, 240)
+w.connect('destroy', Gtk.main_quit)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); w.add(box)
+entry = Gtk.Entry(); entry.get_accessible().set_name('Editor'); box.add(entry)
+secret = Gtk.Entry(); secret.set_visibility(False); secret.get_accessible().set_name('omitted-label'); box.add(secret)
+toggle = Gtk.CheckButton(label='Preview'); box.add(toggle)
+button = Gtk.Button(label='Switch'); button.connect('clicked', lambda _: secret.grab_focus()); box.add(button)
+w.show_all(); entry.grab_focus(); Gtk.main()
+`, title], { stdio: ["ignore", "ignore", "inherit"] });
+  const target = createTarget(undefined, true);
+  t.after(async () => { app.kill(); await target.close?.(); });
+  const run = async (args: Args) => (await perform(target, args, t.signal)).data as any;
+  const observe = async (sample: () => Promise<any>) => {
+    for (let i = 0; i < 45; ++i) {
+      const result = await sample();
+      if (result) return result;
+      await delay(70);
+    }
+    assert.fail("GTK observation timed out");
+  };
+  const windowState = async () => await run({ action: "windows" }) as Desktop;
+  const visible = async () => (await windowState()).windows?.find(w => w.title === title);
+  const window = (await observe(visible)).id as string;
+  // Openbox can initially focus the client before GTK focuses its X child.
+  // Require two stable observations; never repeat an edit.
+  let lastFocus: string | undefined;
+  const focus = await observe(async () => {
+    const state = await run({ action: "focus" }).catch(() => undefined);
+    const stable = state?.focusId === lastFocus;
+    lastFocus = state?.focusId;
+    return stable && state?.window.id === window && state.nativeInsert && state;
+  });
+  assert.match(focus.focusId, /:atspi:/);
+  const inspect = await run({ action: "inspect", window });
+  assert.equal(inspect.truncated, false);
+  assert.doesNotMatch(JSON.stringify(inspect), /omitted-label/);
+  const find = async (name: string) => (await run({ action: "find", window, control: { name } })).elements[0];
+  const long = "中文😀abc".repeat(350);
+  const inserted = await run({ action: "type", window, text: long, focusId: focus.focusId, verifyText: true });
+  assert.equal(inserted.verified, true);
+  assert.equal(inserted.typeMethod, "insertText");
+  assert.ok(!JSON.stringify(inserted).includes("中文"));
+  const automatic = await run({ action: "type", window, text: long, focusId: focus.focusId });
+  assert.equal(automatic.typeMethod, "insertText");
+  assert.equal(automatic.parts, undefined);
+  const paste = { action: "type", window, method: "paste", text: "paste test" } as const;
+  assert.equal((await run(paste)).typeMethod, "paste");
+  assert.ok((await run({ action: "clipboard", operation: "write", text: "session clipboard 😀" })).sessionOnly);
+  await assert.rejects(run(paste), /empty clipboard/);
+  assert.equal((await run({ action: "clipboard", operation: "read" })).text, "session clipboard 😀");
+  const box = await find("Preview");
+  assert.deepEqual(box.operations, ["toggle"]);
+  const toggle = { action: "control", operation: "toggle", element: box.element, window } as const;
+  await run(toggle);
+  await observe(async () => (await find("Preview")).toggle === "On");
+  await assert.rejects(run(toggle), /Stale|changed/);
+  await run({ action: "control", operation: "invoke", element: (await find("Switch")).element, window });
+  await observe(async () => (await run({ action: "focus" })).focusId !== focus.focusId);
+  await assert.rejects(run({ action: "type", text: "rejected", method: "native" }), /non-password|protected/);
+  await assert.rejects(run({ action: "type", text: "rejected", method: "keyboard" }), /non-password|protected/);
+  const manage = async (operation: Args["operation"], args = {}) => run({ action: "window", window, operation, ...args });
+  await manage("resize", { width: 640, height: 512 });
+  await observe(async () => (await visible())?.width === 640);
+  await manage("move", { x: 90, y: 125 });
+  await observe(async () => (await visible())?.x === 90);
+  await manage("maximize");
+  await observe(async () => ((await visible())?.width ?? 0) > 640);
+  await manage("restore");
+  await observe(async () => (await visible())?.width === 640);
+  await manage("minimize");
+  await observe(async () => (await windowState()).minimized?.some(w => w.id === window));
+  await manage("restore");
+  await observe(visible);
+  await manage("activate");
+  await manage("close");
+  await observe(async () => app.exitCode === 0);
+  await target.close?.();
+  await assert.rejects(perform(createTarget(), { action: "clipboard", operation: "read" }, t.signal), /empty/);
+});
+
+test("live isolated X11: route input across overlapping GTK windows without guessing or replaying", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 25_000,
+}, async t => {
+  const title = "Pi routing " + randomBytes(8).toString("hex");
+  const app = spawn(process.env.PI_TEST_GTK_PYTHON || "python3", ["-c", `
+import gi, sys
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk
+def fixture(suffix, expected):
+    w = Gtk.Window(title=sys.argv[1]+suffix); w.set_default_size(320, 190); w.move(185, 185)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); w.add(box)
+    entry = Gtk.Entry(); box.add(entry)
+    box.add(Gtk.CheckButton(label='Check'))
+    label = Gtk.Label(label='Empty'); box.add(label)
+    entry.connect('changed', lambda e: label.set_text('Matched' if e.get_text()==expected else 'Other'))
+    w.show_all(); entry.grab_focus()
+    return w
+windows = [fixture(' main', 'ac'), fixture(' panel', 'b')]
+Gtk.main()
+`, title], { stdio: ["ignore", "ignore", "inherit"] });
+  const target = createTarget(undefined, true);
+  t.after(async () => { app.kill(); await target.close?.(); });
+  const run = async (args: Args, windowManagement = true) =>
+    (await perform(target, args, t.signal, undefined, { windowManagement })).data as any;
+  const observe = async (sample: () => Promise<any>) => {
+    for (let i = 0; i < 40; i++) {
+      const result = await sample();
+      if (result) return result;
+      await delay(60);
+    }
+    assert.fail("Window routing observation timed out");
+  };
+  const visible = async (suffix: string) => ((await run({ action: "windows" })) as Desktop).windows?.find(w => w.title === title + suffix);
+  const main = await observe(() => visible(" main"));
+  const panel = await observe(() => visible(" panel"));
+  await run({ action: "window", operation: "move", window: panel.id, x: main.x, y: main.y });
+  await observe(async () => (await visible(" panel"))?.x === main.x && (await visible(" panel"))?.y === main.y);
+  await run({ action: "window", operation: "activate", window: panel.id });
+  const focus = () => run({ action: "focus" });
+  await observe(async () => (await focus().catch(() => undefined))?.window.id === panel.id && (await focus()).nativeInsert);
+  const find = async (window: string, name: string) => (await run({ action: "find", window, control: { name } })).elements[0];
+  const box = await find(main.id, "Check");
+  assert.equal(box.toggle, "Off");
+  await run({ action: "control", window: main.id, operation: "toggle", element: box.element });
+  await observe(async () => (await find(main.id, "Check")).toggle === "On");
+  assert.equal((await focus()).window.id, panel.id);
+  await assert.rejects(run({ action: "click", window: main.id, x: "window.centerX", y: "window.centerY", mode: "instant" }), /covered/);
+  const first = { action: "type", window: main.id, text: "a", verifyText: true } as const;
+  await assert.rejects(run(first, false), /activation is disabled/);
+  assert.equal((await focus()).window.id, panel.id);
+  assert.equal((await run(first)).verified, true);
+  const pinned = (await focus()).focusId;
+  await assert.rejects(run({ action: "type", window: panel.id, focusId: pinned, text: "wrong" }), /Focus changed/);
+  const result = await run({ action: "sequence", window: main.id, steps: [
+    { action: "type", window: panel.id, text: "b" }, { action: "wait", ms: 60 },
+    { action: "key", key: "End", focusId: pinned }, { action: "type", text: "c", focusId: pinned },
+  ] });
+  assert.equal(result.completed, 4);
+  assert.equal((await focus()).window.id, main.id);
+  for (const w of [main, panel]) await observe(() => find(w.id, "Matched"));
+});
+
+test("live isolated X11: Chromium input is bound to the foreground page and refuses covered, stale and protected nodes", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 30_000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "computer-cdp-input-"));
+  const original = process.env.PI_COMPUTER_CDP_PORT;
+  const title = "Pi guarded browser input";
+  const page = join(dir, "main.html"), second = join(dir, "second.html");
+  await writeFile(page, `<!doctype html><title>${title}</title>
+    <input type=password id=secret aria-label=secret value=secret>
+    <textarea id=entry aria-label=Editor oninput="document.querySelector('output').innerText='Edited '+this.value.length"></textarea>
+    <button id=activate onclick="this.outerHTML='<p>Clicked once</p>'">Go</button><output></output>
+    <div style="position:relative"><button id=covered>Behind</button><div style="position:absolute;inset:0"></div></div>`);
+  await writeFile(second, `<!doctype html><title>${title}</title><button id=second>Second</button>`);
+  const flags = ["--user-data-dir=" + dir, "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+    "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-port=0", "--window-size=800,700"];
+  const browser = spawn("chromium", [...flags, pathToFileURL(page).href], { stdio: "ignore" });
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => {
+    if (original === undefined) delete process.env.PI_COMPUTER_CDP_PORT;
+    else process.env.PI_COMPUTER_CDP_PORT = original;
+    await hud.close();
+    await target.close?.();
+    if (browser.exitCode === null && browser.signalCode === null) {
+      const closed = once(browser, "exit"); browser.kill(); await closed;
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const run = async (args: Args) => (await perform(target, args, t.signal, d => hud.show(target, d, t.signal), hud)).data as any;
+  const until = async (sample: () => Promise<any>) => {
+    for (let i = 0; i < 80; i++) {
+      const value = await sample();
+      if (value) return value;
+      await delay(100);
+    }
+    assert.fail("Browser fixture did not become ready");
+  };
+  process.env.PI_COMPUTER_CDP_PORT = await until(async () => (await readFile(join(dir, "DevToolsActivePort"), "utf8").catch(() => "")).split("\n")[0]);
+  const window = await until(async () => (await run({ action: "windows" })).windows.find((w: any) => w.title.includes(title))?.id);
+  const tab = await until(async () => (await run({ action: "tabs" })).tabs.find((p: any) => p.title === title)?.id);
+  const find = async (id: string) => (await run({ action: "find", tab, control: { automationId: id } })).elements[0]?.element;
+  const editor = await until(() => find("entry"));
+  assert.match(editor, /^dom:[a-f0-9]{24}$/);
+  assert.doesNotMatch(JSON.stringify(await run({ action: "dom", tab })), /secret/);
+  const action = { action: "browser", window, tab, element: editor } as const;
+  await assert.rejects(run({ ...action, operation: "type", text: "no" }), /Focus the inspected field/);
+  await assert.rejects(run({ ...action, operation: "click", element: await find("covered") }), /not confirmed/);
+  await run({ ...action, operation: "focus" });
+  const text = "中文😀\n' + alert(1) + '";
+  const typed = await run({ ...action, operation: "type", text, verifyText: true });
+  assert.equal(typed.verified, true);
+  assert.ok(!JSON.stringify(typed).includes("alert"));
+  const observed = JSON.stringify(await run({ action: "dom", tab }));
+  assert.match(observed, new RegExp(`Edited ${text.length}`));
+  assert.doesNotMatch(observed, /alert|secret/);
+  const click = { ...action, operation: "click", element: await find("activate") } as const;
+  assert.equal((await run({ action: "find", tab, control: { name: "Go" } })).elements[0].element, click.element);
+  await run(click);
+  assert.match(JSON.stringify(await run({ action: "dom", tab })), /Clicked once/);
+  await assert.rejects(run(click), /changed or protected/);
+  execFileSync("chromium", [...flags, pathToFileURL(second).href], { stdio: "ignore", timeout: 4000 });
+  await until(async () => (await run({ action: "tabs" })).tabs.filter((p: any) => p.title === title).length === 2);
+  await assert.rejects(run({ ...action, operation: "focus" }), /not confirmed|foreground/);
+});
+
 test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 45_000,
 }, async t => {
@@ -131,7 +350,7 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
       }
     </script>
     <input type="password" value="omitted-from-dom"><textarea>omitted-from-dom</textarea>`);
-  const browser = spawn("chromium", ["--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+  const browser = spawn("chromium", ["--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
     "--remote-debugging-port=0", "--user-data-dir=" + dir, "--disable-dev-shm-usage", "--disable-gpu",
     "--window-size=800,700", pathToFileURL(page).href], { stdio: "ignore" });
   t.after(async () => {
@@ -343,7 +562,7 @@ function harness(resolve = resolveMock) {
   const bus = new EventEmitter();
   const hooks = new EventEmitter();
   const notices: string[] = [];
-  let tool: any, command: any;
+  let tool: any, command: any, settingsCommand: any;
   const ctx = {
     cwd: "/local/workspace", hasUI: true,
     ui: {
@@ -353,12 +572,15 @@ function harness(resolve = resolveMock) {
   };
   const pi = {
     events: bus, on: hooks.on.bind(hooks),
-    registerCommand(name: string, def: unknown) { if (name === "computer") command = def; },
+    registerCommand(name: string, def: unknown) {
+      if (name === "computer") command = def;
+      if (name === "99settings") settingsCommand = def;
+    },
     registerTool(t: unknown) { tool = t; },
   } as unknown as ExtensionAPI;
   computer(pi, resolve);
   return {
-    bus, hooks, notices, pi, ctx, tool,
+    bus, hooks, notices, pi, ctx, tool, settingsCommand,
     start() { hooks.emit("session_start", {}, ctx); },
     end: () => Promise.all(hooks.listeners("agent_end").map(listener => listener())),
     run: (args: Args, id = "id", cancel?: AbortSignal) => tool.execute(id, args, cancel, undefined, ctx),
@@ -452,9 +674,15 @@ function mockRemote(requests: any[], errors: Record<string, string> = {}) {
           };
           await Promise.race([dismissed.promise, once(options.signal, "abort")]);
           requests.push({ action: options.signal.aborted ? "killed" : "closed" });
-        } else if (action === "focus") {
+        } else if (action === "focus" || action === "prepareKeyboard") {
           const focused = { window: desktop.windows![0], focusId: "fake-1", element: { role: "Edit" } };
           options.onStdout(Buffer.from(JSON.stringify({ ...desktop, focused })));
+        } else if (action === "clipboard") {
+          const result = request.operation === "read" ? { text: "fixture clipboard" } : request.operation === "paste"
+            ? { sent: true, typeMethod: "paste" } : { written: true, text: request.text };
+          options.onStdout(Buffer.from(JSON.stringify(result)));
+        } else if (action === "window" || action === "browser") {
+          options.onStdout(Buffer.from(JSON.stringify({ sent: true })));
         } else if (action === "type" || action === "key") {
           assert.equal(request.focusId, "fake-1");
           options.onStdout(Buffer.from(JSON.stringify({ sent: true })));
@@ -523,6 +751,176 @@ test("tool start and stop share one indicator across observations and input, the
   const queued = h.run({ action: "key", key: "Enter" });
   await Promise.all([h.end(), assert.rejects(queued, /changed/)]);
   assert.equal(actions().at(-1), "closed");
+});
+
+test("disabled features cover nested steps, crops, control waits and browser dependencies", () => {
+  const config = { capture: false, pointer: false, keyboard: false, windowManagement: false, controls: false,
+    browserRead: false, clipboardWrite: "true" };
+  const defaults = featureDefaults(config);
+  const scope = withGrants(defaults, ["+browserInput", "+paste"]);
+  assert.ok(Object.isFrozen(scope) && !defaults.browserInput);
+  config.capture = true;
+  const denied: [Args, string][] = [
+    [{ action: "wait", ms: 10, captureAfter: true }, "capture"],
+    [{ action: "sequence", steps: [{ action: "drag", x: 0, y: 0, toX: 4, toY: 4 }] }, "pointer"],
+    [{ action: "sequence", steps: [{ action: "key", key: "Tab" }] }, "keyboard"],
+    [{ action: "type", method: "paste", text: "test" }, "keyboard"],
+    [{ action: "window", window: "123", operation: "activate" }, "windowManagement"],
+    [{ action: "clipboard", operation: "write", text: "test" }, "clipboardWrite"],
+    [{ action: "find", window: "123", control: { role: "AXButton" } }, "controls"],
+    [{ action: "waitUntil", condition: "controlState" }, "controls"],
+    [{ action: "find", tab: "page", control: { role: "button" } }, "browserRead"],
+    [{ action: "browser", operation: "type" }, "browserRead"],
+  ];
+  for (const [args, feature] of denied) assert.throws(() => authorize(args, scope), new RegExp(feature));
+  const browser = withGrants(scope, ["+browserRead"]);
+  assert.throws(() => authorize({ action: "browser", operation: "click" }, browser), /pointer/);
+  assert.throws(() => authorize({ action: "browser", operation: "type" }, browser), /keyboard/);
+});
+
+test("find and control use exact provider-bound references and never fall back to pointer input", async t => {
+  for (const provider of ["uia", "ax", "atspi"]) {
+    const window = desktop.windows![0].id;
+    const element = provider + ":" + "a".repeat(24);
+    const calls: string[] = [];
+    const target = { ...createTarget(), async invoke(req: any) {
+      calls.push(req.action);
+      if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, controls: provider, uia: provider === "uia", uiaActions: provider === "uia" }));
+      assert.deepEqual(req.guard, desktop.windows![0]);
+      if (req.action === "inspect") return Buffer.from(JSON.stringify({ elements: [
+        { name: "Tasks", role: "Tree", enabled: true, element, operations: ["expand"] }, { name: "tasks", role: "Tree", enabled: true },
+      ] }));
+      assert.equal(req.action, "uia");
+      assert.equal(req.operation, "expand");
+      assert.equal(req.element, element);
+      throw new Error("Stale control");
+    } };
+    const matches = await perform(target, { action: "find", window, control: { name: "Tasks", enabled: true } }, t.signal);
+    assert.deepEqual((matches.data as any).elements.map((e: any) => e.element), [element]);
+    const args = { action: "control", operation: "expand", window, element } as const;
+    await assert.rejects(perform(target, args, t.signal), /Stale control/);
+    await assert.rejects(perform(target, { ...args, element: (provider === "ax" ? "uia:" : "ax:") + "b".repeat(24) }, t.signal), /provider/);
+    assert.deepEqual(calls, ["windows", "inspect", "windows", "uia", "windows"]);
+  }
+});
+
+test("/99settings groups Computer Use permissions and updates defaults without changing an active session", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "computer-permissions-"));
+  const file = join(temp, "99extensions.json");
+  await writeFile(file, JSON.stringify({ "computer-use": { visuals: false } }));
+  const old = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = temp;
+  t.after(async () => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    await rm(temp, { recursive: true, force: true });
+  });
+  initTheme("dark", false);
+  const h = harness();
+  t.after(h.shutdown);
+  const remote = mockRemote([]);
+  registerWorkspaceExec(h.pi, () => remote);
+  await h.command("start +paste");
+  await h.settingsCommand.handler("", { mode: "tui", ui: {
+    custom: async (factory: Parameters<ExtensionCommandContext["ui"]["custom"]>[0]) => {
+      const menu = await factory({ requestRender() {} } as never,
+        { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never, getKeybindings(), () => {});
+      const view = () => stripVTControlCharacters(menu.render(80).join("\n"));
+      assert.match(view(), /Permissions\s+6\/10 On/);
+      assert.doesNotMatch(view(), /Screenshots|Read clipboard|Temporary paste/);
+      menu.handleInput!("permissions");
+      menu.handleInput!("\r");
+      assert.match(view(), /Computer Use Permissions/);
+      assert.match(view(), /Temporary paste\s+Off/);
+      menu.handleInput!("read clipboard");
+      menu.handleInput!("\r");
+      assert.match(view(), /Read clipboard\s+On/);
+      menu.handleInput!("\x1b");
+      assert.match(view(), /Permissions\s+7\/10 On/);
+      menu.handleInput!("\x1b");
+    },
+  } });
+  const saved = JSON.parse(await readFile(file, "utf8"))["computer-use"];
+  assert.equal(saved.visuals, false);
+  assert.deepEqual(saved.features, featureDefaults({ clipboardRead: true }));
+  const read = { action: "clipboard", operation: "read" } as const;
+  await assert.rejects(h.run(read), /clipboardRead is disabled/);
+  await h.run({ action: "stop" });
+  assert.match((await h.run(read)).content[0].text, /fixture clipboard/);
+});
+
+test("session capabilities are user-only, immutable and revoked on stop, target changes and agent end", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const remote = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => remote);
+  h.start();
+  const run = (args: Args) => h.run(validateToolArguments(h.tool, { name: "computer", id: "session", arguments: args }));
+  const read = { action: "clipboard", operation: "read" } as const;
+  const write = { action: "clipboard", operation: "write", text: "not echoed" } as const;
+  const paste = { action: "type", method: "paste", text: "plain text" } as const;
+  const browser = { action: "browser", operation: "click", tab: "abc", window: "123", element: "dom:" + "b".repeat(24) } as const;
+  for (const args of [read, write, paste, browser]) await assert.rejects(run(args), /disabled/);
+  await assert.rejects(h.run({ action: "start", features: { clipboardRead: true } } as Args), /no other arguments/);
+  await assert.rejects(h.command("start +madeUp"), /feature/);
+  await h.command("start +clipboardRead +paste");
+  assert.match((await run(read)).content[0].text, /fixture clipboard/);
+  assert.equal(JSON.parse((await run(paste)).content[0].text).typeMethod, "paste");
+  assert.equal(requests.at(-1).operation, "paste");
+  assert.equal(requests.at(-1).focusId, "fake-1");
+  await assert.rejects(h.command("start +clipboardWrite"), /fixed/);
+  await assert.rejects(run(write), /disabled/);
+  await h.run({ action: "stop" });
+  await assert.rejects(run(read), /disabled/);
+  await h.command("start +clipboardWrite +browserInput");
+  assert.doesNotMatch((await run(write)).content[0].text, /not echoed/);
+  await run(browser);
+  const request = requests.at(-1);
+  assert.equal(request.action, "browser");
+  assert.ok(request.lease && request.guard.id === "123");
+  assert.ok(!("features" in request));
+  await h.end();
+  await assert.rejects(run(browser), /disabled/);
+  await h.command("start +clipboardRead");
+  h.bus.emit("ssh-remote:environment", { action: "exit" });
+  await assert.rejects(run(read), /disabled/);
+  await h.command("view");
+  for (const args of [read, write, paste, browser, { action: "window", window: "123", operation: "close" }, { action: "control" }] as Args[]) {
+    await assert.rejects(run(args), /view-only/);
+  }
+});
+
+test("window operations plan a guarded request and long input stops at the first uncertain part", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const remote = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => remote);
+  const window = desktop.windows![0];
+  const args = { action: "window", window: window.id } as const;
+  await h.run({ ...args, operation: "resize", width: "window.width / 2", height: "window.height" });
+  const resize = requests.at(-1);
+  assert.deepEqual(resize.guard, window);
+  assert.equal(resize.width, window.width / 2);
+  assert.equal(resize.height, window.height);
+  await h.run({ ...args, operation: "move", x: "window.x", y: 120 });
+  assert.equal(requests.at(-1).x, window.x);
+  await assert.rejects(h.run({ ...args, operation: "resize", width: -1, height: 10 }), /size/);
+  await assert.rejects(h.run({ ...args, operation: "close", x: 10 }), /Unexpected/);
+  await assert.rejects(h.run({ ...args, operation: "invoke" }), /operation/);
+  assert.equal(requests.filter(r => r.action === "window").length, 2);
+  const parts: string[] = [];
+  const target = { ...createTarget(), async invoke(req: any) {
+    if (req.action === "focus") return Buffer.from(JSON.stringify({ ...desktop, focused: { focusId: "fixed", window } }));
+    assert.ok(req.keyboardOnly && req.focusId === "fixed");
+    parts.push(req.text);
+    if (parts.length > 1) throw new Error("connection lost");
+    return Buffer.from('{"sent":true}');
+  } };
+  const text = "a".repeat(1023) + "😀" + "z".repeat(3000);
+  await assert.rejects(perform(target, { action: "type", method: "keyboard", text }, t.signal), /Part 2 failed after partial input/);
+  assert.deepEqual(parts, [text.slice(0, 1023), text.slice(1023, 2047)]);
 });
 
 test("an explicit start probes without visuals and a preview cannot lend its lease to a session", async t => {
@@ -641,6 +1039,70 @@ test("sequence accepts window, screen and monitor expressions through the tool s
   assert.equal(requests.at(-1).guard, undefined, "a monitor-only crop must not acquire a window guard");
 });
 
+test("Windows keyboard preparation pins the actual owned receiver and cannot grant itself activation", async t => {
+  const owner = { ...desktop.windows![0], pid: 41 };
+  const panel = { ...owner, id: "456", title: "", owner: owner.id };
+  const focused = { window: panel, focusId: "win:456:456:1.2.3", element: { password: false } };
+  const calls: any[] = [];
+  const target: Target = { label: "fixture", remote: true, windowsEvents: true, async invoke(req: any) {
+    calls.push(req);
+    const view = { ...desktop, windowsSessionId: 3, windows: [owner, panel] };
+    if (req.action === "windows") return Buffer.from(JSON.stringify(view));
+    if (req.action === "focus" || req.action === "prepareKeyboard") return Buffer.from(JSON.stringify({ ...view, focused }));
+    assert.equal(req.action, "type");
+    assert.equal(req.focusId, focused.focusId);
+    assert.equal(req.autoActivate, undefined);
+    return Buffer.from(JSON.stringify({ sent: true }));
+  } };
+  const run = async (args: Args) => (await perform(target, args, t.signal, undefined, { windowManagement: false })).data as any;
+  assert.equal((await run({ action: "focus", window: owner.id })).window.id, panel.id);
+  const input = { action: "type", window: owner.id, text: "x".repeat(1100) } as const;
+  assert.equal((await run(input)).window, panel.id);
+  assert.deepEqual(calls.map(r => r.action), ["focus", "windows", "prepareKeyboard", "type", "type"]);
+  assert.deepEqual(calls[2].guard, owner);
+  assert.equal(calls[2].autoActivate, false);
+  for (const change of [{ pid: 42 }, { title: "Dialog" }, { owner: "789" }]) {
+    focused.window = { ...panel, ...change };
+    await assert.rejects(run(input), /Focus changed/);
+  }
+  focused.window = panel;
+  focused.element.password = true;
+  await assert.rejects(run(input), /protected/);
+  assert.equal(calls.filter(r => r.action === "type").length, 2);
+});
+
+test("one sequence resolves per-step windows, inherits drag guards and refuses ambiguous targets", async t => {
+  const main = desktop.windows![0];
+  const panel = { ...main, id: "456", title: "", x: 200, y: 300 };
+  const calls: any[] = [];
+  const target: Target = { label: "fixture", remote: false, async invoke(req: any) {
+    calls.push(req);
+    if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, windows: [main, panel] }));
+    assert.equal(req.action, "sequence");
+    return Buffer.from(JSON.stringify({ completed: req.steps.length, cursor: { x: 210, y: 310 } }));
+  } };
+  const run = (steps: Args["steps"], window?: string, windowManagement = true) =>
+    perform(target, { action: "sequence", window, steps }, t.signal, undefined, { windowManagement });
+  const drag = { action: "drag", window: "456", x: "window.left + 10", y: "window.top + 10", toX: "window.centerX", toY: 350 } as const;
+  const key = { action: "key", window: "123", key: "Tab" } as const;
+  const type = { action: "type", window: "456", focusId: "panel-field", text: "test" } as const;
+  await run([key, drag, type, { action: "click", x: "window.x + 10", y: 135 }], "123");
+  assert.deepEqual(calls.map(c => c.action), ["windows", "sequence"]);
+  const batch = calls[1];
+  assert.equal(batch.autoActivate, true);
+  assert.deepEqual(batch.guard, main);
+  assert.deepEqual(batch.stepGuards, [null, panel, panel, panel, panel, null]);
+  assert.deepEqual(batch.steps.map((s: any) => s.x), [undefined, 210, 600, undefined, undefined, -390]);
+  assert.equal(batch.steps[4].focusId, "panel-field");
+  await run([key, { action: "wait", ms: 20 }, type], undefined, false);
+  assert.deepEqual(calls.at(-1).stepGuards, [main, null, panel]);
+  assert.equal(calls.at(-1).autoActivate, false);
+  await assert.rejects(run([key, type, { action: "key", key: "Enter" }]), /Step 3: Specify a window/);
+  await assert.rejects(run([{ action: "mousedown", window: "456" }, { action: "move", window: "123", x: 1, y: 1 }, { action: "mouseup" }]), /Step 2: Cannot change/);
+  await assert.rejects(run([key, { ...type, window: "missing" }]), /Step 2: Window not visible/);
+  assert.equal(calls.filter(c => c.action === "sequence").length, 2);
+});
+
 test("sequence rejects unresolved or conflicting expression contexts before the first input", async t => {
   const h = harness();
   t.after(h.shutdown);
@@ -650,7 +1112,7 @@ test("sequence rejects unresolved or conflicting expression contexts before the 
   const move = { action: "move", x: "screen.centerX", y: "screen.centerY" } as const;
   const run = (steps: Args["steps"]) => h.run({ action: "sequence", steps });
   await assert.rejects(run([move, { ...move, x: "window.x + 5" }]), /Step 2: Invalid x\. Set window/);
-  await assert.rejects(run([{ ...move, window: "123" }, { ...move, window: "456" }]), /Step 2: Use one window ID/);
+  await assert.rejects(run([{ ...move, window: "123" }, { ...move, window: "456" }]), /Step 2: Window not visible/);
   await assert.rejects(run([move, { ...move, monitor: "missing" }]), /Step 2: Unknown monitor/);
   await assert.rejects(run([move, { action: "drag", x: 1, y: 2, toX: "screen.width / 0", toY: 2 }]), /Step 2: Invalid x/);
   assert.ok(requests.every(r => ["status", "overlay", "windows"].includes(r.action)));
@@ -738,16 +1200,18 @@ test("one automatic session covers focus, typing, shortcuts and dragging without
   const f = JSON.parse((await h.run({ action: "focus" })).content[0].text);
   assert.equal(f.window.id, type.window);
   assert.equal(f.element.role, "Edit");
-  await assert.rejects(h.run({ ...type, window: "456" }), /Focus changed/);
+  await assert.rejects(h.run({ ...type, window: "456" }), /Window not visible/);
   await assert.rejects(h.run({ ...type, focusId: "stale" }), /Focus changed/);
-  assert.deepEqual(requests.map(r => r.action), ["status", "overlay", "focus", "focus", "focus"]);
+  assert.deepEqual(requests.map(r => r.action), ["status", "overlay", "focus", "windows", "windows", "prepareKeyboard"]);
+  assert.equal(requests.at(-1).autoActivate, true);
+  assert.equal(requests.at(-1).lease, requests[1].lease);
   const result = await h.run({ ...type, focusId: f.focusId });
   assert.equal(JSON.stringify(result).includes(text), false);
   assert.equal(requests.at(-1).text, text);
   assert.equal(requests.at(-1).remote, true);
   await h.run({ action: "key", key: "Ctrl+Shift+Tab" });
   assert.equal(requests.at(-1).chord.x11, "ctrl+shift+Tab");
-  assert.deepEqual(requests.slice(-4).map(r => r.action), ["focus", "type", "focus", "key"]);
+  assert.deepEqual(requests.slice(-4).map(r => r.action), ["prepareKeyboard", "type", "focus", "key"]);
   await h.run({ action: "sequence", steps: [
     { action: "mousedown", x: 200, y: 80, button: "right" }, { action: "wait", ms: 500 },
     { action: "move", x: -800, y: 80 }, { action: "mouseup" },
@@ -2116,9 +2580,14 @@ test("native Windows type preserves mixed text across the PI1 boundary without r
   }
   const paced = await perform(target, { action: "type", text: "paced", typeDelayMs: 25 }, t.signal);
   assert.equal((paced.data as any).typeMethod, "sendInput");
-  await assert.rejects(perform(target, { action: "type", text: samples[3] + samples[4] }, t.signal), /1024/);
+  const long = samples[3] + samples[4];
+  const result = await perform(target, { action: "type", text: long }, t.signal);
+  assert.equal((result.data as any).parts, 2);
+  assert.equal(sent.slice(-2).join(""), long);
+  assert.ok(sent.slice(-2).every(part => part.length <= 1024 && !/[\uD800-\uDFFF]/u.test(part)));
+  await assert.rejects(perform(target, { action: "type", text: "x".repeat(16385) }, t.signal), /16384/);
   await assert.rejects(perform(target, { action: "type", text: "uncertain" }, t.signal), /Insertion uncertain/);
-  assert.deepEqual(sent, [...samples, "paced", "uncertain"]);
+  assert.deepEqual(sent, [...samples, "paced", long.slice(0, 1024), long.slice(1024), "uncertain"]);
 });
 
 for (const control of ["RichTextBox", "TextBox"]) test(`live isolated Windows: type reaches a dedicated ${control} intact, including mixed punctuation and newlines`, {
@@ -2127,7 +2596,7 @@ for (const control of ["RichTextBox", "TextBox"]) test(`live isolated Windows: t
   // Explicit opt-in only. The fixture reports a match index after a quiet
   // interval, never the editor text. Only observe while waiting for a match.
   const title = "Pi typing fixture " + randomBytes(12).toString("hex");
-  const samples = [...windowsTypingSamples(), "ok"];
+  const samples = [...windowsTypingSamples(), "编辑 😀".repeat(400), "ok"];
   const hashes = samples.map((_, i) => createHash("sha256").update("[" + samples.slice(0, i + 1).join("") + "]").digest("hex").toUpperCase());
   const fixture = `
 $ErrorActionPreference = 'Stop'
@@ -2171,7 +2640,9 @@ $form.Add_Shown({ if ($box.Focus()) { $box.Select(1, 7); $form.Text = '${title} 
   assert.equal(focus.element?.password, false);
   for (const [index, text] of samples.entries()) {
     const paced = index === samples.length - 1;
-    const typed = await run({ action: "type", text, window, focusId: focus.focusId, typeDelayMs: paced ? 25 : undefined });
+    const verifyText = text.length > 1024;
+    const typed = await run({ action: "type", text, window, focusId: focus.focusId, verifyText, typeDelayMs: paced ? 25 : undefined });
+    if (verifyText) assert.equal(typed.verified, true);
     assert.equal(typed.typeMethod, paced ? "sendInput" : "replaceSelection");
     const expected = `${title} match ${index}`;
     const result = await run({ action: "waitUntil", condition: "window", title: expected, timeoutMs: 4000 });
@@ -2287,6 +2758,59 @@ $form.Add_ContentRendered({ $form.Title = '${title}' })
     waitFor: { event: "controlGone", control } });
   assert.ok(gone.waitFor.matched && gone.waitFor.control === null);
   assert.deepEqual((await perform(target, { action: "status" }, t.signal)).data.cursor, d.cursor);
+});
+
+test("live isolated Windows: untitled WPF command panel belongs to the frame, not other windows", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_LIVE !== "1", timeout: 35_000,
+}, async t => {
+  // Reproduce a modeless command bar with a windowless UIA Edit inside an
+  // owned HWND. Do not inject mouse or keyboard events on the test desktop.
+  const title = "Pi panel fixture " + randomBytes(12).toString("hex");
+  const fixture = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework
+$app = [Windows.Application]::new()
+$other = [Windows.Window]::new(); $other.Title = 'Sibling ${title}'; $other.ShowActivated = $false
+$other.Width = 160; $other.Height = 110; $other.Show()
+$frame = [Windows.Window]::new(); $frame.Width = 440; $frame.Height = 280
+$frame.WindowStartupLocation = 'CenterScreen'
+$box = [Windows.Controls.CheckBox]::new(); $box.Content = 'Behind'
+$box.VerticalAlignment = 'Center'; $box.HorizontalAlignment = 'Center'; $frame.Content = $box
+$panel = [Windows.Window]::new(); $panel.WindowStyle = 'None'; $panel.ShowInTaskbar = $false
+$panel.Width = 300; $panel.Height = 60; $panel.WindowStartupLocation = 'CenterOwner'
+$entry = [Windows.Controls.TextBox]::new(); $panel.Content = $entry
+$panel.Add_ContentRendered({ [void]$panel.Activate(); [void]$entry.Focus(); $frame.Title = 'Frame ${title}' })
+$frame.Add_ContentRendered({ $panel.Owner = $frame; $panel.Show() })
+[void]$app.Run($frame)`;
+  const app = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
+    Buffer.from(fixture, "utf16le").toString("base64")], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+  const target = createTarget(undefined, true);
+  t.after(async () => { app.kill(); await target.close?.(); });
+  const run = async (args: Args) => (await perform(target, args, t.signal)).data as any;
+  await run({ action: "status" });
+  const opened = await run({ action: "waitUntil", condition: "window", title: "Frame " + title, timeoutMs: 12000 });
+  assert.equal(opened.window?.title, "Frame " + title);
+  const d = await run({ action: "windows" }) as Desktop;
+  const frame = d.windows!.find(w => w.id === opened.window.id)!;
+  const sibling = d.windows!.find(w => w.title === "Sibling " + title)!;
+  assert.equal(sibling.pid, frame.pid);
+  await assert.rejects(target.invoke({ action: "prepareKeyboard", guard: sibling, autoActivate: false }, t.signal), /activation is disabled/);
+  const f = await run({ action: "focus", window: frame.id });
+  assert.equal(f.window.owner, frame.id);
+  assert.equal(f.window.pid, frame.pid);
+  assert.equal(f.window.title, "");
+  assert.equal(f.element.role, "ControlType.Edit");
+  assert.equal(f.element.password, false);
+  assert.ok(d.windows!.some(w => w.id === f.window.id && w.owner === frame.id));
+  for (const guard of [frame, f.window]) {
+    const prepared = JSON.parse((await target.invoke({ action: "prepareKeyboard", guard, autoActivate: false }, t.signal)).toString());
+    assert.equal(prepared.focused.focusId, f.focusId);
+  }
+  const found = await run({ action: "find", window: frame.id, control: { name: "Behind" } });
+  const result = await run({ action: "control", window: frame.id, operation: "toggle", element: found.elements[0].element,
+    waitFor: { event: "controlState", control: { name: "Behind", toggle: "On" } } });
+  assert.equal(result.waitFor.matched, true);
+  assert.deepEqual((await run({ action: "status" })).cursor, d.cursor);
 });
 
 test("live isolated Windows: default full-screen PNG preserves the pixels under the pointer and the banner", {

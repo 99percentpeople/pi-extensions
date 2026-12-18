@@ -6,6 +6,7 @@ publish = false
 license = "MIT"
 
 [dependencies]
+sha2 = "0.10"
 anyhow = "1"
 base64 = "0.22"
 png = "0.18"
@@ -25,7 +26,7 @@ objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString", "CFCGTypes", "objc2"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGDisplayConfiguration",
-    "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGImage", "CGRemoteOperation", "CGSession", "CGWindow", "objc2",
+    "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGImage", "CGRemoteOperation", "CGSession", "CGWindow", "CGWindowLevel", "objc2",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSError", "NSRunLoop", "NSEnumerator"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
@@ -33,15 +34,16 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSCell", "NSColor", "NSControl", "NSGraphics", "NSImage", "NSImageView", "NSPanel",
-    "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "objc2-core-graphics",
+    "libc", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "objc2-core-graphics",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["image", "randr", "xtest", "composite", "shape", "render", "xfixes"] }
 xkeysym = "0.2"
+zbus = "5.19"
+atspi-common = { version = "0.13", default-features = false }
 
 [dev-dependencies]
-sha2 = "0.10"
 # Test Windows INPUT records and editor styles on any host, without calling user32.
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
@@ -49,12 +51,11 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse",
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.dependencies]
-sha2 = "0.10"
 windows-core = "0.62"
 windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
-    "Win32_System_Console", "Win32_System_Memory", "Win32_System_Performance",
+    "Win32_System_Console", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_DataExchange", "Win32_System_Ole",
     "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation", "Wdk_System_SystemServices",
     "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi",

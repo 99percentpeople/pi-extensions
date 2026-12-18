@@ -282,8 +282,9 @@ or macOS. Work locally or follow the active [SSH Remote](#ssh-remote) workspace.
   banner stays visible on the desktop but out of Pi's screenshots.
 - **Batch and verify.** Send up to 128 steps in one request, then compare up to
   16 screen regions or wait for a window to settle.
-- **Inspect controls directly.** Toggle a Windows checkbox and confirm its state
-  without moving the mouse, or read a debugging-enabled Chromium tab's DOM.
+- **Operate windows and controls.** Arrange windows, find accessible controls
+  using UIA, AX or AT-SPI, and insert long text. Clipboard access and input
+  on a foreground debugging-enabled Chromium tab are separate opt-ins.
 
 Install `npm:@99percentpeople/pi-computer-use` or [build the bridge from source](extensions/computer-use/REFERENCE.md#building-from-source). Run
 `/computer preview` to see the indicator without sending input. Desktop access

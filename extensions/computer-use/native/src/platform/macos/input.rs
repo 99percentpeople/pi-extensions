@@ -70,7 +70,7 @@ fn mouse(point: Point, button: Button, kind: Kind, modifiers: Flags, count: u8) 
     post(&event, modifiers);
     Ok(())
 }
-fn press(code: u16, modifiers: Flags, units: &[u16]) -> Result<()> {
+pub(super) fn press(code: u16, modifiers: Flags, units: &[u16]) -> Result<()> {
     // Create both halves before posting. A cancellation cannot strand a key.
     let down =
         CGEvent::new_keyboard_event(None, code, true).context("Cannot create keyboard event")?;
@@ -95,6 +95,7 @@ fn press(code: u16, modifiers: Flags, units: &[u16]) -> Result<()> {
 struct Gesture<'a> {
     d: &'a Desktop<'a>,
     guard: Option<&'a Window>,
+    auto_activate: bool,
     monitors: &'a [Rect],
     held: Option<(Button, Flags, u8, Point)>,
 }
@@ -119,10 +120,13 @@ impl Gesture<'_> {
         text: &str,
         delay: Option<u16>,
     ) -> Result<()> {
+        if let Some(w) = self.guard {
+            self.d.prepare_keyboard(w, self.auto_activate)?;
+        }
         let initial = focus::read()?;
         ensure!(
             expected.is_none_or(|id| id == initial.focus_id)
-                && self.guard.is_none_or(|w| w.id == initial.window.id),
+                && self.guard.is_none_or(|w| *w == initial.window),
             "Focus changed. Run focus again."
         );
         self.d.live()?;
@@ -316,7 +320,8 @@ pub(super) fn emergency_release(dir: &std::path::Path) {
     }
 }
 
-pub(super) fn run(d: &Desktop, req: &Request, steps: &[Step], sequence: bool) -> Result<Value> {
+pub(super) fn run(d: &Desktop, req: &Request) -> Result<Value> {
+    let (steps, sequence) = req.input_steps()?;
     validate(steps, &req.monitors, sequence, |c| {
         quartz::validate_chord(c.mac.code, &c.mac.modifiers)
     })?;
@@ -332,13 +337,16 @@ pub(super) fn run(d: &Desktop, req: &Request, steps: &[Step], sequence: bool) ->
     if !req.monitors.is_empty() {
         layout(&req.monitors)?;
     }
+    let targets = req.targets(|w| check_window(Some(w), None))?;
     let mut gesture = Gesture {
         d,
-        guard: req.guard.as_ref(),
+        guard: targets.default,
+        auto_activate: targets.auto_activate,
         monitors: &req.monitors,
         held: None,
     };
     for (i, step) in steps.iter().enumerate() {
+        gesture.guard = targets.at(i);
         if let Err(e) = gesture.step(step) {
             gesture.release()?;
             if sequence {
@@ -348,7 +356,7 @@ pub(super) fn run(d: &Desktop, req: &Request, steps: &[Step], sequence: bool) ->
         }
     }
     if !sequence && keyboard(&steps[0]) {
-        return Ok(json!({"sent":true}));
+        return Ok(json!({"sent":true,"typeMethod":"keyboard"}));
     }
     Ok(json!({"cursor":cursor_json()?,"completed":steps.len()}))
 }

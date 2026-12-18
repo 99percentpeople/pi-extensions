@@ -88,12 +88,21 @@ impl Editor {
     }
 }
 
+pub(in crate::platform) fn available(target: &focus::Focus) -> bool {
+    !target.protected()
+        && unsafe { IsWindowUnicode(target.handles.1) } != 0
+        && Editor(target.handles.1)
+            .kind()
+            .is_ok_and(|kind| kind.is_some())
+}
+
 /// False only means an ineligible control, before any mutation. Never target
 /// a document found by title, an unfocused sibling, or an arbitrary HWND.
 pub(in crate::platform) fn insert(
     desktop: &Desktop,
     target: &focus::Focus,
     text: &str,
+    verify: bool,
 ) -> Result<bool> {
     let (root, hwnd) = target.handles;
     let editor = Editor(hwnd);
@@ -120,7 +129,18 @@ pub(in crate::platform) fn insert(
         desktop.check_keyboard(target)
     };
     check()?;
+    let mut start = 0;
+    if verify {
+        ensure!(
+            editor
+                .message(WM_GETTEXTLENGTH, 0, 0)?
+                .saturating_add(text.encode_utf16().count() * 2)
+                < 65536,
+            "Document too large to verify"
+        );
+    }
     editor.edit(kind, text, |selection| {
+        start = selection.0 as usize;
         // All preflight messages can block. Revalidate the UIA identity,
         // protection, active session, actual child focus and lease at commit.
         let current = focus::read()?;
@@ -133,6 +153,47 @@ pub(in crate::platform) fn insert(
         );
         check()
     })?;
+    if verify {
+        let inspect = || -> Result<bool> {
+            let current = focus::read()?;
+            ensure!(
+                current.focus_id == target.focus_id
+                    && !current.protected()
+                    && editor.kind()? == Some(kind)
+                    && editor.message(EM_GETPASSWORDCHAR, 0, 0)? == 0,
+                "Editor changed"
+            );
+            check()?;
+            // Only the explicit verification path ever reads this bounded
+            // non-password buffer. Compare locally; never return text or hashes.
+            let mut buf = vec![0u16; 65536];
+            let n = editor.message(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+            ensure!(n < buf.len(), "Invalid editor response");
+            let value = String::from_utf16(&buf[..n])?;
+            let (value, expected) = if kind == Kind::RichEdit {
+                (
+                    value.replace("\r\n", "\n").replace('\r', "\n"),
+                    text.to_owned(),
+                )
+            } else {
+                let eol = match editor.message(EM_GETENDOFLINE, 0, 0)? as i32 {
+                    EC_ENDOFLINE_LF => "\n",
+                    EC_ENDOFLINE_CR => "\r",
+                    _ => "\r\n",
+                };
+                (value, text.replace('\n', eol))
+            };
+            Ok(value
+                .encode_utf16()
+                .skip(start)
+                .take(expected.encode_utf16().count())
+                .eq(expected.encode_utf16()))
+        };
+        ensure!(
+            inspect().unwrap_or(false),
+            "Text sent but verification failed. Observe before retrying."
+        );
+    }
     Ok(true)
 }
 

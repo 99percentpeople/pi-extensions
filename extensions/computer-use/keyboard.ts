@@ -48,10 +48,10 @@ export function chord(value: string | undefined) {
   };
 }
 
-export function literal(text: string | undefined): string {
+export function literal(text: string | undefined, limit = 1024): string {
   const value = text?.replace(/\r\n/g, "\n");
-  if (!value || value.length > 1024 || /[\x00-\x09\x0b-\x1f\x7f-\x9f\uD800-\uDFFF]/u.test(value)) {
-    throw new Error("Use 1–1024 UTF-16 units of text with LF or CRLF line breaks. Send Tab separately with key.");
+  if (!value || value.length > limit || /[\x00-\x09\x0b-\x1f\x7f-\x9f\uD800-\uDFFF]/u.test(value)) {
+    throw new Error(`Use 1–${limit} UTF-16 units of text with LF or CRLF line breaks. Send Tab separately with key.`);
   }
   return value;
 }
@@ -66,6 +66,26 @@ export function typing(value: string | undefined, typeDelayMs?: number) {
   const duration = count * 10 + (count - 1) * (typeDelayMs ?? 0) + (text.split("\n").length - 1) * 100;
   if (duration > 18_000) throw new Error("Typing too long. Reduce typeDelayMs or split the text.");
   return { input: { text, typeDelayMs }, duration };
+}
+
+// Preflight the entire request before any dispatch. Keep scalar boundaries and
+// use the original focus ID for every chunk. Never redispatch an uncertain part.
+export function textChunks(value: string, delay?: number) {
+  const parts: string[] = [];
+  let part = "", budget = 0, total = 0;
+  for (const ch of value) {
+    const cost = 10 + (delay ?? 0) + (ch === "\n" ? 100 : 0);
+    if (part.length + ch.length > 1024 || budget + cost > 18_000) {
+      parts.push(part);
+      part = "";
+      budget = 0;
+    }
+    part += ch;
+    budget += cost;
+    total += cost;
+  }
+  if (total > 180_000) throw new Error("Typing too long. Reduce typeDelayMs or use a direct edit.");
+  return [...parts, part].map(text => typing(text, delay).input);
 }
 
 export function pointerModifiers(names?: readonly string[]) {

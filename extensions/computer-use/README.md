@@ -8,7 +8,10 @@ Let Pi operate your desktop and show you what changed.
 
 - Watch the animated pointer while Pi clicks, drags and types.
 - Capture a window or region and compare before-and-after screenshots.
-- Operate Windows controls directly or inspect a debugging-enabled Chromium tab in read-only mode.
+- Target different windows in one sequence, including owned Windows command panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
+- Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front.
+- Type long text or use direct editor insertion with optional target-side verification.
+- Inspect a debugging-enabled Chromium tab. Foreground browser input and clipboard access are separate opt-ins.
 
 ## Quick start
 
@@ -23,11 +26,15 @@ Run `/reload` in Pi, then `/computer status` to check the target.
 | `/computer preview` | Preview the indicator without sending input |
 | `/computer view` | Observe only |
 | `/computer start` | Start or resume control |
+| `/computer features` | Show active feature settings, or defaults if idle |
+| `/computer start +paste +browserInput` | Open a new session with temporary paste and foreground browser operations enabled |
 | `/computer stop` | Stop and block further access until you resume |
 
 Desktop access starts automatically on first use. Press **Esc** on the controlled desktop to stop while the indicator is visible. **Ctrl+O** expands results and screenshots in Pi.
 
-Supports Linux X11, Windows (same unlocked session) and macOS 14+, on x64 and ARM64. For remote desktops, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) 0.8.0 or newer.
+Set defaults in `/99settings` → **Computer Use** → **Permissions**. Scope is fixed at session start; stop before changing it. `clipboardRead`, `clipboardWrite`, `paste` and `browserInput` are off by default. Clipboard reads expose text to the model and session history. Feature switches apply to this tool, not other tools or applications.
+
+Supports Linux X11 (AT-SPI required for literal text and controls; no Wayland control), Windows (same unlocked session) and macOS 14+, on x64 and ARM64. For remote desktops, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) 0.8.0 or newer.
 
 Install only the main package. On first explicit use (including `/computer status`), Pi fetches the matching version of `@99percentpeople/pi-computer-use-native` from npm, verifies it and caches the bridge. Automatic SSH checks never download or install anything. The target needs no internet access or extra runtime.
 
