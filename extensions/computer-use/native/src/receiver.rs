@@ -138,6 +138,28 @@ mod tests {
     use super::*;
     use anyhow::bail;
 
+    // Exercise the production delay schedule without charging runner pauses
+    // against the observation budget. Still check actual simulated elapsed time.
+    fn simulate<T: PartialEq>(
+        extended: bool,
+        sample: impl FnMut() -> Option<T>,
+        ms: u64,
+    ) -> Option<T> {
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let result = settle_timed(
+            extended,
+            || Ok(()),
+            sample,
+            PartialEq::eq,
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(clock.get() - start, Duration::from_millis(ms));
+        result
+    }
+
     #[test]
     fn marker_changes_while_sampling_only_settle_on_the_original_foreground_frame() {
         use crate::protocol::Window;
@@ -152,16 +174,15 @@ mod tests {
         assert!(!Continue.accepts_frame(&base, &dirty, false));
         assert!(!ExcelCommit.accepts_frame(&base, &base, false));
         let mut samples = [&base, &dirty, &dirty].into_iter();
-        let result = settle(
-            || Ok(()),
+        let result = simulate(
+            false,
             || {
                 samples
                     .next()
                     .filter(|w| Continue.accepts_frame(&base, w, true))
             },
-            PartialEq::eq,
-        )
-        .unwrap();
+            100,
+        );
         assert!(result == Some(&dirty));
         assert_eq!(samples.len(), 0);
         let mut other = dirty.clone();
@@ -203,24 +224,16 @@ mod tests {
             Some(&cell),
             Some(&cell),
         ]);
-        // Test the sampling policy independent of scheduling delays on CI.
-        let start = Instant::now();
-        let clock = std::cell::Cell::new(start);
-        let result = settle_timed(
+        let result = simulate(
             true,
-            || Ok(()),
             || {
                 samples
                     .next()
                     .unwrap()
                     .filter(|e| policy.accepts_field(Some(e), 7))
             },
-            PartialEq::eq,
-            |delay| clock.set(clock.get() + delay),
-            || clock.get(),
-        )
-        .unwrap();
-        assert_eq!(clock.get() - start, Duration::from_millis(370));
+            370,
+        );
         assert_eq!(result, Some(&cell));
         assert!(samples.next().is_none());
         assert!(
@@ -237,14 +250,11 @@ mod tests {
     #[test]
     fn stale_and_interrupted_observations_never_become_the_next_pin() {
         let mut samples = [Some("old"), None, Some("old"), Some("new"), Some("new")].into_iter();
-        let result = settle(|| Ok(()), || samples.next().unwrap(), PartialEq::eq).unwrap();
+        let result = simulate(false, || samples.next().unwrap(), 160);
         assert_eq!(result, Some("new"));
         assert_eq!(samples.len(), 0);
         let mut unstable = (0..).map(Some);
-        assert_eq!(
-            settle(|| Ok(()), || unstable.next().unwrap(), PartialEq::eq).unwrap(),
-            None
-        );
+        assert_eq!(simulate(false, || unstable.next().unwrap(), 250), None);
         assert!(settle::<u8>(|| bail!("revoked"), || panic!(), PartialEq::eq).is_err());
     }
 }
