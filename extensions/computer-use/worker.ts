@@ -4,33 +4,14 @@ import type { SshRunOptions } from "../ssh-remote/src/transport/client.ts";
 
 type Remote = Extract<RemoteExecution, { kind: "remote" }>;
 type Writer = (data?: Buffer) => void;
-type Platform = "win32" | "linux" | "darwin";
 const maxBytes = 32 * 1024 * 1024;
 
-// The loader consumes exactly one ASCII line. Only trusted helper source goes
-// through the loader; all subsequent lines are base64 JSON, never shell code.
-function launch(kind: Platform, remote?: Remote) {
-  if (kind === "win32") {
-    const loader = "$ErrorActionPreference='Stop';try {$s=[Convert]::FromBase64String([Console]::ReadLine());" +
-      "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($s)))}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}";
-    const file = remote?.shell === "pwsh" ? "pwsh.exe" : "powershell.exe";
-    const args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(loader, "utf16le").toString("base64")];
-    return { file, args, command: [file, ...args].join(" ") };
-  }
-  const file = kind === "linux" ? "/usr/bin/python3" : "/bin/sh";
-  const flags = kind === "linux" ? ["-I", "-u", "-c"] : ["-c"];
-  const loader = kind === "linux"
-    ? "import base64,sys;exec(base64.b64decode(sys.stdin.buffer.readline()))"
-    : 'IFS= read -r src && exec /usr/bin/swift -e "$(printf %s "$src" | /usr/bin/base64 -D)"';
-  return { file, args: [...flags, loader], command: [file, ...flags, `'${loader}'`].join(" ") };
-}
-
-function local(file: string, args: string[], options: SshRunOptions) {
+function local(file: string, options: SshRunOptions) {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(file, args, { windowsHide: true, stdio: "pipe" });
+    const child = spawn(file, ["serve"], { windowsHide: true, stdio: "pipe" });
     let force: NodeJS.Timeout | undefined;
     const kill = () => {
-      // Let native finally/defer handlers release a held button first.
+      // Give the native worker time to release a held button.
       child.kill("SIGTERM");
       force ??= setTimeout(() => child.kill("SIGKILL"), 800);
       force.unref();
@@ -45,7 +26,6 @@ function local(file: string, args: string[], options: SshRunOptions) {
     child.stdout.on("data", options.onStdout!);
     child.stderr.on("data", options.onStderr!);
     child.stdin.on("error", kill);
-    child.stdin.write(options.input!);
     options.onStdin!(data => {
       if (data === undefined) child.stdin.end();
       else child.stdin.write(data);
@@ -67,12 +47,10 @@ export class DesktopWorker {
   private closed = false;
   readonly ready: Promise<Buffer>;
 
-  constructor(kind: Platform, source: string, signal: AbortSignal, remote?: Remote) {
-    const { file, args, command } = launch(kind, remote);
-    this.ready = this.receive(signal, kind === "darwin" ? 20_000 : 8_000);
+  constructor(launch: string, signal: AbortSignal, remote?: Remote) {
+    this.ready = this.receive(signal, 8_000);
     const options: SshRunOptions = {
       signal: this.stop.signal, captureOutput: false,
-      input: Buffer.from(Buffer.from(source).toString("base64") + "\n"),
       onStdin: write => {
         if (this.closed || this.write) write();
         else this.write = write;
@@ -80,7 +58,7 @@ export class DesktopWorker {
       onStdout: chunk => this.push(chunk),
       onStderr: chunk => { this.error = (this.error + chunk.toString("utf8")).slice(-1024); },
     };
-    const running = remote ? remote.run(command, options) : local(file, args, options);
+    const running = remote ? remote.run(launch, options) : local(launch, options);
     this.done = running.then(() => this.fail(new Error(this.error || "Desktop helper exited")), error => this.fail(error));
   }
 

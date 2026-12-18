@@ -16,7 +16,22 @@ conversation history stay on the local machine.
 Starting in 0.8.0, [Computer Use](https://www.npmjs.com/package/@99percentpeople/pi-computer-use)
 can follow the active SSH workspace through `exec-v1`. Run `/computer status`
 after connecting. Windows requires the same unlocked desktop session.
+With the native Computer Use extension, automatic checks only probe an existing
+cache. On first explicit use, Pi can fetch the target's bridge from npm and
+upload it over this connection. The remote host needs no npm or internet access.
 Disconnecting cancels pending desktop actions; control never falls back to the local desktop.
+
+The `@99percentpeople/pi-ssh-remote/exec-v1` event gives trusted extensions a
+binary stdin/stdout executor tied to the current connection. Duplex-capable
+executors can use `onStdin(write)` to keep a command open after the initial
+`input`, send additional buffers, then call `write()` for EOF. The file-backed
+`ssh.exe` path rejects duplex mode before launch. Reconnects invalidate
+old executors, including further writes to open pipes. Unexpected connection loss emits a `disconnect` action on
+`ssh-remote:environment` with source `transport` and status `failed` so Computer
+Use can cancel pending input and close its session. A connecting or unavailable
+target blocks execution. No SSH
+credentials or client lifecycle functions are returned. Desktop operations
+require access to an interactive session on the target.
 
 ## Highlights
 

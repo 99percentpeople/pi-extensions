@@ -1,0 +1,63 @@
+[package]
+name = "pi-computer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+httparse = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "time", "process"] }
+signal-hook = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString", "CFCGTypes", "objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGDisplayConfiguration",
+    "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGImage", "CGRemoteOperation", "CGSession", "CGWindow", "objc2",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSError", "NSRunLoop", "NSEnumerator"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std", "SCShareableContent", "SCScreenshotManager", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSCell", "NSColor", "NSControl", "NSGraphics", "NSImage", "NSImageView", "NSPanel",
+    "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "objc2-core-graphics",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["image", "randr", "xtest", "composite", "shape", "render", "xfixes"] }
+xkeysym = "0.2"
+
+[dev-dependencies]
+sha2 = "0.10"
+# Test Windows INPUT records on any host, without calling user32.
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
+    "Win32_System_Console", "Win32_System_Memory", "Win32_System_Performance",
+    "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation", "Wdk_System_SystemServices",
+    "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Magnification", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+strip = true
+opt-level = "s"

@@ -5,6 +5,9 @@ yarn-debug.log*
 yarn-error.log*
 
 # Build output
+/extensions/computer-use/native/target/
+/extensions/computer-use/native/bin/
+/extensions/computer-use/native-manifest.json
 dist/
 build/
 *.js

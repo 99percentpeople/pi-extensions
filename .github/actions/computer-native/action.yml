@@ -1,0 +1,39 @@
+name: Build Computer Use native helpers
+description: Test and stage Linux and Windows workers for x64 and arm64 targets
+runs:
+  using: composite
+  steps:
+    - name: Check native source
+      shell: bash
+      working-directory: extensions/computer-use/native
+      run: |
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+    - name: Build self-contained Linux workers
+      shell: bash
+      env:
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      run: |
+        rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+        for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+          bun run --cwd extensions/computer-use build:native "$target"
+        done
+        extensions/computer-use/native/bin/linux-x64/pi-computer version
+    - name: Cross-build Windows workers with LLVM-MinGW
+      shell: bash
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER: x86_64-w64-mingw32-clang
+        CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER: aarch64-w64-mingw32-clang
+      run: |
+        rustup target add x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
+        tools=$(mktemp -d)
+        curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/20251216/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64.tar.xz -o "$tools/llvm.tar.xz"
+        echo "db561734a05eb4a0695d5e901aadd6c1cda74bba4c9e102b677f81c6fd59849a  $tools/llvm.tar.xz" | sha256sum -c -
+        tar xf "$tools/llvm.tar.xz" -C "$tools" --strip-components=1
+        export PATH="$tools/bin:$PATH"
+        for target in x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm; do
+          cargo clippy --manifest-path extensions/computer-use/native/Cargo.toml --locked --all-targets --target "$target" -- -D warnings
+          bun run --cwd extensions/computer-use build:native "$target"
+        done

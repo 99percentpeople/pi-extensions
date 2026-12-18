@@ -22,7 +22,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  macos:
+    if: startsWith(github.ref_name, 'computer-use-v')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+      - uses: ./.github/actions/computer-native-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: computer-use-darwin
+          path: extensions/computer-use/native/bin/
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
+    needs: macos
+    if: ${{ !cancelled() && (needs.macos.result == 'success' || !startsWith(github.ref_name, 'computer-use-v')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,14 +108,37 @@ jobs:
           );
           NODE
 
+      - name: Build Linux and Windows desktop helpers
+        if: steps.release.outputs.artifact == 'computer-use'
+        uses: ./.github/actions/computer-native
+
+      - name: Download signed macOS helpers from this tag
+        if: steps.release.outputs.artifact == 'computer-use'
+        uses: actions/download-artifact@v5
+        with:
+          name: computer-use-darwin
+          path: extensions/computer-use/native/bin
+
+      - name: Restore executable permissions after artifact download
+        if: steps.release.outputs.artifact == 'computer-use'
+        run: chmod 755 extensions/computer-use/native/bin/darwin-{arm64,x64}/pi-computer
+
       - name: Validate release source
+        env:
+          PI_TEST_COMPUTER_RELEASE: ${{ steps.release.outputs.artifact == 'computer-use' && '1' || '0' }}
         run: bun run check
 
       - name: Build publish staging package
+        env:
+          PI_TEST_COMPUTER_RELEASE: ${{ steps.release.outputs.artifact == 'computer-use' && '1' || '0' }}
         run: bun run --cwd ${{ steps.release.outputs.directory }} build
 
       - name: Validate publish tarball
         run: bun pm pack --dry-run --cwd dist/${{ steps.release.outputs.artifact }}
+
+      - name: Publish and verify all six pinned native npm tarballs before the extension
+        if: steps.release.outputs.artifact == 'computer-use'
+        run: node scripts/publish-computer-native.ts --publish
 
       - name: Publish ${{ steps.release.outputs.name }}@${{ steps.release.outputs.version }}
         run: npm publish --access public ./dist/${{ steps.release.outputs.artifact }}

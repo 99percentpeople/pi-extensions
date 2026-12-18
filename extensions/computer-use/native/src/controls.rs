@@ -1,0 +1,293 @@
+//! UIA policy and snapshot identity. Keep provider calls behind a small interface
+//! so the exact traversal and pre-input checks can be tested without a desktop.
+use crate::protocol::Rect;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Operation {
+    Invoke,
+    Toggle,
+    Select,
+}
+impl Operation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Invoke => "invoke",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub enum Toggle {
+    Off,
+    On,
+    Indeterminate,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Selector {
+    name: Option<String>,
+    automation_id: Option<String>,
+    role: Option<String>,
+    enabled: Option<bool>,
+    selected: Option<bool>,
+    toggle: Option<Toggle>,
+}
+impl Selector {
+    pub fn validate(&self, state: bool) -> Result<()> {
+        ensure!(
+            (self.name.is_some() || self.automation_id.is_some())
+                && [&self.name, &self.automation_id]
+                    .into_iter()
+                    .flatten()
+                    .all(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 160)
+                && self.role.as_ref().is_none_or(|role| role
+                    .strip_prefix("ControlType.")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()))),
+            "Invalid UIA control selector"
+        );
+        ensure!(
+            state == (self.enabled.is_some() || self.selected.is_some() || self.toggle.is_some()),
+            "Only controlState requires enabled, selected or toggle"
+        );
+        Ok(())
+    }
+    // Compare complete provider strings, never the truncated display label.
+    pub fn matches(&self, role: &str, id: &str, name: &str) -> bool {
+        self.role.as_deref().is_none_or(|v| v == role)
+            && self.automation_id.as_deref().is_none_or(|v| v == id)
+            && self.name.as_deref().is_none_or(|v| v == name)
+    }
+    fn state(&self, item: &Item) -> bool {
+        self.enabled.is_none_or(|v| v == item.enabled)
+            && self.selected.is_none_or(|v| Some(v) == item.selected)
+            && self.toggle.is_none_or(|v| Some(v) == item.toggle)
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub depth: u8,
+    pub role: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub automation_id: String,
+    pub enabled: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle: Option<Toggle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+}
+impl Item {
+    pub fn actionable(&self) -> bool {
+        self.enabled
+            && self.bounds.is_some()
+            && !self.operations.is_empty()
+            && (!self.operations.contains(&Operation::Toggle) || self.toggle.is_some())
+            && (!self.operations.contains(&Operation::Select) || self.selected.is_some())
+    }
+    pub fn bind(&mut self, window: &str, pid: i32, runtime: &str, class: &str) {
+        self.element = None;
+        if !self.actionable() || pid <= 0 || runtime.is_empty() {
+            return;
+        }
+        // DesktopNative.ElementRef: length-prefixed UTF-16LE, including empty
+        // fields. PowerShell casts missing states to "" and booleans to title case.
+        let ops = self
+            .operations
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        let toggle = match self.toggle {
+            Some(Toggle::Off) => "Off",
+            Some(Toggle::On) => "On",
+            Some(Toggle::Indeterminate) => "Indeterminate",
+            None => "",
+        };
+        let selected = self
+            .selected
+            .map_or("", |v| if v { "True" } else { "False" });
+        let mut hash = Sha256::new();
+        for field in [
+            window,
+            &pid.to_string(),
+            runtime,
+            &self.role,
+            &self.automation_id,
+            &self.name,
+            class,
+            &ops,
+            toggle,
+            selected,
+        ] {
+            let prefix = format!("{}:", field.encode_utf16().count());
+            for unit in prefix.encode_utf16().chain(field.encode_utf16()) {
+                hash.update(unit.to_le_bytes());
+            }
+        }
+        let mut token = String::from("uia:");
+        for byte in &hash.finalize()[..12] {
+            write!(token, "{byte:02x}").unwrap();
+        }
+        self.element = Some(token);
+    }
+    pub fn verify(&self, wanted: &str, operation: Operation) -> Result<Rect> {
+        ensure!(
+            self.actionable()
+                && self.element.as_deref() == Some(wanted)
+                && self.operations.contains(&operation),
+            "UIA element changed. Inspect again."
+        );
+        self.bounds.context("Missing UIA control bounds")
+    }
+    fn for_display(mut self) -> Self {
+        if self.element.is_none() {
+            self.operations.clear();
+        }
+        let mut units = 0;
+        if let Some((i, _)) = self.name.char_indices().find(|(_, c)| {
+            units += c.len_utf16();
+            units > 160
+        }) {
+            self.name.truncate(i);
+        }
+        if self.automation_id.encode_utf16().count() > 160 {
+            self.automation_id.clear();
+        }
+        self
+    }
+}
+
+pub trait Provider {
+    type Node: Clone;
+    fn live(&self) -> Result<()>;
+    fn password(&self, node: &Self::Node) -> Result<bool>;
+    fn item(&self, node: &Self::Node, depth: u8, filter: Option<&Selector>)
+    -> Result<Option<Item>>;
+    fn first_child(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
+    fn next_sibling(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
+}
+
+#[derive(Serialize)]
+pub struct Tree<N> {
+    elements: Vec<Item>,
+    truncated: bool,
+    #[serde(skip)]
+    visited: usize,
+    #[serde(skip)]
+    target: Option<N>,
+}
+impl<N: Clone> Tree<N> {
+    pub fn read(
+        provider: &impl Provider<Node = N>,
+        root: &N,
+        filter: Option<&Selector>,
+        wanted: Option<&str>,
+    ) -> Result<Self> {
+        let mut tree = Self {
+            elements: vec![],
+            truncated: false,
+            visited: 0,
+            target: None,
+        };
+        tree.visit(provider, root, 0, filter, wanted)?;
+        if tree.truncated {
+            // Incomplete traversal cannot establish uniqueness. Keep the
+            // inspection useful, but never advertise an unusable operation.
+            for item in &mut tree.elements {
+                item.element = None;
+                item.operations.clear();
+            }
+        }
+        Ok(tree)
+    }
+    fn visit(
+        &mut self,
+        provider: &impl Provider<Node = N>,
+        node: &N,
+        depth: u8,
+        filter: Option<&Selector>,
+        wanted: Option<&str>,
+    ) -> Result<()> {
+        provider.live()?;
+        self.visited += 1;
+        // Do not fetch even the name, patterns or children until protection is known.
+        // Missing provider data cannot prove absence or authorize an action.
+        match provider.password(node) {
+            Ok(true) => return Ok(()),
+            Err(_) => {
+                self.truncated = true;
+                return Ok(());
+            }
+            Ok(false) => (),
+        }
+        if let Some(item) = provider.item(node, depth, filter)?
+            && (filter.is_none() || item.bounds.is_some())
+        {
+            if wanted.is_some() && item.element.as_deref() == wanted {
+                ensure!(
+                    self.target.is_none(),
+                    "Ambiguous UIA element. Inspect again."
+                );
+                self.target = Some(node.clone());
+            }
+            self.elements.push(item.for_display());
+        }
+        let mut child = provider.first_child(node)?;
+        while let Some(current) = child {
+            if depth >= 15 || self.visited >= 200 {
+                self.truncated = true;
+                break;
+            }
+            self.visit(provider, &current, depth + 1, filter, wanted)?;
+            child = provider.next_sibling(&current)?;
+        }
+        Ok(())
+    }
+    pub fn target(self) -> Result<N> {
+        ensure!(
+            !self.truncated,
+            "UIA tree incomplete; cannot verify element identity"
+        );
+        self.target
+            .context("Stale or unavailable UIA element. Inspect again.")
+    }
+    pub fn condition(mut self, filter: &Selector, gone: bool) -> Result<(bool, Option<Item>)> {
+        ensure!(
+            !self.truncated,
+            "UIA tree incomplete; cannot confirm control condition"
+        );
+        // Resolve by identity before testing state; state cannot disambiguate controls.
+        ensure!(
+            self.elements.len() <= 1,
+            "Ambiguous UIA selector. Specify a unique name, role or automationId."
+        );
+        let item = self.elements.pop();
+        let matched = if gone {
+            item.is_none()
+        } else {
+            item.as_ref().is_some_and(|v| filter.state(v))
+        };
+        Ok((matched, item))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { access, readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { targets, unpack } from "../extensions/computer-use/npm-asset.ts";
 import { test } from "node:test";
 import type {
   BashOperations,
@@ -19,12 +21,13 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function assertSourceExtensionPackage(packageJson: Record<string, any>): void {
+function assertSourceExtensionPackage(packageJson: Record<string, any>, extraScripts = {}): void {
   assert.equal(packageJson.private, true);
   assert.equal(packageJson.files, undefined);
   assert.deepEqual(packageJson.pi?.extensions, ["./index.ts"]);
   assert.deepEqual(packageJson.scripts, {
     build: "bun run ../../scripts/build-package.ts",
+    ...extraScripts,
   });
 }
 
@@ -148,9 +151,12 @@ test("active extensions are independently publishable workspace packages", async
   assert.doesNotMatch(codexApiSkill, /codex_search|codex_image|output_path|referenced_(?:image_)?paths/);
 
   const computer = await readPackage("../extensions/computer-use/package.json");
-  assertSourceExtensionPackage(computer);
+  assertSourceExtensionPackage(computer, {
+    build: "bun run ../../scripts/package-computer-native.ts && bun run ../../scripts/build-package.ts",
+    "build:native": "bun run ../../scripts/build-computer-native.ts",
+  });
   assert.equal(computer.name, "@99percentpeople/pi-computer-use");
-  assert.deepEqual(computer.piBuild.assets, ["helpers"]);
+  assert.deepEqual(computer.piBuild.assets, ["native-manifest.json"]);
   assert.equal(computer.publishConfig?.access, "public");
 
   assert.equal(cursorEffect.name, "@99percentpeople/pi-cursor-effect");
@@ -318,11 +324,48 @@ test("root dist contains complete minified publish staging packages", async () =
   const map = JSON.parse(await readFile(new URL("../dist/computer-use/index.min.js.map", import.meta.url), "utf8"));
   assert.ok(map.sources.some((file: string) => file.endsWith("/png-sync.js")));
   assert.ok(!map.sources.some((file: string) => file.endsWith("/parser-async.js") || file.endsWith("/packer-async.js")));
-  for (const helper of ["linux.py", "capture-linux.py", "windows.ps1", "session-windows.cs", "macos.swift", "dom.cjs",
-    "overlay-linux.py", "overlay-windows.ps1", "overlay-macos.swift"]) {
-    assert.ok(computerStage.files.includes("helpers/" + helper));
+  assert.deepEqual(computerStage.files, ["LICENSE", "README.md", "index.min.js", "index.min.js.map", "native-manifest.json"]);
+  assert.equal(computerStage.optionalDependencies, undefined);
+  const manifest = await readPackage("../dist/computer-use/native-manifest.json");
+  assert.equal(manifest.version, computerStage.version);
+  assert.equal(targets.length, 6);
+  for (const target of targets) {
+    const [os, arch] = target.split("-");
+    const file = `pi-computer${os === "win32" ? ".exe" : ""}`;
+    const path = `native/bin/${target}/${file}`;
+    const built = await access(new URL(`../extensions/computer-use/${path}`, import.meta.url)).then(() => true, () => false);
+    assert.equal(Object.hasOwn(manifest.targets, target), built);
+    if (process.env.PI_TEST_COMPUTER_RELEASE === "1") assert.ok(built, `Missing release helper: ${path}`);
+    if (!built) continue;
+    const platform = await readPackage(`../dist/computer-native/${target}/package.json`);
+    assert.equal(platform.name, "@99percentpeople/pi-computer-use-native");
+    assert.equal(platform.version, `${computerStage.version}-${target}`);
+    assert.equal(platform.publishConfig.tag, target);
+    assert.deepEqual(platform.os, [os]);
+    assert.deepEqual(platform.cpu, [arch]);
+    assert.deepEqual(platform.files, [file]);
+    assert.equal(platform.scripts, undefined);
+    assert.equal(platform.dependencies, undefined);
+    const tgz = await readFile(new URL(`../dist/computer-native/${target}.tgz`, import.meta.url));
+    const bytes = unpack(tgz, target, manifest.targets[target]);
+    assert.deepEqual(bytes, await readFile(new URL(`../extensions/computer-use/${path}`, import.meta.url)));
+    if (os === "win32") {
+      assert.equal(bytes.subarray(0, 2).toString(), "MZ");
+      const header = bytes.readUInt32LE(0x3c);
+      assert.equal(bytes.readUInt32LE(header), 0x4550);
+      assert.equal(bytes.readUInt16LE(header + 4), arch === "x64" ? 0x8664 : 0xaa64);
+    } else if (os === "darwin") {
+      assert.equal(bytes.readUInt32LE(), 0xfeedfacf);
+      assert.equal(bytes.readUInt32LE(4), arch === "x64" ? 0x01000007 : 0x0100000c);
+      assert.equal(bytes.readUInt32LE(12), 2, "Mach-O executable");
+      assert.ok((await stat(new URL(`../dist/computer-native/${target}/${file}`, import.meta.url))).mode & 0o111);
+    } else {
+      assert.equal(bytes.subarray(0, 4).toString("hex"), "7f454c46");
+      assert.equal(bytes.readUInt16LE(18), arch === "x64" ? 62 : 183);
+    }
+    assert.equal(createHash("sha256").update(bytes).digest("hex"),
+      (await readFile(new URL(`../extensions/computer-use/${path}.sha256`, import.meta.url), "utf8")).trim());
   }
-  assert.equal(computerStage.files.some((file: string) => /\.(png|svg)$/.test(file)), false);
   const codexStage = await readPackage("../dist/codex-api/package.json");
   const thinkingStage = await readPackage("../dist/thinking-fold/package.json");
   const sharedStageFiles = await listRelativeFiles(

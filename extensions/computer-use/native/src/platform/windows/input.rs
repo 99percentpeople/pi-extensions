@@ -1,0 +1,405 @@
+use super::{Desktop, Point, check_window, cursor, cursor_json, focus, layout, lease::timestamp};
+use crate::{
+    plan::validate,
+    protocol::{Action, Button, Pointer, Request, Step},
+    windows_keys::{Keys, key, typing},
+};
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    sync::atomic::Ordering::SeqCst,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::POINT,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+fn absolute(value: i16, origin: i32, size: i32) -> Result<i32> {
+    ensure!(
+        (1..=65536).contains(&size) && (0..size).contains(&(i32::from(value) - origin)),
+        "Invalid virtual screen coordinate"
+    );
+    Ok((((i64::from(value) - i64::from(origin)) * 65536 + 32768) / i64::from(size)) as i32)
+}
+fn mouse(flags: u32, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                mouseData: data as u32,
+                ..Default::default()
+            },
+        },
+    }
+}
+fn motion_event(stroke: bool) -> INPUT {
+    mouse(
+        MOUSEEVENTF_MOVE
+            | MOUSEEVENTF_ABSOLUTE
+            | MOUSEEVENTF_VIRTUALDESK
+            | if stroke {
+                MOUSEEVENTF_MOVE_NOCOALESCE
+            } else {
+                0
+            },
+        0,
+    )
+}
+fn motion((x, y): Point, stroke: bool) -> Result<INPUT> {
+    let mut event = motion_event(stroke);
+    unsafe {
+        event.Anonymous.mi.dx = absolute(
+            x,
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        )?;
+        event.Anonymous.mi.dy = absolute(
+            y,
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )?;
+    }
+    Ok(event)
+}
+fn dispatch(events: &[INPUT]) -> usize {
+    // INPUT is the SDK's aligned mouse/keyboard union. SendInput synchronously
+    // copies the complete slice, returning the number actually inserted.
+    unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        ) as usize
+    }
+}
+fn send(events: &[INPUT]) -> Result<()> {
+    ensure!(
+        dispatch(events) == events.len(),
+        "System input incomplete. Observe before retrying."
+    );
+    Ok(())
+}
+fn check_modifiers() -> Result<()> {
+    for vk in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+        ensure!(
+            unsafe { GetAsyncKeyState(vk.into()) } >= 0,
+            "Release held modifiers before input"
+        );
+    }
+    Ok(())
+}
+fn validate_chord(keys: &[u16]) -> Result<()> {
+    let Some((&vk, mods)) = keys.split_last() else {
+        bail!("Empty chord")
+    };
+    ensure!(
+        matches!(vk, 8 | 9 | 13 | 27 | 32..=40 | 46 | 48..=57 | 65..=90 | 112..=123 | 187..=191 | 219 | 221)
+            && mods.len() <= 4
+            && mods.iter().enumerate().all(|(i, m)| matches!(
+                *m,
+                VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN
+            ) && !mods[..i].contains(m)),
+        "Invalid Windows chord"
+    );
+    Ok(())
+}
+fn protected(f: &focus::Focus) -> bool {
+    f.element.as_ref().is_none_or(|e| e["password"] != false)
+}
+impl Desktop {
+    fn keyboard(&self, target: &focus::Focus, keys: Keys<'_>) -> Result<()> {
+        self.live()?;
+        check_modifiers()?;
+        ensure!(
+            focus::handles()? == target.handles,
+            "Focus changed. Run focus again."
+        );
+        keys.send(dispatch)
+    }
+    fn type_text(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
+        ensure!(
+            !protected(target),
+            "Cannot type into a protected field or a field with unknown protection state"
+        );
+        let mut checked = Instant::now();
+        let mut after_enter = false;
+        for (i, (keys, pause)) in typing(text, delay).enumerate() {
+            let enter = matches!(keys, Keys::Chord([VK_RETURN]));
+            if i > 0 && (enter || after_enter || checked.elapsed() >= Duration::from_millis(80)) {
+                let current = focus::read()?;
+                ensure!(
+                    current.focus_id == target.focus_id,
+                    "Focus changed. Run focus again."
+                );
+                ensure!(!protected(&current), "Cannot type into a protected field");
+                checked = Instant::now();
+            }
+            self.keyboard(target, keys)?;
+            // Start the gap *after* insertion so focus checks can't consume it.
+            if pause > 0 {
+                self.wait(pause)?;
+            }
+            after_enter = enter;
+        }
+        Ok(())
+    }
+    pub(super) fn input(&self, req: &Request) -> Result<Value> {
+        let (steps, sequence) = match &req.action {
+            Action::Input(step) => (std::slice::from_ref(step), false),
+            Action::Sequence { steps } => (steps.as_slice(), true),
+            _ => bail!("Not an input request"),
+        };
+        validate(steps, &req.monitors, sequence, |c| {
+            validate_chord(&c.windows)
+        })?;
+        if !req.monitors.is_empty() {
+            layout(&req.monitors)?;
+        }
+        let modified = steps.iter().any(|s| {
+            matches!(s,
+                Step::Click(p) | Step::Mousedown(p) | Step::Scroll(p) if !p.modifiers.is_empty()
+            )
+        });
+        ensure!(
+            self.lease.is_some() || !modified,
+            "Windows pointer modifiers require the control indicator"
+        );
+        check_window(req.guard.as_ref())?;
+        let mut input = Input {
+            desktop: self,
+            req,
+            up: 0,
+            mods: 0,
+        };
+        for (i, step) in steps.iter().enumerate() {
+            if let Err(error) = input.step(step) {
+                input.release()?;
+                if sequence {
+                    bail!("Step {}: {error}", i + 1);
+                }
+                return Err(error);
+            }
+        }
+        if !sequence && matches!(steps[0], Step::Type { .. } | Step::Key { .. }) {
+            return Ok(json!({"sent":true}));
+        }
+        Ok(json!({"cursor":cursor_json()?,"completed":steps.len()}))
+    }
+}
+
+const MODS: [u16; 3] = [VK_SHIFT, VK_CONTROL, VK_MENU];
+pub(super) fn emergency_release(up: u32, mods: u32) -> Result<()> {
+    let mut failed = false;
+    if matches!(
+        up,
+        MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP
+    ) {
+        failed = send(&[mouse(up, 0)]).is_err();
+    }
+    for (i, vk) in MODS.iter().enumerate().rev() {
+        if mods & (1 << i) != 0 {
+            failed |= send(&[key(*vk, 0, true)]).is_err();
+        }
+    }
+    ensure!(
+        !failed,
+        "Cannot confirm Windows input release. Check the desktop."
+    );
+    Ok(())
+}
+struct Input<'a> {
+    desktop: &'a Desktop,
+    req: &'a Request,
+    up: u32,
+    mods: u32,
+}
+impl Input<'_> {
+    fn pending(&mut self, up: u32) {
+        self.up = up;
+        if let Some(state) = &self.desktop.lease {
+            state.release.store(up, SeqCst);
+        }
+    }
+    fn release(&mut self) -> Result<()> {
+        // Releases are allowed after the lease is revoked. Leave any unconfirmed
+        // release visible to the independent indicator's emergency cleanup.
+        let mouse = emergency_release(self.up, 0);
+        if mouse.is_ok() {
+            self.pending(0);
+        }
+        let keys = emergency_release(0, self.mods);
+        if keys.is_ok() {
+            self.mods = 0;
+            if let Some(state) = &self.desktop.lease {
+                state.modifiers.store(0, SeqCst);
+            }
+        }
+        mouse.and(keys)
+    }
+    fn target(&self, point: Point) -> Result<()> {
+        self.desktop.live()?;
+        ensure!(cursor()? == point, "System pointer could not reach target");
+        if let Some(guard) = &self.req.guard {
+            check_window(Some(guard))?;
+            let p = POINT {
+                x: point.0.into(),
+                y: point.1.into(),
+            };
+            super::check_point(guard, p)?;
+        }
+        Ok(())
+    }
+    fn approach(&self, p: &Pointer) -> Result<Point> {
+        let from = cursor()?;
+        let (Some(x), Some(y)) = (p.x, p.y) else {
+            return Ok(from);
+        };
+        if let Some(path) = &p.motion {
+            path.play(from, (x, y), &self.req.monitors, |at, point| {
+                self.desktop.until(at)?;
+                if let Some(point) = point {
+                    send(&[motion(point, true)?])?;
+                }
+                Ok(())
+            })?;
+        } else if self.up == 0
+            && let Some(state) = &self.desktop.lease
+        {
+            state.x.store(x.into(), SeqCst);
+            state.y.store(y.into(), SeqCst);
+            state.stamp.store(timestamp(), SeqCst);
+        }
+        self.desktop.live()?;
+        send(&[motion((x, y), true)?])?;
+        Ok((x, y))
+    }
+    fn step(&mut self, step: &Step) -> Result<()> {
+        self.desktop.live()?;
+        let p = match step {
+            Step::Wait { ms } => return self.desktop.wait(*ms),
+            Step::Mouseup { .. } => {
+                self.desktop.wait(20)?;
+                return self.release();
+            }
+            Step::Key { focus_id, .. } | Step::Type { focus_id, .. } => {
+                let target = focus::read()?;
+                ensure!(
+                    focus_id.as_ref().is_none_or(|id| *id == target.focus_id)
+                        && self
+                            .req
+                            .guard
+                            .as_ref()
+                            .is_none_or(|g| g.id == target.window.id),
+                    "Focus changed. Run focus again."
+                );
+                return match step {
+                    Step::Key { chord, .. } => {
+                        self.desktop.keyboard(&target, Keys::Chord(&chord.windows))
+                    }
+                    Step::Type {
+                        text,
+                        type_delay_ms,
+                        ..
+                    } => self
+                        .desktop
+                        .type_text(&target, text, type_delay_ms.unwrap_or(0)),
+                    _ => unreachable!(),
+                };
+            }
+            Step::Click(p) | Step::Move(p) | Step::Scroll(p) | Step::Mousedown(p) => p,
+        };
+        let point = self.approach(p)?;
+        if self.up != 0 {
+            return Ok(());
+        }
+        self.target(point)?;
+        if matches!(step, Step::Move(_)) {
+            return Ok(());
+        }
+        if !p.modifiers.is_empty() {
+            check_modifiers()?;
+            let state = self.desktop.lease.as_ref().unwrap();
+            for (i, name) in ["shift", "ctrl", "alt"].iter().enumerate() {
+                if p.modifiers.iter().any(|m| m == name) {
+                    self.mods |= 1 << i;
+                    state.modifiers.store(self.mods, SeqCst);
+                    self.desktop.live()?;
+                    send(&[key(MODS[i], 0, false)])?;
+                }
+            }
+            self.target(point)?;
+        }
+        if matches!(step, Step::Scroll(_)) {
+            self.desktop.live()?;
+            send(&[
+                motion(point, false)?,
+                mouse(MOUSEEVENTF_WHEEL, -120 * i32::from(p.delta.unwrap())),
+            ])?;
+            return self.release();
+        }
+        let (down, up) = match p.button {
+            Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        };
+        for index in 0..p.count {
+            if index > 0 {
+                self.desktop.wait(85)?;
+                send(&[motion(point, true)?])?;
+                self.target(point)?;
+            }
+            // Record the emergency release before dispatch, not after. Pair
+            // the final absolute move with the press in one SendInput call.
+            let events = [motion(point, false)?, mouse(down, 0), mouse(up, 0)];
+            self.pending(up);
+            self.desktop.live()?;
+            let drag = matches!(step, Step::Mousedown(_));
+            let len = if !drag && p.hold_ms == Some(0) { 3 } else { 2 };
+            let sent = dispatch(&events[..len]);
+            if sent != 2 {
+                self.pending(0);
+            }
+            ensure!(
+                sent == len,
+                "System mouse input incomplete. Observe before retrying."
+            );
+            if drag {
+                return self.desktop.wait(25);
+            }
+            if len == 2 {
+                self.desktop.wait(p.hold_ms.unwrap_or(20))?;
+                send(&events[2..])?;
+                self.pending(0);
+            }
+        }
+        self.release()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pixel_centres_and_chord_limits() {
+        // Movement and straight strokes are non-coalescing and never press a button.
+        assert_eq!(unsafe { motion_event(true).Anonymous.mi.dwFlags }, 0xe001);
+        assert_eq!(unsafe { motion_event(false).Anonymous.mi.dwFlags }, 0xc001);
+        for x in -1920..1920 {
+            assert_eq!(
+                (absolute(x, -1920, 3840).unwrap() * 3840) >> 16,
+                i32::from(x) + 1920
+            );
+        }
+        assert!(absolute(1920, -1920, 3840).is_err());
+        assert!(validate_chord(&[17, 16, 65]).is_ok());
+        for bad in [&[17, 17, 65][..], &[1], &[18], &[65, 66], &[]] {
+            assert!(validate_chord(bad).is_err());
+        }
+        assert_eq!(
+            unsafe { key(0, 0xD800, true).Anonymous.ki.dwFlags },
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+        );
+    }
+}

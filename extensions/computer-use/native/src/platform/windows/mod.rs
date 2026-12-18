@@ -1,0 +1,318 @@
+mod bitmap;
+mod events;
+mod focus;
+mod input;
+mod lease;
+mod overlay;
+mod session;
+mod uia;
+
+use crate::{
+    hud::Point,
+    protocol::{Action, Rect, Request, Window},
+};
+use anyhow::{Context, Result, ensure};
+pub use events::EventWait;
+use lease::Lease;
+pub use overlay::overlay;
+use serde::Serialize;
+use serde_json::{Value, json};
+use session::Session;
+use std::{
+    ptr::{null, null_mut},
+    sync::atomic::AtomicBool,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::*,
+    System::{Console::*, Pipes::PeekNamedPipe},
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+
+pub fn execute(req: Request, _: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+    let session = Session::begin(req.session)?;
+    let desktop = Desktop {
+        session,
+        lease: req.lease.as_deref().map(Lease::open).transpose()?,
+        watch_pipe: serve
+            && matches!(
+                req.action,
+                Action::Input(_)
+                    | Action::Sequence { .. }
+                    | Action::WaitUntil
+                    | Action::Inspect
+                    | Action::Uia { .. }
+            ),
+    };
+    desktop.live()?;
+    let input = matches!(
+        req.action,
+        Action::Input(_) | Action::Sequence { .. } | Action::Uia { .. }
+    );
+    ensure!(input || req.after.is_none(), "Invalid capture request");
+    ensure!(
+        input || req.event_wait.is_none() || matches!(req.action, Action::WaitUntil),
+        "Unexpected event wait"
+    );
+    let mut result = match &req.action {
+        Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
+        Action::Screenshot(area) => {
+            check_window(req.guard.as_ref())?;
+            return desktop.capture(*area, vec![]);
+        }
+        Action::Inspect => {
+            uia::inspect(&desktop, req.guard.as_ref().context("Select a UIA window")?)?
+        }
+        Action::WaitUntil => {
+            let spec = req.event_wait.as_ref().context("Missing desktop event")?;
+            events::Listener::subscribe(&desktop, spec, false)?.wait(&desktop)?
+        }
+        Action::Input(_) | Action::Sequence { .. } | Action::Uia { .. } => {
+            if let Some(after) = &req.after {
+                ensure!(after.settle_ms <= 1000, "Invalid settle delay");
+                layout(&after.monitors)?;
+                bitmap::check_area(after.area)?;
+            }
+            let listener = req
+                .event_wait
+                .as_ref()
+                .map(|spec| events::Listener::subscribe(&desktop, spec, true))
+                .transpose()?;
+            desktop.live()?;
+            let mut value = match &req.action {
+                Action::Uia { element, operation } => uia::act(
+                    &desktop,
+                    req.guard.as_ref().context("Select a UIA window")?,
+                    element,
+                    *operation,
+                )?,
+                _ => desktop.input(&req)?,
+            };
+            if let Some(listener) = listener {
+                value["waitFor"] = listener.wait(&desktop).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Input dispatched but event wait failed. Observe before retrying: {e}"
+                    )
+                })?;
+            }
+            value
+        }
+    };
+    if let Some(after) = req.after {
+        return (|| -> Result<_> {
+            desktop.wait(after.settle_ms)?;
+            layout(&after.monitors)?;
+            result["cursor"] = cursor_json()?;
+            let mut prefix = serde_json::to_vec(&result)?;
+            prefix.push(b'\n');
+            desktop.capture(after.area, prefix)
+        })()
+        .map_err(|e| {
+            anyhow::anyhow!("Action completed but capture failed. Observe before retrying: {e}")
+        });
+    }
+    desktop.live()?;
+    Ok(serde_json::to_vec(&result)?)
+}
+
+struct Desktop {
+    session: Session,
+    lease: Option<Lease>,
+    watch_pipe: bool,
+}
+impl Desktop {
+    fn live(&self) -> Result<()> {
+        self.session.check()?;
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        if self.watch_pipe {
+            // A closed SSH or parent pipe revokes a running gesture. In once
+            // mode the end of stdin is normal and not a cancellation signal.
+            ensure!(
+                unsafe {
+                    PeekNamedPipe(
+                        GetStdHandle(STD_INPUT_HANDLE),
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                } != 0,
+                "Computer input cancelled: worker disconnected"
+            );
+        }
+        Ok(())
+    }
+    fn until(&self, end: Instant) -> Result<()> {
+        loop {
+            self.live()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+    fn wait(&self, ms: u16) -> Result<()> {
+        self.until(Instant::now() + Duration::from_millis(ms.into()))
+    }
+
+    fn status(&self, action: &Action) -> Result<Value> {
+        let uia = focus::available();
+        let mut result = json!({
+            "windowsSessionId": self.session.id, "monitors": monitors()?, "cursor": cursor_json()?,
+            "mouse": true, "keyboard": true, "focusAvailable": true, "capture": true,
+            "platform": "win32", "listWindows": true, "uia": uia, "uiaActions": uia, "nativeEvents": true
+        });
+        match action {
+            Action::Windows => result["windows"] = json!(windows()?),
+            Action::Focus => result["focused"] = json!(focus::read()?),
+            _ => (),
+        }
+        Ok(result)
+    }
+}
+
+fn wide(buf: &[u16]) -> String {
+    String::from_utf16_lossy(&buf[..buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len())])
+}
+fn rect(r: RECT) -> Option<Rect> {
+    let width = r.right.checked_sub(r.left)?.try_into().ok()?;
+    let height = r.bottom.checked_sub(r.top)?.try_into().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(Rect {
+        x: r.left.try_into().ok()?,
+        y: r.top.try_into().ok()?,
+        width,
+        height,
+    })
+}
+
+#[derive(Serialize)]
+struct Monitor {
+    id: String,
+    primary: bool,
+    #[serde(flatten)]
+    area: Rect,
+    #[serde(skip)]
+    scale: f32,
+}
+fn monitors() -> Result<Vec<Monitor>> {
+    unsafe extern "system" fn visit(h: HMONITOR, _: HDC, _: *mut RECT, ctx: isize) -> i32 {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of_val(&info) as u32;
+        // cbSize requests MONITORINFOEXW, so pass the entire allocation.
+        if unsafe { GetMonitorInfoW(h, std::ptr::from_mut(&mut info).cast()) } == 0 {
+            return 0;
+        }
+        let Some(area) = rect(info.monitorInfo.rcMonitor) else {
+            return 0;
+        };
+        let (mut dx, mut dy) = (0, 0);
+        if unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) } < 0 || dx == 0 {
+            return 0;
+        }
+        // The callback is synchronous and ctx is the stack-local Vec below.
+        unsafe { &mut *(ctx as *mut Vec<Monitor>) }.push(Monitor {
+            id: wide(&info.szDevice),
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            area,
+            scale: (dx as f32 / 96.).clamp(1., 5.),
+        });
+        1
+    }
+    let mut all = vec![];
+    ensure!(
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(visit),
+                std::ptr::from_mut(&mut all) as isize,
+            )
+        } != 0
+            && !all.is_empty(),
+        "Cannot enumerate monitors"
+    );
+    Ok(all)
+}
+fn layout(expected: &[Rect]) -> Result<Vec<Monitor>> {
+    let current = monitors()?;
+    ensure!(
+        current.len() == expected.len() && current.iter().all(|m| expected.contains(&m.area)),
+        "Displays changed. Observe again."
+    );
+    Ok(current)
+}
+fn cursor() -> Result<Point> {
+    let mut p = POINT::default();
+    ensure!(
+        unsafe { GetCursorPos(&mut p) } != 0,
+        "Cannot access the interactive pointer"
+    );
+    Ok((p.x.try_into()?, p.y.try_into()?))
+}
+fn cursor_json() -> Result<Value> {
+    let (x, y) = cursor()?;
+    Ok(json!({"x":x,"y":y}))
+}
+fn describe(h: HWND) -> Option<Window> {
+    let mut title = [0; 241];
+    let mut bounds = RECT::default();
+    unsafe {
+        if h.is_null()
+            || IsWindowVisible(h) == 0
+            || IsIconic(h) != 0
+            || GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32) <= 0
+            || GetWindowRect(h, &mut bounds) == 0
+        {
+            return None;
+        }
+    }
+    Some(Window {
+        id: (h as isize).to_string(),
+        title: wide(&title),
+        bounds: rect(bounds)?,
+    })
+}
+fn windows() -> Result<Vec<Window>> {
+    unsafe extern "system" fn visit(h: HWND, ctx: isize) -> i32 {
+        // EnumWindows calls synchronously and never retains this pointer.
+        let found = unsafe { &mut *(ctx as *mut Vec<Window>) };
+        if let Some(w) = describe(h) {
+            found.push(w);
+        }
+        (found.len() < 150) as i32
+    }
+    let mut all = vec![];
+    ensure!(
+        unsafe { EnumWindows(Some(visit), std::ptr::from_mut(&mut all) as isize) } != 0
+            || all.len() == 150,
+        "Cannot enumerate windows"
+    );
+    Ok(all)
+}
+fn check_point(guard: &Window, point: POINT) -> Result<()> {
+    let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    ensure!(
+        !root.is_null() && (root as isize).to_string() == guard.id,
+        "Target window is covered. Observe again."
+    );
+    Ok(())
+}
+fn check_window(guard: Option<&Window>) -> Result<()> {
+    if let Some(expected) = guard {
+        let h = expected.id.parse::<isize>()? as HWND;
+        ensure!(
+            describe(h).as_ref() == Some(expected),
+            "Window changed. Observe again."
+        );
+    }
+    Ok(())
+}

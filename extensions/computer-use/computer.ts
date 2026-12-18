@@ -110,14 +110,25 @@ function decode(data: Buffer) {
 }
 
 export async function desktop(target: Target, action: "status" | "windows" | "focus", signal: AbortSignal): Promise<Desktop> {
-  const d: Desktop = decode(await target.invoke({ action }, signal));
-  const windows = action === "windows";
-  if (!Array.isArray(d?.monitors) || !d.monitors.length || !d.monitors.every(isRect)
-    || !Array.isArray(d.notes) || (windows && d.listWindows && !Array.isArray(d.windows))) {
+  const raw = decode(await target.invoke({ action }, signal));
+  if (!Array.isArray(raw?.monitors) || !raw.monitors.length || !raw.monitors.every(isRect)
+    || [raw.capture, raw.mouse, raw.keyboard, raw.focusAvailable, raw.listWindows, raw.uia].some(v => typeof v !== "boolean")
+    || (action === "windows" && raw.listWindows && !Array.isArray(raw.windows))) {
     throw new Error("No valid desktop detected");
   }
+  // The bridge reports observed capabilities. Permission guidance and the
+  // public tool result are owned by the host, not three platform workers.
+  const { platform, inputMonitoring, ...state } = raw;
+  const d: Desktop = { ...state, notes: [] };
+  if (platform === "x11" && !d.mouse) d.notes.push("XTEST unavailable");
+  if (platform === "darwin") {
+    if (!d.capture) d.notes.push("Grant Screen Recording permission");
+    if (!d.mouse || !d.focusAvailable) d.notes.push("Grant Accessibility permission");
+    if (!inputMonitoring) d.notes.push("Grant Input Monitoring permission for the Esc indicator");
+  }
+  if (d.windowsSessionId && !d.uia) d.notes.push("UI Automation unavailable");
   target.bindWindowsSession?.(d.windowsSessionId);
-  if (windows && !d.listWindows) throw new Error("Window listing unavailable. " + d.notes.join(" "));
+  if (action === "windows" && !d.listWindows) throw new Error("Window listing unavailable. " + d.notes.join(" "));
   return d;
 }
 

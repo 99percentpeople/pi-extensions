@@ -5,7 +5,8 @@ import { readSettingsNamespace, registerExtensionSettings, writeSettingsNamespac
 import { resolveWorkspaceFiles } from "@99percentpeople/pi-workspace-files";
 import { desktop, inputActions, parameters, perform, type Args } from "./computer.ts";
 import { Takeover } from "./overlay.ts";
-import { cleanError, resolveTarget, type Target } from "./transport.ts";
+import { ColdNativeCache } from "./artifacts.ts";
+import { cleanError, resolveTarget as workspaceTarget, type Target } from "./transport.ts";
 
 const namespace = "computer-use";
 type Access = "auto" | "view" | "stopped";
@@ -44,7 +45,7 @@ function resultSummary(raw: string): string {
   } catch { return cleanError(raw); }
 }
 
-export default function computerUse(pi: ExtensionAPI): void {
+export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceTarget): void {
   let settings = readSettingsNamespace(namespace, value => {
     const input = value as { readOnly?: boolean; autoCheck?: boolean; visuals?: boolean } | undefined;
     return { readOnly: input?.readOnly === true, autoCheck: input?.autoCheck !== false, visuals: input?.visuals !== false };
@@ -95,7 +96,7 @@ export default function computerUse(pi: ExtensionAPI): void {
         return await work(scope.signal);
       } catch (error) {
         // The worker can detect a switch before the indicator, or run without one.
-        if (generation === scope && active?.windowsEvents && /Windows desktop unavailable:|No interactive Windows desktop/.test(cleanError(error))) {
+        if (generation === scope && active?.windowsEvents && /Windows desktop unavailable:/.test(cleanError(error))) {
           await reset("stopped");
           session?.ui.notify("Computer stopped\nReturn to the unlocked desktop, then /computer start", "warning");
         }
@@ -131,7 +132,7 @@ export default function computerUse(pi: ExtensionAPI): void {
       if (settings.visuals || action === "start" || (target.windowsEvents && !browser)) {
         const d = await desktop(target, "status", signal).catch(error => {
           // A headless browser has no desktop to decorate. Never bypass an indicator startup error.
-          if (!browser || !/No DISPLAY|No interactive Windows desktop|graphical session is required/.test(cleanError(error))) throw error;
+          if (!browser || !/No DISPLAY|No macOS graphical session/.test(cleanError(error))) throw error;
         });
         if (d && settings.visuals) await indicator.show(target, d, signal);
       }
@@ -166,7 +167,7 @@ export default function computerUse(pi: ExtensionAPI): void {
     const signal = generation.signal;
     let label = "";
     try {
-      const target = resolveTarget(pi, ctx.cwd);
+      const target = resolveTarget(pi, ctx.cwd, false, { passive: remoteOnly });
       if (remoteOnly && !target.remote) return;
       label = target.label;
       const d = await desktop(target, "status", signal);
@@ -177,6 +178,7 @@ export default function computerUse(pi: ExtensionAPI): void {
         ctx.ui.notify(statusSummary(target.label, d, session, readOnly), healthy ? "info" : "warning");
       }
     } catch (error) {
+      if (remoteOnly && error instanceof ColdNativeCache) return;
       if (!signal.aborted) ctx.ui.notify(`Computer${label ? "  " + label : ""}  Unavailable\n${cleanError(error)}`, "warning");
     }
   }

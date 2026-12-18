@@ -1,14 +1,13 @@
 import { execFile } from "node:child_process";
-import { DesktopWorker } from "./worker.ts";
-import type { EventWait } from "./observe.ts";
-import { mkdir, readFile, utimes } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { WORKSPACE_FILES_REQUEST_CHANNEL } from "@99percentpeople/pi-workspace-files";
 import type { RemoteExecution } from "../ssh-remote/src/workspace/exec.ts";
+import { prepareNative, type NativeLaunch, type TargetOptions } from "./binary.ts";
+import type { EventWait } from "./observe.ts";
+import { DesktopWorker } from "./worker.ts";
 
 type Remote = Extract<RemoteExecution, { kind: "remote" }>;
-type Platform = "win32" | "linux" | "darwin";
 type Stream = (chunk: Buffer) => void;
 type Request = { action: string; eventWait?: EventWait; [key: string]: unknown };
 export interface Target {
@@ -29,16 +28,15 @@ export function cleanError(value: unknown): string {
   return stripVTControlCharacters(message).replace(/[\x00-\x1f]+/g, " ").trim().slice(0, 500);
 }
 
-function local(file: string, args: string[], input: Buffer, signal: AbortSignal, stream?: Stream, waitMs = 0): Promise<Buffer> {
+function local(file: string, mode: "once" | "overlay", input: Buffer, signal: AbortSignal, stream?: Stream, waitMs = 0): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = execFile(file, args, {
+    const child = execFile(file, [mode], {
       signal, timeout: stream ? 0 : timeoutSeconds * 1000 + waitMs, maxBuffer: maxBytes, windowsHide: true, encoding: "buffer",
     }, (error, stdout, stderr) => {
       if (error) reject(new Error(cleanError(stderr.toString()) || error.message));
       else resolve(stdout);
     });
     if (stream) child.stdout?.on("data", stream);
-    // Missing runtimes and early exits can close the pipe before the script is consumed.
     child.stdin?.on("error", () => {});
     child.stdin?.end(input);
   });
@@ -68,23 +66,24 @@ async function run(remote: Remote, command: string, input: Buffer, signal: Abort
   }
 }
 
-async function platform(remote: Remote | undefined, signal: AbortSignal): Promise<Platform> {
-  if (!remote) {
-    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") return process.platform;
-  } else if (remote.platform === "windows") return "win32";
-  else {
-    const os = (await run(remote, "uname -s", Buffer.alloc(0), signal)).toString().trim();
-    if (os === "Darwin") return "darwin";
-    if (os === "Linux") return "linux";
+async function prepare(remote: Remote | undefined, options: TargetOptions, signal: AbortSignal) {
+  const execute = remote ? (command: string, input?: Buffer) => {
+    signal.throwIfAborted();
+    return run(remote, command, input ?? Buffer.alloc(0), signal, undefined, input ? 95_000 : 0);
+  } : undefined;
+  let platform: string = process.platform;
+  if (remote?.platform === "windows") platform = "win32";
+  else if (execute) {
+    const os = (await execute("uname -s")).toString().trim();
+    platform = os === "Darwin" ? "darwin" : os === "Linux" ? "linux" : "unsupported";
   }
-  throw new Error("Unsupported desktop platform");
+  if (platform !== "win32" && platform !== "linux" && platform !== "darwin") throw new Error("Unsupported desktop platform");
+  return prepareNative(execute, options, platform === "win32" ? (remote?.shell === "pwsh" ? "pwsh" : "powershell") : platform, signal);
 }
 
-const assets = { win32: "windows.ps1", linux: "linux.py", darwin: "macos.swift", browser: "dom.cjs" };
-
-export function createTarget(remote?: Remote, reuse = false): Target {
+export function createTarget(remote?: Remote, reuse = false, options: TargetOptions = {}): Target {
   const windows = remote ? remote.platform === "windows" : process.platform === "win32";
-  let system: Platform | undefined;
+  let binary: NativeLaunch | undefined;
   let worker: DesktopWorker | undefined;
   let duplex = reuse && (!remote || remote.duplex === true);
   let closed = false;
@@ -106,42 +105,28 @@ export function createTarget(remote?: Remote, reuse = false): Target {
     label: remote ? cleanError(remote.target) : "local",
     remote: !!remote,
     async invoke(request, signal, stream) {
-      signal.throwIfAborted();
       const browser = request.action === "tabs" || request.action === "dom";
       const waitMs = request.eventWait?.timeoutMs ?? 0;
-      const kind = browser ? "browser" : (system ??= await platform(remote, signal));
-      const visual = request.action === "overlay";
       const control = request.action === "dismiss" || request.action === "renew";
-      if (visual || control || request.lease !== undefined) {
-        if (typeof request.lease !== "string" || !/^[a-f0-9]{32}$/.test(request.lease)) throw new Error("Invalid indicator ID");
-        if (control && !windows) {
-          const dir = "/tmp/pi-computer-" + request.lease;
-          const renew = request.action === "renew";
-          if (remote) return run(remote, renew ? "touch -c " + dir : "mkdir " + dir + "/stop", Buffer.alloc(0), signal);
-          if (renew) await utimes(dir, new Date(), new Date());
-          else await mkdir(dir + "/stop");
-          return Buffer.alloc(0);
-        }
+      const overlay = request.action === "overlay" || control;
+      if ((overlay || request.lease !== undefined) && (typeof request.lease !== "string" || !/^[a-f0-9]{32}$/.test(request.lease))) {
+        throw new Error("Invalid indicator ID");
       }
-      const payload = Buffer.from(JSON.stringify({ ...request, remote: !!remote, windowsSessionId: browser ? undefined : windowsSessionId })).toString("base64");
-      const persistent = duplex && !visual && !control && kind !== "browser";
-      if (!visual && !control && closed) throw new Error("Desktop session closed");
-      const filename = (visual || control ? "overlay-" : "") + assets[kind];
-      const sourceCode = async () => {
-        const source = await readFile(new URL("./helpers/" + filename, import.meta.url), "utf8");
-        if (kind === "win32" && !control) {
-          const guard = await readFile(new URL("./helpers/session-windows.cs", import.meta.url), "utf8");
-          return source.replace("// __SESSION_GUARD__", () => guard);
-        }
-        if (kind !== "linux" || !(persistent || (request.action === "screenshot" && request.lease))) return source;
-        return await readFile(new URL("./helpers/capture-linux.py", import.meta.url), "utf8") + "\n" + source;
+      // Dismissal must work while the worker closes. Recheck after every
+      // asynchronous preparation step, especially a first-use download.
+      const check = () => {
+        signal.throwIfAborted();
+        if (closed && !control) throw new Error("Desktop session closed");
       };
-      if (persistent) {
+      check();
+      const native = binary ??= await prepare(remote, options, signal);
+      check();
+      const payload = Buffer.from(JSON.stringify({ ...request, remote: !!remote, windowsSessionId: browser ? undefined : windowsSessionId })).toString("base64");
+      if (duplex && !overlay) {
         if (!worker) {
-          const bootstrap = (await sourceCode()).replace("__REQUEST__", Buffer.from('{"action":"serve","features":true}').toString("base64"));
-          signal.throwIfAborted();
-          if (closed) throw new Error("Desktop session closed");
-          worker = new DesktopWorker(kind, bootstrap, signal, remote);
+          const launch = remote ? native.command("serve") : await native.local(signal);
+          check();
+          worker = new DesktopWorker(launch, signal, remote);
           try {
             const hello = await worker.ready;
             inlineRegion = hello.toString() === "region-v1";
@@ -149,10 +134,10 @@ export function createTarget(remote?: Remote, reuse = false): Target {
           } catch (error) {
             await worker.close();
             worker = undefined;
-            signal.throwIfAborted();
-            if (!remote || closed) throw error;
-            // Some shell launchers buffer stdin until EOF. No desktop request
-            // has been sent yet, so a one-shot launch remains safe here.
+            check();
+            if (!remote) throw error;
+            // A buffering SSH launcher can only use once. No request has
+            // crossed the pipe yet, so no input can have been dispatched.
             duplex = false;
           }
         }
@@ -165,45 +150,23 @@ export function createTarget(remote?: Remote, reuse = false): Target {
             throw new Error(cleanError(error));
           }
           // A complete error frame is a request failure, not a broken pipe.
-          // Successful replies always start with a JSON object or PNG signature.
           if (reply[0] === 0x21) throw new Error(cleanError(reply.subarray(1, 4097).toString()));
           return reply;
         }
       }
-      const source = await sourceCode();
-      const input = Buffer.from(source.replace("__REQUEST__", payload));
-      let file: string;
-      let args: string[];
-      if (windows && (!browser || remote)) {
-        file = remote?.shell === "pwsh" ? "pwsh.exe" : "powershell.exe";
-        const loader = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" +
-          "$src=[Console]::In.ReadToEnd();" + (browser
-            ? "$src | node.exe --input-type=commonjs -; exit $LASTEXITCODE"
-            : "try { & ([ScriptBlock]::Create($src)) } catch { [Console]::Error.WriteLine($_.Exception.Message);exit 1 }");
-        args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(loader, "utf16le").toString("base64")];
-      } else if (browser) {
-        file = remote || process.versions.bun ? "node" : process.execPath;
-        args = ["--input-type=commonjs", "-"];
-      } else if (kind === "darwin") {
-        file = "/usr/bin/swift";
-        args = ["-"];
-      } else {
-        file = "/usr/bin/python3";
-        args = ["-I", "-"];
-      }
-      // argv is constant except the fixed loader and validated session IDs. All
-      // model input is JSON carried inside stdin, never a shell argument.
+      const mode = overlay ? "overlay" : "once";
+      const launch = remote ? native.command(mode) : await native.local(signal);
+      check();
+      const input = Buffer.from(payload + "\n");
+      const result = remote ? await run(remote, launch, input, signal, stream, waitMs)
+        : await local(launch, mode, input, signal, stream, waitMs);
       signal.throwIfAborted();
-      const output = remote
-        ? await run(remote, [file, ...args].join(" "), input, signal, stream, waitMs)
-        : await local(file, args, input, signal, stream, waitMs);
-      signal.throwIfAborted();
-      return output;
+      return result;
     },
   };
 }
 
-export function resolveTarget(pi: ExtensionAPI, cwd: string, reuse = false): Target {
+export function resolveTarget(pi: ExtensionAPI, cwd: string, reuse = false, options: TargetOptions = {}): Target {
   const claims: RemoteExecution[] = [];
   pi.events.emit("@99percentpeople/pi-ssh-remote/exec-v1", {
     version: 1, claim: (execution: RemoteExecution) => claims.push(execution),
@@ -211,11 +174,11 @@ export function resolveTarget(pi: ExtensionAPI, cwd: string, reuse = false): Tar
   if (claims.length > 1) throw new Error("Multiple SSH Remote executors");
   const claim = claims[0];
   if (claim?.kind === "unavailable") throw new Error(claim.reason);
-  if (claim?.kind === "remote") return createTarget(claim, reuse);
+  if (claim?.kind === "remote") return createTarget(claim, reuse, options);
   // Earlier SSH Remote releases already claim file I/O, even during failures.
   // Never operate the local desktop when an incompatible remote is active.
   let claimed = false;
   pi.events.emit(WORKSPACE_FILES_REQUEST_CHANNEL, { version: 1, cwd, claim: () => { claimed = true; } });
   if (claimed) throw new Error("No remote desktop executor. Update SSH Remote to 0.8.0 or newer (exec-v1) and reload Pi. Local desktop access is blocked for this workspace.");
-  return createTarget(undefined, reuse);
+  return createTarget(undefined, reuse, options);
 }

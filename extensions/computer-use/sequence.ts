@@ -13,6 +13,17 @@ function timing({ durationMs, moveSteps, easing, mode }: Step | Args) {
   return custom;
 }
 
+// Absolute offsets avoid accumulating per-event latency. Send fractions rather
+// than stale pixel positions: the bridge samples the real pointer at dispatch.
+export function schedule(fractions: number[], durationMs?: number) {
+  const timed = durationMs !== undefined;
+  const endUs = timed ? durationMs * 1000 : Math.round(fractions.length * 1_000_000 / 60);
+  const samples = fractions.map((value, i) => [
+    Math.round(timed ? endUs * (i + 1) / (fractions.length + 1) : i * 1_000_000 / 60), value,
+  ] as const);
+  return { samples, endUs, minDistance: timed ? 0 : 8 };
+}
+
 export function pointerCommand(step: Step | Args, from: Point | undefined, to: Point | undefined, animated: boolean) {
   const { action, button, count, mode, delta } = step;
   if (action === "scroll" && !delta) throw new Error("Use a nonzero scroll delta");
@@ -20,11 +31,11 @@ export function pointerCommand(step: Step | Args, from: Point | undefined, to: P
   if (!to && (mode || custom)) throw new Error("Movement options require x and y");
   if (step.holdMs !== undefined && (!Number.isInteger(step.holdMs) || step.holdMs < 0 || step.holdMs > 5000)) throw new Error("holdMs must be 0–5000");
   const nativeAction = action === "doubleclick" ? "click" : action;
-  const motion = to && mode !== "instant" && (custom || animated || mode === "smooth")
+  const fractions = to && mode !== "instant" && (custom || animated || mode === "smooth")
     ? travel(from, to, nativeAction === "click" ? "quick" : "normal", step) : undefined;
-  const durationMs = custom ? step.durationMs ?? Math.round(((motion?.length ?? 0) + 1) * 1000 / 60) : undefined;
+  const durationMs = custom ? step.durationMs ?? Math.round(((fractions?.length ?? 0) + 1) * 1000 / 60) : undefined;
   return {
-    action: nativeAction, ...to, motion, durationMs, holdMs: step.holdMs, button: button ?? "left",
+    action: nativeAction, ...to, motion: fractions && schedule(fractions, durationMs), holdMs: step.holdMs, button: button ?? "left",
     count: action === "doubleclick" ? 2 : count ?? 1, delta, modifiers: pointerModifiers(step.modifiers),
   };
 }
@@ -129,7 +140,7 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       }, cursor, point, animated || !!held);
       if (action === "mousedown") held = command.button;
       if (point) cursor = point;
-      duration += (command.durationMs ?? (command.motion?.length ?? 0) * 1000 / 60)
+      duration += (command.motion?.endUs ?? 0) / 1000
         + (delta ? Math.abs(delta) * 40 : 50) + (command.holdMs ?? 0) * command.count
         + (command.count === 2 ? 100 : 0);
       return command;

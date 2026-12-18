@@ -36,9 +36,8 @@ pi install npm:@99percentpeople/pi-computer-use
 
 Restart Pi or use `/reload` in an existing session. Local control needs no
 SSH plugin. Check the [desktop requirements](#desktop-requirements) on the
-machine whose desktop you want to use. If you prefer to run from source, use
-`pi -e ./extensions/computer-use/index.ts` from the repository root instead
-of installing a second copy.
+machine whose desktop you want to use. To use a checkout instead, [build the
+bridge for your target](#building-from-source) before loading the extension.
 
 **1. Check the target.** Run `/computer status` in Pi. This does not open a
 control session, capture pixels or move the pointer. Example Windows output:
@@ -66,7 +65,7 @@ and see the screenshot or full tool response.
 
 For remote use, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote)
 0.8.0 or newer on the Pi host with `pi install npm:@99percentpeople/pi-ssh-remote`.
-Alternatively, load both extensions from the same repository checkout:
+Alternatively, after building the target bridge, load both extensions from the same checkout:
 
 ```sh
 pi -e ./extensions/computer-use/index.ts -e ./extensions/ssh-remote/index.ts
@@ -165,7 +164,7 @@ indicator and restores the native cursor. If a lost connection prevents dismissa
 35 seconds without renewal.
 
 - Windows captures opaque RGB pixels, not a cursor or an alpha mask. The
-  default helper verifies exclusion of every indicator layer after the first
+  worker verifies exclusion of every indicator layer after the first
   composed frame. Other recording and screen-sharing apps may also omit the
   indicator. If exclusion is unavailable, the screenshot fails with an
   explanation. Marks drawn by the application itself, such as a brush preview,
@@ -173,8 +172,7 @@ indicator and restores the native cursor. If a lost connection prevents dismissa
 - X11 uses XComposite to render the mapped windows in stacking order,
   skipping the indicator windows. Compositor-specific effects such as
   shadows and background blur may differ from the displayed desktop.
-- On macOS 14 and later ScreenCaptureKit filters out the indicator windows.
-  Older macOS versions use non-shareable indicator panels.
+- On macOS, ScreenCaptureKit filters out the indicator windows.
 
 **Control indicator** is enabled by default in `/99settings`. If it cannot
 start, desktop observation and input fail with an error. Disabling the indicator also disables its
@@ -182,22 +180,126 @@ Esc shortcut. Use `/computer stop` to exit in that case.
 
 ## Desktop requirements
 
-The packaged extension needs no additional npm runtime dependencies. Pi provides
-its APIs, TUI and TypeBox. The settings and workspace adapters and synchronous
-PNG codec are bundled. Bun is only needed to build from source.
+The native bridge supports x64 and ARM64 on Linux X11, Windows and macOS 14+.
+An SSH target needs no Rust, Python, Swift, Node.js, npm or internet access.
+The same executable provides desktop operations, the independent indicator
+and [read-only Chromium inspection](#read-only-browser-inspection).
 
-Install the following on the machine whose desktop you want to use. The optional
-[Chromium inspector](#read-only-browser-inspection) also needs Node.js 22.4+ there.
+### On-demand npm delivery
 
-| Platform | Requirements |
-| --- | --- |
-| Linux X11 | System Python 3 at /usr/bin/python3, an authenticated DISPLAY, XRandR, XTEST (libXtst), xdotool, xprop and xwininfo. Non-ASCII typing also uses xmodmap. The indicator uses GTK 3, PyGObject with Cairo for /usr/bin/python3 and X Shape (libXext) with XFixes 4+ and XComposite 0.2+. With the indicator disabled, screenshots use GDK 3 or, if unavailable, ImageMagick `import`. Without a compositor the glow becomes a narrow colored border. Native Wayland is unsupported. |
-| Windows | Windows 10 1703+ or 11 with an interactive unlocked desktop, PowerShell, Windows Forms and System.Drawing. UIA needs UIAutomationClient and UIAutomationTypes. The indicator uses WPF. Screenshots with the indicator enabled require Windows 10 version 2004+ and desktop composition. |
-| macOS | macOS 10.15+ with Swift from Xcode Command Line Tools, Screen Recording and Accessibility access for the launching app. Use Swift 5.9+ with the macOS 14 SDK or later on macOS 14+. The first Swift run may take longer. |
+Install only `@99percentpeople/pi-computer-use`. The main package contains no
+executable or install hook. It pins six versions of **one** companion package,
+`@99percentpeople/pi-computer-use-native`. For example, extension `X.Y.Z`
+uses `X.Y.Z-linux-x64` on Linux x64 and `X.Y.Z-darwin-arm64` on Apple Silicon.
+The other suffixes are `linux-arm64`, `darwin-x64`, `win32-x64` and `win32-arm64`.
+The version is exact; no lookup of `latest` or a platform tag is involved.
 
-For Debian or Ubuntu X11, install the desktop dependencies with
-`sudo apt install python3 x11-xserver-utils x11-utils xdotool python3-gi python3-gi-cairo gir1.2-gtk-3.0 libxext6 libxtst6 libxfixes3 libxcomposite1`.
-The plugin never installs software during detection.
+- Pi selects the **target** OS and CPU, not necessarily its own. Automatic SSH
+  checks only use an already verified remote cache. They never download,
+  create directories, upload a file or open a control session.
+- An explicit request, including `/computer status`, can populate a missing
+  cache. A remote hit needs no host copy. Otherwise Pi checks its own cache
+  and, on a miss, fetches only that target's tarball over HTTPS from
+  `registry.npmjs.org`. This direct request does not run npm, use `.npmrc`,
+  follow redirects or execute package scripts. The host needs network access
+  for the first download. A verified cached copy works offline.
+- The extension checks the pinned archive size and SHA-512 before decompression,
+  then the binary size and SHA-256. It writes only the executable to a private
+  cache, verifies it before launch and uploads it over the active SSH executor
+  only if needed. Cache locations are `~/.cache/pi-computer/<sha256>/pi-computer`
+  on Unix and `%LOCALAPPDATA%\pi-computer\<sha256>\pi-computer.exe` on Windows.
+  Close the session before removing obsolete cache entries. If a host checksum
+  fails, remove the affected entry and explicitly request status again. There
+  is no script fallback and a failed SSH target never selects the local desktop.
+
+### macOS 14 or newer
+
+Earlier macOS versions are no longer supported.
+
+- Use the same user's unlocked console session. In Privacy & Security, allow
+  Screen Recording for screenshots, Accessibility for input and focus, and
+  Input Monitoring for the indicator's physical Esc check. Status reports
+  missing permissions without requesting them. SSH does not confer access.
+- Quartz uses global screen points. ScreenCaptureKit returns one PNG pixel per
+  point, including on Retina displays. During control the worker checks the
+  owner's PID and every panel ID before excluding them. If any panel cannot
+  be identified, capture fails rather than returning an unfiltered screenshot.
+- Accessibility identifies the focused window and element. Literal text is
+  refused if the element is protected or its protection cannot be determined.
+  The independent AppKit indicator never takes focus. Esc, desktop loss or
+  35 seconds without renewal ends control. Preview lasts at most 12 seconds.
+- Packaged Intel and Apple Silicon helpers are ad hoc signed, not notarized.
+  No Swift or Rust installation is needed on the target. Automatic SSH probes
+  never install binaries. The first explicit request can populate
+  `~/.cache/pi-computer/<sha256>/pi-computer` using the target's BSD `stat`,
+  `shasum -a 256`, `mktemp` and `mv`.
+
+### Windows
+
+Use the [same unlocked interactive session](#windows-same-session-only) on Windows 10 or 11.
+
+- The native worker uses Win32 for monitor and window discovery, keyboard
+  focus, GDI screenshots, `SendInput`, and WinEvent window and focus waits.
+  It uses UI Automation to refine focus identity and detect protected fields.
+  Literal typing is refused when protection status cannot be determined.
+- `pi-computer.exe overlay` runs independently of the worker. Per-monitor
+  layered windows show the indicator without taking focus. The worker checks
+  the session, shared lease and HUD process before input. Esc, lock or loss of
+  the interactive desktop ends control. The HUD expires without renewal after
+  35 seconds and releases outstanding buttons and pointer modifiers. Captures
+  with the indicator enabled require working display affinity on Windows 10
+  2004+ or Windows 11. They fail if exclusion cannot be confirmed.
+- `inspect`, `uia` and control waits use native Windows UI Automation (COM).
+  The worker subscribes to structure and property changes and checks the
+  baseline before sending input. It never replays an operation or falls back
+  to a mouse click. Local desktop control needs neither PowerShell nor .NET.
+- Releases include x64 and ARM64 executables. Windows SSH uses PowerShell to
+  detect architecture, check cache permissions and verify the SHA-256 before
+  launch. Automatic probes do not install files. The first explicit request
+  can upload the executable to
+  `%LOCALAPPDATA%\pi-computer\<sha256>\pi-computer.exe`. A mismatched
+  executable, reparse point or unsafe cache ACL is rejected. No Rust toolchain
+  or network download is required on the target.
+
+### Linux X11
+
+Use an authenticated X11 display. Neither the worker nor the indicator needs
+GTK, Cairo or desktop command-line tools.
+
+- The Rust worker handles monitors, windows, focus, screenshots, mouse and
+  keyboard input. It speaks X11 directly (RandR 1.5, XTEST for input) and does
+  not shell out to xdotool or xmodmap. Use a standard X11 keyboard layout;
+  extended groups, input methods and lock states can affect text entry.
+- The indicator runs in a separate `pi-computer overlay` process. It draws the
+  banner, border and arrow with built-in vector shapes. X Shape 1.1, XFixes 4+,
+  XComposite 0.2+ and Render are required. Without an active compositor the
+  glow becomes a thin border. Native Wayland is not supported.
+- The worker checks that the indicator's private Unix socket is live before
+  input. Dismissal and renewal work independently of the worker, including
+  over one-shot SSH transports. Esc stops control; a lost connection expires
+  after 35 seconds without renewal.
+- Release builds include static Linux x64 and arm64 binaries. Remote targets
+  need neither Cargo nor network access. SSH automatic checks never install
+  files. On the first explicit desktop request (including `status`), Pi checks
+  `uname -m` and the packaged SHA-256, then uploads a missing worker over
+  the current executor to `~/.cache/pi-computer/<sha256>/pi-computer`.
+  This needs a writable, executable cache and standard Linux shell utilities
+  (`sha256sum`, `stat`, `mktemp`, `mv`). The worker is verified before launch.
+  Old versions can be removed from this cache after closing the session.
+
+### Building from source
+
+A checkout uses the local `native/bin/<target>/` builds, not published npm
+artifacts. With Bun, Rust and the platform build tools installed, build the
+host architecture before loading the extension. To build for SSH, pass the
+installed Rust triple to `build:native`, e.g. `aarch64-unknown-linux-musl`.
+macOS builds require a recent Apple SDK and `codesign`. The JS build packages
+only existing native builds and does not invoke Cargo.
+
+```sh
+bun run --cwd extensions/computer-use build:native
+pi -e ./extensions/computer-use/index.ts
+```
 
 ## Screen coordinates
 
@@ -394,7 +496,7 @@ once. The existing `click` with `count: 2` also performs a double-click.
 `durationMs` (1–5000) controls movement time, not how long a button stays
 down. `moveSteps` (1–240) sets the number of samples including the final
 point, and `easing` selects `linear` or `easeInOut` (default). With only a
-duration, the helper targets about 60 samples/second, capped at 240. Actual
+duration, Pi plans about 60 samples/second, capped at 240. Actual
 timing depends on the OS. Use `mode: "instant"` instead of timing parameters
 to jump. These options can be defaults on a sequence, or set per positioned
 step. An instant step skips inherited timings; explicit step timings override
@@ -541,7 +643,12 @@ example focus ID with the one returned by the target.
   Enter can submit a form, message or command. Focus is checked again between
   lines, but that cannot undo submission. Use `key` separately for Tab.
   `typeDelayMs` (0–1000) requests a delay between Unicode code points; omit
-  for native speed. Focus checks and system scheduling affect actual speed.
+  for native speed. On Windows, a `type` step containing any non-ASCII text
+  sends one Unicode code point per `SendInput` call with at least 8 ms
+  between characters, even at `typeDelayMs: 0`. Pure ASCII retains the fast
+  path. No clipboard or input method switching is involved. Focus checks and
+  system scheduling affect actual speed. `sent` confirms injection, not what
+  the editor accepted. Verify the result before sending any more text.
   A single type action and a sequence have an estimated 18 s input budget.
   Example: `{"action":"type","text":"first line\nsecond line","typeDelayMs":25,"focusId":"FOCUS_ID"}`.
   The result omits
@@ -566,6 +673,9 @@ example focus ID with the one returned by the target.
 depth 15). Entries include role, name, focus, enabled state and, when available,
 `automationId`, bounds, `toggle` or `selected`. Password subtrees are omitted.
 Custom-drawn controls may not expose UIA. Labels are untrusted data.
+The bridge reports `truncated: true` and withholds action references
+when a traversal hits its limit or cannot determine password protection.
+It will not use an incomplete tree to confirm a wait or operate a control.
 
 For a visible, enabled control use its current `element` and one of its
 `operations`: `invoke` activates the control, `toggle` advances its state,
@@ -613,20 +723,34 @@ window/focus waits, `captureAfter` and `verifyChange`.
   Confirm desktop focus separately before typing. Visible page content can
   still be sensitive. Only fixed read-only CDP queries are sent. No JavaScript
   is evaluated in the page.
-- The browser helper needs Node 22.4+ on the target. Set
-  `PI_COMPUTER_CDP_PORT` in Pi's environment to change the default port 9222.
-  On a headless target, `tabs` and `dom` can open a browser-only session
+- Set `PI_COMPUTER_CDP_PORT` in Pi's environment to change the default port
+  9222. The native worker connects directly to `127.0.0.1` on the **target**
+  without using proxies, following redirects or trusting advertised debugger
+  URLs. It returns at most 100 page IDs and titles. `dom` checks the ID against
+  a fresh list, then sends only `DOM.getDocument` and a `DOM.querySelector`
+  for `:focus`. It omits password labels and editable subtrees. Each request
+  has an eight-second deadline. The native limits are 2 MiB for the page
+  list, 16 MiB per WebSocket message and 32 levels of visible DOM output.
+- On a headless target, `tabs` and `dom` can open a browser-only session
   without a display. Desktop actions still require an interactive desktop.
 
 ## Helper lifecycle
 
-During a control or view session, desktop observations, input and PNGs share
-one Python, PowerShell or Swift process. A versioned greeting precedes any
-request. Requests are serialized; replies have a byte length, including raw
+The TypeScript extension on the Pi host handles permissions, session policy,
+coordinates, gesture timing and easing, observation, verification and results.
+It sends a complete plan with timed motion fractions in one request. The Rust
+bridge samples the actual pointer at dispatch, checks local safety conditions
+and executes the plan without per-frame SSH round trips. Sensitive UIA and
+browser content is filtered on the target before crossing the pipe.
+
+During a control or view session, desktop observations, input, PNGs and Windows
+UIA operations share one worker. A versioned greeting precedes any request.
+Requests are serialized; replies have a byte length, including raw
 binary PNGs. Each request still checks current desktop state. A successful
 sequence reports completed steps, not whether an app acted on each event.
 The indicator and its watchdog remain independent. Passive probes outside a
-session and Chromium CDP commands use one-shot helpers.
+session use one-shot helpers. Chromium CDP reuses the worker but opens a fresh
+loopback connection per query.
 
 Stop, agent end, cancellation and workspace changes close the pipe. A failed
 worker never retries dispatched input. A subsequent call can start a fresh
@@ -646,7 +770,8 @@ Use the matching SSH Remote source in this repository. It implements
 `@99percentpeople/pi-ssh-remote/exec-v1`. Older file-only integrations are
 rejected to prevent accidental local input. Connect with `/ssh devbox:~/project`
 or a configured channel such as `/ssh paxri/devbox:~/project`. Startup, restore
-and successful connections trigger a non-blocking desktop check. It checks
+and successful connections trigger a non-blocking desktop check if the verified
+bridge is already cached remotely. It checks
 keyboard, focus, mouse and capture capabilities silently on success without reading
 the focused control, sending input or accessing screen pixels.
 It does not certify the target application's permissions.
@@ -659,7 +784,7 @@ shows the Windows Session number; the `status` tool result includes `windowsSess
 This is separate from the tool's `idle`, `active` or `stopped` lifecycle.
 A normal Windows OpenSSH service shell often runs in Session 0. You can still
 use its commands and files, but it cannot control the signed-in desktop. No
-bridge, scheduled task, privilege change or session switching is performed.
+session transfer, scheduled task, privilege change or session switching is performed.
 
 The worker and indicator check the session ID, active/unlocked WTS state and
 whether the thread's Default desktop is receiving input. These checks also

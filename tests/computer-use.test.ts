@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,12 +14,97 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
+import { unixCache } from "../extensions/computer-use/binary.ts";
+import { schedule } from "../extensions/computer-use/sequence.ts";
+import type { ResolveArtifact } from "../extensions/computer-use/artifacts.ts";
+import { windowsArchitecture, windowsCache } from "../extensions/computer-use/windows-cache.ts";
 import { perform, type Args } from "../extensions/computer-use/computer.ts";
 import { approach, coordinate, geometry, travel, type Desktop, type Focus } from "../extensions/computer-use/coordinates.ts";
 import { chord, literal } from "../extensions/computer-use/keyboard.ts";
 import { createTarget, resolveTarget } from "../extensions/computer-use/transport.ts";
 import { RemoteProcessRunner } from "../extensions/ssh-remote/src/transport/client.ts";
 import { registerWorkspaceExec, SSH_EXEC_REQUEST } from "../extensions/ssh-remote/src/workspace/exec.ts";
+
+test("live isolated Chromium: native CDP reads a headless profile locally and over both SSH transports without Node", {
+  skip: process.env.PI_TEST_COMPUTER_CDP !== "1" || process.platform !== "linux", timeout: 45_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "computer-cdp-"));
+  const profile = join(root, "profile");
+  const file = join(root, "fixture.html");
+  await writeFile(file, `<!doctype html><title>Pi CDP fixture</title>
+    <input aria-label="omitted-name" value="omitted-value" type="password">
+    <input id="entry" autofocus value="omitted-value">
+    <textarea>omitted-initial</textarea><p contenteditable>omitted-editable</p>
+    <button aria-label="Example action">Read only 中文 😀</button>
+    <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>`);
+  const chrome = spawn(process.env.PI_TEST_CHROMIUM || "chromium", ["--headless=new", "--no-first-run", "--no-default-browser-check",
+    "--disable-background-networking", "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=0", "--user-data-dir=" + profile, pathToFileURL(file).href], { stdio: "ignore" });
+  const runner = new RemoteProcessRunner();
+  const original = process.env.PI_COMPUTER_CDP_PORT;
+  t.after(async () => {
+    if (original === undefined) delete process.env.PI_COMPUTER_CDP_PORT;
+    else process.env.PI_COMPUTER_CDP_PORT = original;
+    runner.dispose();
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      const done = once(chrome, "exit");
+      chrome.kill();
+      await done;
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  let port = 0;
+  for (let i = 0; !port && i < 100; i++) {
+    const text = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
+    port = Number(text.split("\n")[0]);
+    assert.equal(chrome.exitCode, null, "Chromium failed to start");
+    if (!port) await delay(100);
+  }
+  assert.ok(port > 0);
+  process.env.PI_COMPUTER_CDP_PORT = String(port);
+  const binary = fileURLToPath(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  const onceNative = (req: object) => JSON.parse(execFileSync(binary, ["once"], {
+    input: Buffer.from(JSON.stringify({ ...req, port })).toString("base64") + "\n",
+    env: { PATH: "", DISPLAY: "", HTTP_PROXY: "http://example.invalid" }, timeout: 10_000,
+  }).toString());
+  let tab: string | undefined;
+  for (let i = 0; !tab && i < 50; i++) {
+    tab = onceNative({ action: "tabs" }).tabs.find((p: any) => p.title === "Pi CDP fixture")?.id;
+    if (!tab) await delay(100);
+  }
+  assert.ok(tab);
+  const reference = onceNative({ action: "dom", tab });
+  assert.doesNotMatch(JSON.stringify(reference), /omitted-|fixture\.html|attachShadow/);
+  assert.match(JSON.stringify(reference), /Read only 中文 😀/);
+  assert.match(JSON.stringify(reference), /Shadow text/);
+  assert.equal(reference.truncated, false);
+  let uploads = 0;
+  for (const mode of ["local", "serve", "once"]) {
+    const launches: string[] = [];
+    const target = createTarget(mode === "local" ? undefined : { kind: "remote", platform: "unix", target: "devbox", shell: "sh", duplex: mode === "serve",
+      run(command, options) {
+        assert.doesNotMatch(command, /node|python|swift|debugger|fixture\.html/);
+        if (command.includes("mktemp")) uploads++;
+        const launch = command.match(/exec "\$bin" (serve|once)/)?.[1];
+        if (launch) launches.push(launch);
+        return runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: root, DISPLAY: "" } }, options);
+      },
+    }, true);
+    const read = (args: Args) => perform(target, args, t.signal);
+    try {
+      const list = (await read({ action: "tabs" })).data as { tabs: { id: string; title: string }[] };
+      assert.deepEqual(list.tabs.find(p => p.id === tab), { id: tab, title: "Pi CDP fixture" });
+      await assert.rejects(read({ action: "dom", tab: "../invalid" }), /Unknown tab ID/);
+      await assert.rejects(read({ action: "dom", tab: "missing" }), /Unknown tab ID/);
+      if (mode !== "local") await assert.rejects(read({ action: "status" }), /No DISPLAY/);
+      const result = await read({ action: "dom", tab });
+      assert.deepEqual(result.data, reference);
+      if (mode === "serve") assert.deepEqual(launches, ["serve"]);
+      if (mode === "once") assert.deepEqual(launches, Array(5).fill("once"));
+    } finally { await target.close?.(); }
+  }
+  assert.equal(uploads, 1);
+});
 
 test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 45_000,
@@ -38,6 +125,7 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
       document.onmousedown = e => { down = performance.now(); downs++; stats(); if (e.shiftKey && e.ctrlKey) document.querySelector('output').textContent = 'Modified' }
       document.onmouseup = () => { ups++; stats() }
       document.ondblclick = () => { doubles++; stats() }
+      document.onwheel = () => { document.querySelector('span').textContent = 'Scrolled' }
       document.onmousemove = e => {
         if (e.buttons === 1 && performance.now() - down >= 120) document.querySelector('span').textContent = 'Held'
       }
@@ -81,8 +169,19 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   const { tabs } = (await invoke({ action: "tabs" })).data as { tabs: { title: string; id: string }[] };
   const tab = tabs.find(p => p.title.includes("Pi desktop test"))!.id;
   const dom = async () => JSON.stringify((await invoke({ action: "dom", tab })).data);
-  const before = await dom();
-  assert.match(before, /Click me/);
+  // The native worker can read the DOM before Chromium consumes the last
+  // XTEST event. Wait for the observed state, never repeat the input.
+  const expectDom = async (pattern: RegExp) => {
+    const deadline = performance.now() + 2000;
+    let data = await dom();
+    while (!pattern.test(data) && performance.now() < deadline) {
+      await delay(30);
+      data = await dom();
+    }
+    assert.match(data, pattern);
+    return data;
+  };
+  const before = await expectDom(/Click me/);
   assert.doesNotMatch(before, /omitted-from-dom/);
   const full = await invoke({ action: "screenshot" });
   assert.ok(full.png);
@@ -105,13 +204,13 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   const stable = await invoke({ action: "waitUntil", condition: "stable", intervalMs: 70, stableMs: 120,
     captureAfter: { window, x: "window.x + 10", y: "window.y + 160", width: 620, height: 380 } });
   assert.equal((stable.data as any).matched, true);
-  assert.match(await dom(), /Clicked (?:[3-9]|\d{2,})/);
+  await expectDom(/Clicked (?:[3-9]|\d{2,})/);
   const focus = (await invoke({ action: "focus" })).data as Focus;
   assert.equal(focus.window.id, window);
   await invoke({ action: "key", key: "Tab", window, focusId: focus.focusId });
   const appeared = await invoke({ action: "waitUntil", condition: "window", title: "pi desktop test" });
   assert.equal((appeared.data as any).window.id, window);
-  const nodes = JSON.parse(await dom()).nodes;
+  const nodes = JSON.parse(await expectDom(/\{(?=[^{}]*"focused":true)(?=[^{}]*"id":"entry")/)).nodes;
   assert.equal(nodes.find((node: { focused?: boolean }) => node.focused)?.id, "entry");
   const input = (await invoke({ action: "focus" })).data as Focus;
   await assert.rejects(invoke({ action: "type", text: "wrong", focusId: "stale" }), /Focus changed/);
@@ -119,20 +218,19 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   const typed = await invoke({ action: "type", text: "Hello 中文 + $() 😀", focusId: input.focusId });
   assert.deepEqual(execFileSync("xmodmap", ["-pke"]), keymap);
   assert.doesNotMatch(JSON.stringify(typed.data), /Hello/);
-  assert.match(await dom(), /Hello 中文 \+ \$\(\) 😀/);
+  await expectDom(/Hello 中文 \+ \$\(\) 😀/);
   await invoke({ action: "key", key: "Ctrl+A", window });
   await invoke({ action: "type", text: "Replacement", window });
-  assert.match(await dom(), /Replacement/);
-  assert.doesNotMatch(await dom(), /Hello/);
+  assert.doesNotMatch(await expectDom(/Replacement/), /Hello/);
   const mixed = await invoke({ action: "sequence", window, steps: [
     { action: "key", key: "Ctrl+A", focusId: input.focusId },
     { action: "type", text: "Sequence 中文" },
   ] });
   assert.equal((mixed.data as any).completed, 2);
-  assert.match(await dom(), /Sequence 中文/);
+  await expectDom(/Sequence 中文/);
   await invoke({ action: "key", key: "Ctrl+A", window });
   await invoke({ action: "type", text: "Line1\r\n中文2", typeDelayMs: 18, window, focusId: input.focusId });
-  assert.match(await dom(), /Line1\|中文2/);
+  await expectDom(/Line1\|中文2/);
   await assert.rejects(invoke({ action: "sequence", window, steps: [
     { action: "wait", ms: 20 },
     { action: "type", text: "wrong", focusId: "stale" },
@@ -143,13 +241,18 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   await invoke({ action: "key", key: "Escape", window });
   assert.equal(indicator.lease, lease);
   await invoke({ action: "scroll", ...center, delta: 1 });
+  // A wheel gesture can consume the first press of the next interaction.
+  // Observe the wheel event and let Chromium end the gesture before testing
+  // double-click delivery. Never resend a click to satisfy an assertion.
+  await expectDom(/Scrolled/);
+  await delay(300);
   await invoke({ action: "doubleclick", ...center });
-  assert.match(await dom(), /Down 3 Up 3 Double 1/);
+  await expectDom(/Down 3 Up 3 Double 1/);
   await invoke({ action: "sequence", window, steps: [
     { action: "move", mode: "instant", x: "window.centerX + 100", y: "window.centerY" },
     { action: "doubleclick" },
   ] });
-  assert.match(await dom(), /Down 5 Up 5 Double 2/);
+  await expectDom(/Down 5 Up 5 Double 2/);
   const dragged = await invoke({ action: "sequence", window, captureAfter: true, steps: [
     { action: "mousedown", x: center.x, y: center.y, mode: "instant", modifiers: ["shift", "ctrl"] },
     { action: "wait", ms: 150 },
@@ -159,9 +262,9 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   ] });
   assert.equal(dragged.png?.readUInt32BE(16), win.width);
   assert.deepEqual((dragged.data as any).cursor, { x: 80, y: 150 });
-  assert.match(await dom(), /Down 6 Up 6 Double 2/);
-  assert.match(await dom(), /Held/);
-  assert.match(await dom(), /Modified/);
+  const final = await expectDom(/Down 6 Up 6 Double 2/);
+  assert.match(final, /Held/);
+  assert.match(final, /Modified/);
   assert.doesNotMatch(execFileSync("xinput", ["query-state", "Virtual core XTEST keyboard"], { encoding: "utf8" }), /key\[\d+\]=down/);
   await delay(100);
   assert.match(execFileSync("xwininfo", ["-root", "-tree"], { encoding: "utf8" }), /40x40\+60\+130/);
@@ -222,7 +325,21 @@ test("geometry rejects stale windows, gaps, invalid sizes and unsafe expressions
   }
 });
 
-function harness() {
+// Simulate a verified warm remote without requiring a cross-build or
+// allowing a download, binary execution or upload from a unit test.
+const fakeHash = "a".repeat(64);
+const artifacts: ResolveArtifact = async () => ({ sha256: fakeHash, load: async () => assert.fail("unexpected cache miss") });
+const resolveMock: typeof resolveTarget = (pi, cwd, reuse, options) => resolveTarget(pi, cwd, reuse, { ...options, artifacts });
+const ok = { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+function probe(command: string, opts: any, os = "Linux") {
+  const reply = command === "uname -s" ? os : command === "uname -m" || command === windowsArchitecture("pwsh") ? "x86_64"
+    : command === windowsCache("pwsh", fakeHash, "probe") || command === unixCache(os === "Darwin" ? "darwin" : "linux", fakeHash, "probe") ? "hit" : undefined;
+  if (!reply) return false;
+  opts.onStdout(Buffer.from(reply));
+  return true;
+}
+
+function harness(resolve = resolveMock) {
   const bus = new EventEmitter();
   const hooks = new EventEmitter();
   const notices: string[] = [];
@@ -239,7 +356,7 @@ function harness() {
     registerCommand(name: string, def: unknown) { if (name === "computer") command = def; },
     registerTool(t: unknown) { tool = t; },
   } as unknown as ExtensionAPI;
-  computer(pi);
+  computer(pi, resolve);
   return {
     bus, hooks, notices, pi, ctx, tool,
     start() { hooks.emit("session_start", {}, ctx); },
@@ -303,23 +420,16 @@ function mockRemote(requests: any[], errors: Record<string, string> = {}) {
   const indicators = new Map<string, () => void>();
   const client = {
     async run(command: string, options: any) {
-      if (command === "uname -s") options.onStdout(Buffer.from("Linux\n"));
-      else if (command.startsWith("touch -c ")) {
-        assert.ok(indicators.has(command.slice("touch -c /tmp/pi-computer-".length)));
-      } else if (command.startsWith("mkdir ")) {
-        assert.ok(command.endsWith("/stop"));
-        const id = command.slice("mkdir /tmp/pi-computer-".length, -5);
-        assert.match(id, /^[a-f0-9]{32}$/);
-        indicators.get(id)!();
-        indicators.delete(id);
-      } else if (command === "node --input-type=commonjs -") {
-        const payload = options.input.toString().match(/Buffer\.from\("([^"]+)", "base64"\)/)[1];
-        requests.push(JSON.parse(Buffer.from(payload, "base64").toString()));
-        options.onStdout(Buffer.from("{}"));
+      if (probe(command, options)) return ok;
+      const request = JSON.parse(Buffer.from(options.input.toString(), "base64").toString());
+      const visual = ["renew", "dismiss", "overlay"].includes(request.action);
+      assert.equal(command, unixCache("linux", fakeHash, visual ? "overlay" : "once"));
+      if (request.action === "renew") {
+        assert.ok(indicators.has(request.lease));
+      } else if (request.action === "dismiss") {
+        indicators.get(request.lease)!();
+        indicators.delete(request.lease);
       } else {
-        assert.equal(command, "/usr/bin/python3 -I -");
-        const payload = options.input.toString().match(/b64decode\("([^"]+)"\)/)[1];
-        const request = JSON.parse(Buffer.from(payload, "base64").toString());
         requests.push(request);
         const { action } = request;
         if (errors[action]) {
@@ -327,7 +437,6 @@ function mockRemote(requests: any[], errors: Record<string, string> = {}) {
           return { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
         }
         if (action === "overlay") {
-          assert.equal(command, "/usr/bin/python3 -I -");
           assert.equal(request.remote, true);
           assert.equal(request.monitors[0].x, -1280);
           assert.equal(request.artwork, undefined);
@@ -488,7 +597,7 @@ test("one remote input request follows the whole path, then double-clicks and ty
   assert.equal(guard.id, "123");
   assert.equal(steps[0].motion, undefined);
   assert.equal(steps[0].x, -350);
-  assert.deepEqual(steps[1].motion, travel({ x: -350, y: 130 }, { x: -270, y: 220 }));
+  assert.deepEqual(steps[1].motion, schedule(travel({ x: -350, y: 130 }, { x: -270, y: 220 })));
   assert.equal(steps[2].motion, undefined);
   assert.deepEqual(steps.slice(3, 5).map((s: any) => s.action), ["mouseup", "click"]);
   assert.equal(steps[4].count, 2);
@@ -581,7 +690,7 @@ test("standalone doubleclick takes one approach and emits the same pair as click
   assert.equal(result.details.action, "doubleclick");
   assert.equal(dbl.action, "click");
   assert.equal(dbl.count, 2);
-  assert.deepEqual(dbl.motion, travel(desktop.cursor, point, "quick"));
+  assert.deepEqual(dbl.motion, schedule(travel(desktop.cursor, point, "quick")));
   remote.moveMouse(desktop.cursor!.x, desktop.cursor!.y);
   await h.run({ action: "click", ...point, count: 2 });
   assert.deepEqual(requests.at(-1), dbl);
@@ -684,7 +793,7 @@ test("noninteractive calls automatically start a session, explicit limits surviv
 test("live isolated X11: the registered tool can observe and move without UI or a setup command", {
   skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 15_000,
 }, async t => {
-  const h = harness();
+  const h = harness(resolveTarget);
   t.after(h.shutdown);
   h.ctx.hasUI = false;
   h.start();
@@ -789,9 +898,10 @@ test("automatic SSH checks surface degraded capabilities without opening a sessi
   let launches = 0;
   h.bus.on(SSH_EXEC_REQUEST, request => request.claim({
     kind: "remote", platform: "windows", shell: "pwsh", target: "devbox",
-    async run(_command: string, opts: any) {
+    async run(command: string, opts: any) {
+      if (probe(command, opts)) return ok;
       launches++;
-      opts.onStdout(Buffer.from(JSON.stringify({ ...desktop, windowsSessionId: 2, uia: false, notes: ["UI Automation unavailable"] })));
+      opts.onStdout(Buffer.from(JSON.stringify({ ...desktop, windowsSessionId: 2, uia: false })));
       return { exitCode: 0 };
     },
   }));
@@ -912,7 +1022,8 @@ test("only recent computer images are forwarded, original files and other tool i
 test("headless or Wayland desktop detection fails with an actionable reason", {
   skip: process.platform !== "linux" || !!process.env.DISPLAY,
 }, async t => {
-  await assert.rejects(perform(createTarget(), { action: "status" }, t.signal), /DISPLAY|Wayland|python3/);
+  const built = existsSync(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  await assert.rejects(perform(createTarget(), { action: "status" }, t.signal), built ? /DISPLAY|Wayland/ : /No native build/);
 });
 
 test("screenshots are routed to the remote workspace, with overwrite checks", async t => {
@@ -1211,7 +1322,7 @@ test("straight drags preserve step numbers, preflight the endpoint and count the
   assert.deepEqual(steps.map((s: any) => s.action), ["mousedown", "move", "mouseup", "wait", "mousedown", "move", "mouseup"]);
   assert.equal(steps[0].motion, undefined);
   assert.equal(steps[1].x, 100);
-  assert.equal(steps[1].durationMs, 160);
+  assert.equal(steps[1].motion.endUs, 160_000);
   assert.equal(steps[2].button, "right");
   errors.sequence = "Step 6: Target window is covered";
   await assert.rejects(h.run(args), /Step 3: Target window is covered/);
@@ -1225,13 +1336,13 @@ test("Windows one-shot helpers pin the session across probes, HUD and input; a s
   let lost!: () => void;
   let closed = Promise.withResolvers<void>();
   const remote = { ...mockRemote([]), workspace: { platform: "windows" as const, shell: "pwsh" as const, cwd: "C:\\project", home: "C:\\project" } };
-  remote.client.run = async (_command, opts) => {
-    const source = opts.input.toString();
-    const r = JSON.parse(Buffer.from(source.match(/FromBase64String\('([^']+)'\)/)[1], "base64").toString());
+  remote.client.run = async (command, opts) => {
+    if (probe(command, opts)) return ok;
+    const r = JSON.parse(Buffer.from(opts.input.toString(), "base64").toString());
     requests.push(r);
     if (r.action === "dismiss") closed.resolve();
     else {
-      assert.match(source, /public static class SessionGuard/);
+      assert.equal(command, windowsCache("pwsh", fakeHash, r.action === "overlay" ? "overlay" : "once"));
       if (r.action === "overlay") {
         closed = Promise.withResolvers<void>();
         lost = () => { opts.onStdout(Buffer.from("PI-HUD-DESKTOP-LOST\n")); closed.resolve(); };
@@ -1262,7 +1373,8 @@ test("negotiated Windows region capture shares the input RPC and guard errors pr
   const requests: any[] = [];
   let invalid = false;
   const target = createTarget({ kind: "remote", target: "devbox", platform: "windows", shell: "pwsh", duplex: true,
-    async run(_command, opts) {
+    async run(command, opts) {
+      if (probe(command, opts)) return ok;
       launches++;
       const ended = Promise.withResolvers<void>();
       const reply = (body: Buffer) => {
@@ -1289,7 +1401,7 @@ test("negotiated Windows region capture shares the input RPC and guard errors pr
       await ended.promise;
       return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 };
     },
-  }, true);
+  }, true, { artifacts });
   t.after(() => target.close?.());
   const area = { x: 1, y: 3, width: 10, height: 20 };
   const args: Args = { action: "sequence", steps: [{ action: "drag", x: 1, y: 3, toX: 15, toY: 30 }],
@@ -1322,10 +1434,9 @@ test("motion defaults, per-step overrides, timing bounds and abortable observati
   assert.equal(JSON.parse(out.content[0].text).completed, 4);
   const { steps } = requests.find(r => r.action === "sequence");
   assert.equal(steps[0].motion, undefined);
-  assert.deepEqual(steps[1].motion, [0.25, 0.5, 0.75]);
-  assert.equal(steps[1].durationMs, 120);
-  assert.equal(steps[2].durationMs, 25);
-  assert.deepEqual(steps[2].motion, []);
+  assert.deepEqual(steps[1].motion, { samples: [[30_000, 0.25], [60_000, 0.5], [90_000, 0.75]], endUs: 120_000, minDistance: 0 });
+  assert.deepEqual(steps[2].motion, { samples: [], endUs: 25_000, minDistance: 0 });
+  assert.deepEqual(schedule([0.25, 0.75]), { samples: [[0, 0.25], [16_667, 0.75]], endUs: 33_333, minDistance: 8 });
   for (const invalid of [{ mode: "instant" }, { durationMs: 5001 }, { moveSteps: 0 }, { settleMs: -1 }]) {
     await assert.rejects(h.run({ ...args, ...invalid }), /timing|durationMs|moveSteps|settleMs/);
   }
@@ -1351,16 +1462,15 @@ test("duplex helper frames survive fragmentation, reject a changed connection an
       transport: "rsh" as const,
       async runChecked() { throw new Error("unexpected"); },
       async run(command: string, opts: any) {
-        if (command === "uname -s") opts.onStdout(Buffer.from(platform));
-        else {
+        if (probe(command, opts, platform)) return ok;
+        {
           launches++;
           const eof = Promise.withResolvers<void>();
           const frame = (data: Buffer) => {
             const bytes = Buffer.concat([Buffer.from(`PI1 ${data.length}\n`), data]);
             for (let i = 0; i < bytes.length; i += 3) opts.onStdout(bytes.subarray(i, i + 3));
           };
-          const source = Buffer.from(opts.input.toString(), "base64").toString();
-          assert.ok(source.includes("PI1 "));
+          assert.equal(opts.input, undefined, "native server needs no startup script");
           opts.onStdin((line?: Buffer) => {
             if (!line) return eof.resolve();
             writes++;
@@ -1380,7 +1490,7 @@ test("duplex helper frames survive fragmentation, reject a changed connection an
       : mockRemote([]).workspace };
     let current = state;
     registerWorkspaceExec(h.pi, () => current);
-    const target = resolveTarget(h.pi, h.ctx.cwd, true);
+    const target = resolveMock(h.pi, h.ctx.cwd, true);
     t.after(() => target.close?.());
     await perform(target, { action: "status" }, t.signal);
     await assert.rejects(perform(target, { action: "click", x: 55, y: 55 }, t.signal), /exited/);
@@ -1400,7 +1510,8 @@ test("worker fallback is limited to startup and a corrupt or cancelled reply can
     let attempts = 0, dispatched = 0, legacy = 0;
     const stop = new AbortController();
     const target = createTarget({ kind: "remote", target: "devbox", platform: "windows", shell: "pwsh", duplex: true,
-      async run(_command, opts) {
+      async run(command, opts) {
+        if (probe(command, opts)) return ok;
         if (!opts.onStdin) {
           legacy++;
           opts.onStdout!(Buffer.from(JSON.stringify({ ...desktop, windowsSessionId: 12 })));
@@ -1419,7 +1530,7 @@ test("worker fallback is limited to startup and a corrupt or cancelled reply can
         }
         return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 };
       },
-    }, true);
+    }, true, { artifacts });
     t.after(() => target.close?.());
     if (failure === "startup") {
       await perform(target, { action: "status" }, t.signal);
@@ -1435,38 +1546,199 @@ test("worker fallback is limited to startup and a corrupt or cancelled reply can
   }
 });
 
-test("live isolated X11: capture and XTEST detection need neither ImageMagick nor xdpyinfo", {
+test("live isolated X11: native capture and XTEST detection work with an empty PATH", {
   skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 15_000,
-}, async t => {
-  const dir = await mkdtemp(join(tmpdir(), "computer-use-path-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const cmd of ["xrandr", "xdotool", "xprop", "xwininfo", "xmodmap"]) {
-    await symlink(execFileSync("which", [cmd], { encoding: "utf8" }).trim(), join(dir, cmd));
-  }
-  const helper = await readFile(new URL("../extensions/computer-use/helpers/linux.py", import.meta.url), "utf8");
-  const invoke = (request: object) => execFileSync("/usr/bin/python3", ["-I", "-"], {
-    input: helper.replace("__REQUEST__", Buffer.from(JSON.stringify(request)).toString("base64")),
-    env: { ...process.env, PATH: dir, GDK_SCALE: "2" }, timeout: 5000,
+}, () => {
+  const file = fileURLToPath(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  const invoke = (request: object) => execFileSync(file, ["once"], {
+    input: Buffer.from(JSON.stringify(request)).toString("base64") + "\n",
+    env: { ...process.env, PATH: "", GDK_SCALE: "2" }, timeout: 5000,
   });
   const status = JSON.parse(invoke({ action: "status" }).toString());
   assert.ok(status.capture && status.mouse && status.keyboard);
-  assert.deepEqual(status.notes, []);
+  assert.equal(status.platform, "x11");
   const image = PNG.sync.read(invoke({ action: "screenshot", x: 20, y: 40, width: 51, height: 23 }));
   assert.deepEqual([image.width, image.height], [51, 23]);
-  await rm(join(dir, "xrandr"));
-  assert.throws(() => invoke({ action: "status" }), /Missing xrandr.*x11-xserver-utils/);
+});
+
+test("live isolated X11: native HUD runs without desktop CLI tools and revokes a stale lease on process loss", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 10_000,
+}, async t => {
+  const helper = fileURLToPath(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  const env = { ...process.env, PATH: "" };
+  const line = (req: object) => Buffer.from(JSON.stringify({ ...req, remote: false })).toString("base64") + "\n";
+  const run = (req: object) => execFileSync(helper, ["once"], { env, input: line(req), timeout: 3000, stdio: "pipe" });
+  const { monitors, cursor } = JSON.parse(run({ action: "status" }).toString());
+  const lease = randomBytes(16).toString("hex");
+  const dir = "/tmp/pi-computer-" + lease;
+  const child = spawn(helper, ["overlay"], { env });
+  const closed = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) child.kill();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  child.stdin.end(line({ action: "overlay", lease, monitors, preview: false }));
+  const [hello] = await Promise.race([once(child.stdout, "data"), closed]);
+  assert.match(String(hello), /^PI-HUD-READY/);
+  assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  assert.ok((await stat(join(dir, "hud"))).isSocket());
+  const image = run({ action: "screenshot", lease, x: 8, y: 8, width: 34, height: 21 });
+  assert.equal(PNG.sync.read(image).width, 34);
+  child.kill("SIGKILL");
+  await closed;
+  // Even the lease directory and socket inode survive a hard kill. A new
+  // worker must check the owner, not just the presence of those files.
+  assert.ok((await stat(join(dir, "hud"))).isSocket());
+  assert.throws(() => run({ action: "move", lease, monitors, x: 121, y: 93, count: 1, button: "left" }), /control stopped/);
+  assert.deepEqual(JSON.parse(run({ action: "status" }).toString()).cursor, cursor);
+});
+
+test("live isolated X11: native remote HUD supports preview, renewal and cleanup on both transports", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 15_000,
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), "computer-hud-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const runner = new RemoteProcessRunner();
+  const windows = () => execFileSync("xwininfo", ["-root", "-tree"], { encoding: "utf8" });
+  const launches: string[] = [];
+  let uploads = 0;
+  for (const duplex of [false, true]) {
+    const target = createTarget({ kind: "remote", target: "devbox", platform: "unix", shell: "sh", duplex,
+      async run(command, options) {
+        assert.doesNotMatch(command, /python|xdotool|touch -c/);
+        if (command.includes("mktemp")) uploads++;
+        if (command.includes('exec "$bin" overlay')) {
+          assert.equal(options.onStdin, undefined);
+          const message = JSON.parse(Buffer.from(options.input!.toString(), "base64").toString());
+          assert.equal(message.remote, true);
+          assert.ok(!command.includes(message.lease));
+          launches.push(message.action);
+        }
+        return runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: home } }, options);
+      },
+    }, true);
+    const indicator = new Takeover();
+    t.after(() => Promise.all([indicator.close(), target.close?.()]));
+    const status = async () => (await perform(target, { action: "status" }, t.signal)).data as Desktop;
+    const d = await status();
+    await indicator.show(target, d, t.signal, true);
+    assert.equal(indicator.previewing, true);
+    assert.match(windows(), /Pi Computer Use HUD/);
+    await delay(100);
+    assert.deepEqual((await status()).cursor, d.cursor, "preview must not move the shared pointer");
+    await indicator.close();
+    assert.doesNotMatch(windows(), /Pi Computer Use HUD/);
+    await indicator.show(target, d, t.signal);
+    const lease = indicator.lease!;
+    await target.invoke({ action: "renew", lease }, t.signal);
+    const shot = await perform(target, { action: "screenshot", x: 0, y: 0, width: 30, height: 24 }, t.signal, undefined, indicator);
+    assert.equal(PNG.sync.read(shot.png!).height, 24);
+    await target.close?.(); // Closing a busy worker cannot block HUD dismissal.
+    await indicator.close();
+    assert.deepEqual(launches.splice(0), ["overlay", "dismiss", "overlay", "renew", "dismiss"]);
+    assert.doesNotMatch(windows(), /Pi Computer Use HUD/);
+    await assert.rejects(stat("/tmp/pi-computer-" + lease), { code: "ENOENT" });
+    assert.equal(uploads, 1);
+  }
+});
+
+test("live isolated X11: native cancellation releases a held pointer and modifier without desktop CLI tools", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 10_000,
+}, async t => {
+  const helper = fileURLToPath(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  const env = { ...process.env, PATH: "" };
+  const line = (req: object) => Buffer.from(JSON.stringify(req)).toString("base64") + "\n";
+  const status = JSON.parse(execFileSync(helper, ["once"], { env, input: line({ action: "status" }) }).toString());
+  assert.ok(status.mouse && status.keyboard && status.capture);
+  const request = { action: "sequence", monitors: status.monitors, steps: [
+    { action: "mousedown", button: "left", count: 1, x: 70, y: 80, modifiers: ["shift"] },
+    { action: "wait", ms: 5000 }, { action: "mouseup", button: "left" },
+  ] };
+  const state = (kind: string) => execFileSync("xinput", ["query-state", "Virtual core XTEST " + kind], { encoding: "utf8" });
+  const held = () => state("pointer").includes("button[1]=down");
+  for (const mode of ["once", "serve"]) {
+    const child = spawn(helper, [mode], { env });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    const closed = once(child, "close");
+    if (mode === "once") child.stdin.end(line(request));
+    else {
+      const [hello] = await once(child.stdout, "data");
+      assert.equal(hello.toString(), "PI1 0\n");
+      child.stdin.write(line(request));
+    }
+    for (let i = 0; i < 60 && !held(); i++) await delay(20);
+    assert.ok(held());
+    assert.match(state("keyboard"), /key\[\d+\]=down/);
+    const started = performance.now();
+    if (mode === "once") child.kill("SIGTERM");
+    else child.stdin.end(); // A dropped SSH pipe does not always deliver SIGHUP.
+    assert.deepEqual(await closed, [mode === "once" ? 1 : 0, null]);
+    assert.ok(performance.now() - started < 2000, "must not finish the five-second hold");
+    assert.ok(!held());
+    assert.doesNotMatch(state("keyboard"), /key\[\d+\]=down/);
+  }
+});
+
+test("live isolated X11: native remote cache stays passive, verifies uploads and never replays input", {
+  skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 15_000,
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), "computer cache '"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+  const runner = new RemoteProcessRunner();
+  const root = join(home, ".cache/pi-computer");
+  let uploads = 0, actions = 0, corrupt = true;
+  const remote = {
+    kind: "remote" as const, target: "devbox", platform: "unix" as const, shell: "sh" as const, duplex: false,
+    async run(command: string, options: Parameters<RemoteProcessRunner["run"]>[1]) {
+      if (command.includes("mktemp")) {
+        uploads++;
+        if (corrupt) options = { ...options, input: Buffer.from("bad upload") };
+      }
+      if (command.includes('exec "$bin" once')) actions++;
+      assert.doesNotMatch(command, /python|xdotool/);
+      return runner.run({ file: "/bin/sh", args: ["-c", command], env }, options);
+    },
+  };
+  const status = (passive = false) => perform(createTarget(remote, true, { passive }), { action: "status" }, t.signal);
+  await assert.rejects(status(true), /not yet cached/);
+  await assert.rejects(stat(root), { code: "ENOENT" });
+  await assert.rejects(status(), /checksum mismatch/);
+  assert.equal(actions, 0);
+  const [digest] = await readdir(root);
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  const dir = join(root, digest);
+  assert.deepEqual(await readdir(dir), []);
+  corrupt = false;
+  const target = createTarget(remote, true);
+  const shot = await perform(target, { action: "screenshot", x: 1, y: 1, width: 21, height: 17 }, t.signal);
+  assert.equal(PNG.sync.read(shot.png!).height, 17);
+  assert.equal((await stat(join(dir, "pi-computer"))).mode & 0o777, 0o700);
+  await status(true);
+  assert.equal(uploads, 2);
+  await writeFile(join(dir, "pi-computer"), "modified");
+  const before = actions;
+  await assert.rejects(target.invoke({ action: "click" }, t.signal), /helper changed/);
+  assert.equal(actions, before + 1);
+  assert.equal(uploads, 2);
+  await rm(dir, { recursive: true });
+  await symlink(home, dir);
+  await assert.rejects(status(), /Unsafe native desktop cache/);
 });
 
 test("live isolated X11: one remote process serves timed motion, clicks and binary captures until EOF", {
   skip: process.env.PI_TEST_COMPUTER_X11 !== "1" || process.platform !== "linux", timeout: 15_000,
 }, async t => {
   const runner = new RemoteProcessRunner();
+  const home = await mkdtemp(join(tmpdir(), "computer-worker-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
   let processes = 0, exits = 0;
   const target = createTarget({ kind: "remote", target: "devbox", platform: "unix", shell: "sh", duplex: true,
     async run(command, options) {
-      const helper = command !== "uname -s";
+      const helper = !!options.onStdin;
       if (helper) processes++;
-      const result = await runner.run({ file: "/bin/sh", args: ["-c", command], env: process.env }, options);
+      const result = await runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: home } }, options);
       if (helper) exits++;
       return result;
     },
@@ -1487,7 +1759,8 @@ test("live isolated X11: one remote process serves timed motion, clicks and bina
   assert.equal((strokes.data as any).completed, 2);
   assert.deepEqual((strokes.data as any).cursor, { x: 140, y: 130 });
   const root = execFileSync("xwininfo", ["-root"], { encoding: "utf8" }).match(/Window id: (0x[0-9a-f]+)/i)![1];
-  await assert.rejects(target.invoke({ action: "move", guard: { id: root, title: "stale" } }, t.signal), /Window changed/);
+  await assert.rejects(target.invoke({ action: "move", x: 60, y: 120, button: "left", count: 1, monitors: desktop.monitors,
+    guard: { id: root, title: "stale", x: 0, y: 0, width: 1, height: 1 } }, t.signal), /Window changed/);
   await invoke({ action: "status" });
   assert.equal(processes, 1);
   assert.equal(exits, 0);
@@ -1496,13 +1769,512 @@ test("live isolated X11: one remote process serves timed motion, clicks and bina
   await assert.rejects(invoke({ action: "status" }), /session closed/);
 });
 
-test("native macOS helper typechecks against the installed SDK", {
-  skip: process.platform !== "darwin",
-}, () => {
-  for (const helper of ["macos.swift", "overlay-macos.swift"]) {
-    const file = fileURLToPath(new URL("../extensions/computer-use/helpers/" + helper, import.meta.url));
-    execFileSync("xcrun", ["swiftc", "-typecheck", file], { timeout: 120_000 });
+test("host derives permission guidance from capabilities without exposing bridge-only fields", async t => {
+  const raw = { ...desktop, platform: "darwin", capture: false, focusAvailable: false, inputMonitoring: false };
+  const target = { label: "devbox", remote: true, invoke: async () => Buffer.from(JSON.stringify(raw)) };
+  const { data } = await perform(target, { action: "status" }, t.signal);
+  assert.deepEqual((data as Desktop).notes, ["Grant Screen Recording permission", "Grant Accessibility permission", "Grant Input Monitoring permission for the Esc indicator"]);
+  assert.equal(Object.hasOwn(data, "inputMonitoring"), false);
+});
+
+test("native macOS selects the SSH target OS once and never treats uname output as source", async t => {
+  const seen: string[] = [];
+  const remote = { kind: "remote" as const, target: "devbox", platform: "unix" as const, shell: "sh" as const,
+    async run(command: string, opts: Parameters<RemoteProcessRunner["run"]>[1]) {
+      seen.push(command);
+      const result = command === "uname -s" ? "Darwin" : command === "uname -m" ? seen.length === 2 ? "arm64;exit 0" : "arm64"
+        : command === unixCache("darwin", fakeHash, "probe") ? "hit" : "{}";
+      opts.onStdout!(Buffer.from(result));
+      return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    },
+  };
+  const invoke = (target: ReturnType<typeof createTarget>) => target.invoke({ action: "status" }, t.signal);
+  await assert.rejects(invoke(createTarget(remote)), /Unsupported macOS architecture/);
+  const target = createTarget(remote, false, { artifacts });
+  await invoke(target);
+  await invoke(target);
+  const once = unixCache("darwin", fakeHash, "once");
+  assert.deepEqual(seen, ["uname -s", "uname -m", "uname -s", "uname -m", unixCache("darwin", fakeHash, "probe"), once, once]);
+});
+
+test("native macOS cache uses BSD stat, verifies bytes and leaves the PI1 pipe intact", {
+  skip: process.platform === "win32",
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), "computer mac cache '"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const bytes = Buffer.from("#!/bin/sh\nprintf '%s:' \"$1\"\ncat\n");
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  const command = (action: Parameters<typeof unixCache>[2], input?: Buffer) => {
+    let source = unixCache("darwin", hash, action);
+    assert.match(source, /stat -f %u:%Lp/);
+    assert.match(source, /shasum -a 256/);
+    assert.doesNotMatch(source, /sha256sum|stat -c|mv -fT|swift/);
+    if (action === "probe") assert.doesNotMatch(source, /mkdir|mktemp|chmod|exec "\$bin"/);
+    // On Linux only, translate the BSD format specifiers for the fixture.
+    if (process.platform === "linux") source = source.replaceAll("stat -f ", "stat -c ").replaceAll("%Lp", "%a");
+    return execFileSync("/bin/sh", ["-c", source], { input, env: { ...process.env, HOME: home }, stdio: "pipe" });
+  };
+  assert.throws(() => unixCache("darwin", hash + ";", "once"), /digest/);
+  assert.equal(command("probe").toString(), "miss");
+  assert.deepEqual(await readdir(home), []);
+  assert.throws(() => command("install", Buffer.from("incomplete")), /checksum mismatch/);
+  command("install", bytes);
+  assert.equal(command("probe").toString(), "hit");
+  const payload = Buffer.from([0, 10, 13, 255]);
+  for (const mode of ["once", "serve", "overlay"] as const) {
+    assert.deepEqual(command(mode, payload), Buffer.concat([Buffer.from(mode + ":"), payload]));
   }
+  const file = join(home, ".cache/pi-computer", hash, "pi-computer");
+  assert.equal((await stat(file)).mode & 0o777, 0o700);
+  await writeFile(file, "modified");
+  assert.throws(() => command("once"), /helper changed/);
+  await rm(file);
+  await symlink(home, file);
+  assert.throws(() => command("install", bytes), /Unsafe native desktop cache/);
+});
+
+test("native macOS rejects stale leases before desktop access in local and SSH worker and HUD processes", {
+  skip: process.platform !== "darwin" || process.env.PI_TEST_COMPUTER_MACOS_NATIVE !== "1", timeout: 60_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "computer mac '"));
+  const runner = new RemoteProcessRunner();
+  t.after(async () => { runner.dispose(); await rm(root, { recursive: true, force: true }); });
+  const lease = randomBytes(16).toString("hex");
+  const launches: string[] = [];
+  let uploads = 0;
+  for (const local of [false, true]) for (const duplex of [false, true]) {
+    const make = (passive = false) => createTarget(local ? undefined : { kind: "remote", platform: "unix", target: "devbox", shell: "sh", duplex,
+      run(command, options) {
+        assert.doesNotMatch(command, /swift|python|touch -c/);
+        assert.ok(!command.includes(lease));
+        if (command.includes("mktemp")) uploads++;
+        const mode = command.match(/exec "\$bin" (serve|once|overlay)/)?.[1];
+        if (mode) launches.push(mode);
+        return runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: root } }, options);
+      },
+    }, duplex, { passive });
+    if (!local && !duplex) {
+      await assert.rejects(make(true).invoke({ action: "status", lease }, t.signal), /not yet cached/);
+      assert.equal(uploads, 0);
+    }
+    const target = make();
+    try {
+      // Even if lease validation regresses, the invalid wait must fail the
+      // entire plan before input. Never send a standalone real key from CI.
+      for (const req of [{ action: "status" }, { action: "focus" },
+        { action: "sequence", steps: [{ action: "wait", ms: 5001 }, { action: "key", chord: chord("Cmd+F4") }] }]) {
+        await assert.rejects(target.invoke({ ...req, lease }, t.signal), /Computer control stopped/);
+      }
+      await assert.rejects(target.invoke({ action: "dom", port: 9222, tab: "../invalid" }, t.signal), /Unknown tab ID/);
+      await assert.rejects(target.invoke({ action: "renew", lease }, t.signal), /Invalid control indicator directory/);
+    } finally { await target.close?.(); }
+    await assert.rejects(target.invoke({ action: "dismiss", lease }, t.signal), /Invalid control indicator directory/);
+  }
+  assert.equal(uploads, 1);
+  assert.deepEqual(launches, ["once", "once", "once", "once", "overlay", "overlay", "serve", "overlay", "overlay"]);
+});
+
+test("live isolated macOS: native HUD preserves focus and pointer, excludes all panels and revokes control", {
+  skip: process.platform !== "darwin" || process.env.PI_TEST_COMPUTER_MACOS_LIVE !== "1", timeout: 60_000,
+}, async t => {
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => { await hud.close(); await target.close?.(); });
+  const status = async () => (await perform(target, { action: "status" }, t.signal)).data as Desktop;
+  const focus = async () => ((await perform(target, { action: "focus" }, t.signal)).data as Focus).focusId;
+  const d = await status();
+  const m = d.monitors.find(m => m.primary)!;
+  const cursor = d.cursor!;
+  const crop = async (x: number, y: number) => {
+    const shot = await perform(target, { action: "screenshot", x, y, width: 80, height: 80 }, t.signal, undefined, hud);
+    const pixels = PNG.sync.read(shot.png!);
+    assert.deepEqual([pixels.width, pixels.height], [80, 80]);
+    return pixels.data;
+  };
+  const banner = () => crop(m.x + Math.floor(m.width / 2) - 40, m.y);
+  const pointer = () => crop(cursor.x - 40, cursor.y - 40);
+  const focused = await focus();
+  const top = await banner(), tip = await pointer();
+  await hud.show(target, d, t.signal, true);
+  await delay(150);
+  assert.deepEqual((await status()).cursor, cursor);
+  await hud.close();
+  await hud.show(target, d, t.signal);
+  const lease = hud.lease!;
+  await target.invoke({ action: "renew", lease }, t.signal);
+  assert.equal(await focus(), focused);
+  assert.deepEqual(await banner(), top);
+  assert.deepEqual(await pointer(), tip);
+  assert.deepEqual((await status()).cursor, cursor);
+  await hud.close();
+  await assert.rejects(target.invoke({ action: "status", lease }, t.signal), /Computer control stopped/);
+  await assert.rejects(stat("/tmp/pi-computer-" + lease), { code: "ENOENT" });
+});
+
+function windowsSource(command: string) {
+  assert.match(command, /^(pwsh|powershell)\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand [a-zA-Z0-9+/=]+$/);
+  assert.ok(command.length < 8192);
+  return Buffer.from(command.split(" ").at(-1)!, "base64").toString("utf16le");
+}
+
+test("native Windows SSH bootstrap is passive until explicit use and never interpolates a reported architecture", async t => {
+  const hash = "a".repeat(64);
+  const probe = windowsSource(windowsCache("pwsh", hash, "probe"));
+  assert.doesNotMatch(probe, /CreateDirectory|CreateNew|ProcessStartInfo/);
+  assert.match(probe, /GetAccessRules/);
+  assert.match(probe, /ComputeHash/);
+  assert.throws(() => windowsCache("pwsh", hash + ";", "once"), /digest/);
+  let calls = 0;
+  const target = createTarget({ kind: "remote", target: "devbox", platform: "windows", shell: "pwsh",
+    async run(command, opts) {
+      assert.equal(command, windowsArchitecture("pwsh"));
+      calls++;
+      opts.onStdout!(Buffer.from("AMD64;not-an-architecture"));
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 };
+    },
+  }, true, { passive: true });
+  await assert.rejects(target.invoke({ action: "status" }, t.signal), /Unsupported Windows architecture/);
+  assert.equal(calls, 1);
+});
+
+test("native Windows SSH routes controls through the worker, keeps HUD separate and never replays failed input", {
+  skip: !existsSync(new URL("../extensions/computer-use/native/bin/win32-x64/pi-computer.exe", import.meta.url)),
+}, async t => {
+  const exe = await readFile(new URL("../extensions/computer-use/native/bin/win32-x64/pi-computer.exe", import.meta.url));
+  const hash = createHash("sha256").update(exe).digest("hex");
+  for (const duplex of [false, true]) {
+    const shell = duplex ? "pwsh" : "powershell";
+    const seen: string[] = [];
+    const lease = randomBytes(16).toString("hex");
+    let uploaded = false;
+    const make = (passive = false) => createTarget({ kind: "remote", target: "devbox", platform: "windows", shell, duplex,
+      async run(command, opts) {
+        const source = windowsSource(command);
+        assert.ok(!source.includes(lease));
+        const ok = { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+        const write = (s: string) => opts.onStdout!(Buffer.from(s));
+        if (command === windowsArchitecture(shell)) write("AMD64");
+        else if (command === windowsCache(shell, hash, "probe")) write(uploaded ? "hit" : "miss");
+        else if (command === windowsCache(shell, hash, "install")) {
+          assert.ok(!passive && !uploaded);
+          assert.deepEqual(opts.input, exe);
+          uploaded = true;
+        } else {
+          assert.doesNotMatch(source, /ScriptBlock/, "no PowerShell desktop helper in Rust mode");
+          const mode = opts.onStdin ? "serve" : source.includes("'overlay'") ? "overlay" : "once";
+          assert.equal(command, windowsCache(shell, hash, mode));
+          assert.ok(uploaded);
+          const request = (data: Buffer) => {
+            const req = JSON.parse(Buffer.from(data.toString(), "base64").toString());
+            seen.push(mode + ":" + req.action);
+            if (req.action === "tabs" || req.action === "dom") {
+              assert.equal(req.windowsSessionId, undefined);
+              assert.equal(req.port, 9222);
+              if (req.action === "dom") assert.equal(req.tab, "fixture");
+            } else if (req.action !== "status") {
+              assert.equal(req.windowsSessionId, 7);
+              assert.equal(req.lease, lease);
+            }
+            if (req.action === "click") assert.equal(req.eventWait.condition, "foregroundChanged");
+            if (["uia", "inspect"].includes(req.action)) assert.deepEqual(req.guard, desktop.windows![0]);
+            if (["waitUntil", "uia", "sequence"].includes(req.action)) {
+              assert.equal(req.eventWait.window, "123");
+              assert.equal(req.eventWait.control.name, "Fixture");
+            }
+            if (req.action === "uia") assert.equal(req.operation, "toggle");
+            const result = req.action === "click" ? "!Input failed" : req.action === "uia" ? "!UIA element changed" :
+              JSON.stringify({ ...desktop, windowsSessionId: 7 });
+            if (mode === "serve") write(`PI1 ${Buffer.byteLength(result)}\n${result}`);
+            else if (result.startsWith("!")) { opts.onStderr!(Buffer.from(result.slice(1))); ok.exitCode = 1; }
+            else write(result);
+          };
+          if (opts.onStdin) {
+            const end = Promise.withResolvers<void>();
+            opts.onStdin(chunk => chunk ? request(chunk) : end.resolve());
+            write("PI1 9\nregion-v1");
+            await end.promise;
+          } else request(opts.input!);
+        }
+        return ok;
+      },
+    }, true, { passive });
+    await assert.rejects(make(true).invoke({ action: "status" }, t.signal), /not yet cached/);
+    assert.equal(uploaded, false);
+    const target = make();
+    t.after(() => target.close?.());
+    await perform(target, { action: "status" }, t.signal);
+    assert.equal(target.inlineRegion, duplex);
+    await target.invoke({ action: "tabs", port: 9222 }, t.signal);
+    await target.invoke({ action: "dom", port: 9222, tab: "fixture" }, t.signal);
+    for (const action of ["overlay", "renew"]) await target.invoke({ action, lease }, t.signal);
+    const guard = desktop.windows![0];
+    const wait = { intervalMs: 1000, timeoutMs: 500 };
+    const eventWait = { ...wait, window: guard.id, condition: "controlGone", control: { name: "Fixture" } } as const;
+    await target.invoke({ action: "inspect", guard, lease }, t.signal);
+    await target.invoke({ action: "waitUntil", lease, eventWait }, t.signal);
+    await assert.rejects(target.invoke({ action: "uia", lease, guard, element: "uia:0123456789abcdef01234567",
+      operation: "toggle", eventWait: { ...eventWait, condition: "controlState", control: { name: "Fixture", toggle: "On" } } }, t.signal), /UIA element changed/);
+    await target.invoke({ action: "sequence", steps: [{ action: "wait", ms: 10 }], lease, eventWait }, t.signal);
+    await assert.rejects(target.invoke({ action: "click", lease, eventWait: { ...wait, condition: "foregroundChanged" } }, t.signal), /Input failed/);
+    await target.close?.();
+    await target.invoke({ action: "dismiss", lease }, t.signal);
+    const mode = duplex ? "serve" : "once";
+    assert.deepEqual(seen, [mode + ":status", mode + ":tabs", mode + ":dom", "overlay:overlay", "overlay:renew", mode + ":inspect", mode + ":waitUntil",
+      mode + ":uia", mode + ":sequence", mode + ":click", "overlay:dismiss"]);
+  }
+});
+
+test("native Windows cache commands parse as PowerShell", {
+  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
+}, () => {
+  const commands = [windowsArchitecture("powershell"), ...(["probe", "install", "serve", "once", "overlay"] as const)
+    .map(mode => windowsCache("powershell", "a".repeat(64), mode))];
+  const code = commands.map(c => `[void][ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(windowsSource(c)).toString("base64")}')))`);
+  execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command",
+    "$ErrorActionPreference='Stop'; & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"], { input: code.join("\n") });
+});
+
+test("native Windows rejects a different session over local and bootstrapped Windows pipes before touching a desktop", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_NATIVE !== "1", timeout: 60_000,
+}, async t => {
+  const root = await mkdtemp(join(process.env.LOCALAPPDATA || tmpdir(), "computer windows '"));
+  const runner = new RemoteProcessRunner();
+  t.after(async () => { runner.dispose(); await rm(root, { recursive: true, force: true }); });
+  for (const local of [true, false]) for (const duplex of [false, true]) {
+    const target = createTarget(local ? undefined : { kind: "remote", platform: "windows", target: "devbox", shell: "powershell", duplex,
+      run(command, options) {
+        // Isolate cache files without replacing any ACL or digest checks.
+        const script = windowsSource(command).replace("[Environment]::GetFolderPath('LocalApplicationData')", "$env:PI_CACHE_FIXTURE");
+        return runner.run({ file: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64")], env: { ...process.env, PI_CACHE_FIXTURE: root } }, options);
+      },
+    }, duplex);
+    try {
+      target.bindWindowsSession!(0xfffffffe);
+      await assert.rejects(target.invoke({ action: "status" }, t.signal), /Windows desktop unavailable/);
+      assert.equal(target.inlineRegion, duplex);
+      if (duplex) {
+        // A native helper must parse these requests and enforce session binding
+        // before querying UIA or dispatching even a single sequence step.
+        const guard = desktop.windows![0];
+        const eventWait = { condition: "controlAppeared", window: guard.id, control: { name: "Fixture" },
+          intervalMs: 1000, timeoutMs: 100 } as const;
+        for (const request of [{ action: "inspect", guard }, { action: "waitUntil", eventWait },
+          { action: "uia", guard, element: "uia:0123456789abcdef01234567", operation: "invoke", eventWait },
+          { action: "sequence", steps: [{ action: "wait", ms: 10 }], eventWait }]) {
+          await assert.rejects(target.invoke(request, t.signal), /Windows desktop unavailable/);
+        }
+      }
+    } finally { await target.close?.(); }
+  }
+});
+
+// Synthetic samples matching the reported lengths, including a request split
+// just after an Enter. The 1,642-unit document is not a single type action.
+function windowsTypingSamples() {
+  const mixed = "中文，English１２。".repeat(5);
+  const sample = "长文本输入测试 ABC abc " + mixed;
+  const lines = Array.from({ length: 12 }, (_, i) => `${i + 10}${"Xy1".repeat(23)}${mixed}`);
+  lines[11] = lines[11].slice(1);
+  const first = lines.slice(0, 6).join("\n") + "\n";
+  const second = lines.slice(6).join("\n");
+  assert.equal(sample.length, 81);
+  assert.equal((first + second).length, 1642);
+  assert.equal((first + second).match(/。/g)?.length, 60);
+  return ["电脑操作测试 OK 123", "Aa1!?_".repeat(95).slice(0, 566), sample, first, second, "😀，结束。"];
+}
+
+test("native Windows type preserves mixed text across the PI1 boundary without replay or truncation", async t => {
+  const sent: string[] = [];
+  const focused = { focusId: "entry", window: desktop.windows![0], element: { password: false } };
+  const target = createTarget({ kind: "remote", target: "devbox", platform: "windows", shell: "pwsh",
+    async run(command, opts) {
+      if (probe(command, opts)) return ok;
+      assert.equal(command, windowsCache("pwsh", fakeHash, "once"));
+      const req = JSON.parse(Buffer.from(opts.input!.toString(), "base64").toString());
+      if (req.action === "focus") opts.onStdout!(Buffer.from(JSON.stringify({ ...desktop, focused, windowsSessionId: 7 })));
+      else {
+        assert.equal(req.action, "type");
+        assert.equal(req.focusId, focused.focusId);
+        assert.equal(req.windowsSessionId, 7);
+        sent.push(req.text);
+        opts.onStdout!(Buffer.from('{"sent":true}'));
+      }
+      return ok;
+    },
+  }, false, { artifacts });
+  const samples = windowsTypingSamples();
+  for (const text of samples) {
+    const result = await perform(target, { action: "type", focusId: focused.focusId, text: text.replaceAll("\n", "\r\n") }, t.signal);
+    assert.ok(!JSON.stringify(result.data).includes(text));
+  }
+  await assert.rejects(perform(target, { action: "type", text: samples[3] + samples[4] }, t.signal), /1024/);
+  assert.deepEqual(sent, samples);
+});
+
+test("live isolated Windows: type reaches a dedicated RichEdit intact, including mixed punctuation and newlines", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_TYPING !== "1", timeout: 90_000,
+}, async t => {
+  // Explicit opt-in only. The fixture reports a match index after a quiet
+  // interval, never the editor text. Only observe while waiting for a match.
+  const title = "Pi typing fixture " + randomBytes(12).toString("hex");
+  const samples = windowsTypingSamples();
+  const hashes = samples.map((_, i) => createHash("sha256").update(samples.slice(0, i + 1).join("")).digest("hex").toUpperCase());
+  const fixture = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$form = [Windows.Forms.Form]::new()
+$box = [Windows.Forms.RichTextBox]::new()
+$box.Dock = 'Fill'
+$box.Multiline = $true
+$form.Controls.Add($box)
+$hash = [Security.Cryptography.SHA256]::Create()
+$expected = @('${hashes.join("','")}')
+$timer = [Windows.Forms.Timer]::new()
+$timer.Interval = 300
+$timer.Add_Tick({
+  $timer.Stop()
+  $text = $box.Text -replace '\\r\\n?', [string][char]10
+  $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-','')
+  $form.Text = '${title} match ' + [Array]::IndexOf($expected, $digest)
+})
+$box.Add_TextChanged({ $timer.Stop(); $timer.Start() })
+$form.Add_Shown({ if ($box.Focus()) { $form.Text = '${title} ready' } })
+[void]$form.ShowDialog()`;
+  const app = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
+    Buffer.from(fixture, "utf16le").toString("base64")], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => {
+    if (app.exitCode === null && app.signalCode === null) app.kill();
+    await hud.close();
+    await target.close?.();
+  });
+  const run = async (args: Args) => (await perform(target, args, t.signal, undefined, hud)).data as any;
+  const status = await run({ action: "status" });
+  const opened = await run({ action: "waitUntil", condition: "window", title: title + " ready", timeoutMs: 12000 });
+  assert.ok(opened.matched && opened.window.title === title + " ready");
+  const window = opened.window.id;
+  await hud.show(target, status, t.signal);
+  const focus = await run({ action: "focus", window });
+  assert.equal(focus.window.id, window);
+  assert.equal(focus.element?.password, false);
+  for (const [index, text] of samples.entries()) {
+    await run({ action: "type", text, window, focusId: focus.focusId });
+    const expected = `${title} match ${index}`;
+    const result = await run({ action: "waitUntil", condition: "window", title: expected, timeoutMs: 4000 });
+    assert.ok(result.matched && result.window.id === window && result.window.title === expected, `Unexpected RichEdit contents after sample ${index}`);
+  }
+});
+
+test("live isolated Windows: native preview, lease revocation, screenshot exclusion, events and inline crop", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_LIVE !== "1", timeout: 45_000,
+}, async t => {
+  // Opt-in only. The fixture must have a stationary cursor and static pixels
+  // under the banner. No clicks, keys or application input are needed.
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => { await hud.close(); await target.close?.(); });
+  const d = (await perform(target, { action: "status" }, t.signal)).data as Desktop;
+  assert.ok(d.windowsSessionId && d.nativeEvents && target.inlineRegion);
+  const m = d.monitors.find(m => m.primary)!;
+  const area = { x: m.x + Math.floor(m.width / 2) - 36, y: m.y, width: 72, height: 135 };
+  const capture = async () => (await perform(target, { action: "screenshot", ...area }, t.signal, undefined, hud)).png!;
+  const before = await capture();
+  await hud.show(target, d, t.signal, true);
+  await hud.close();
+  await hud.show(target, d, t.signal);
+  const lease = hud.lease!;
+  await target.invoke({ action: "renew", lease }, t.signal);
+  assert.deepEqual(await capture(), before);
+  const result = await perform(target, { action: "sequence", steps: [{ action: "wait", ms: 20 }], captureAfter: area }, t.signal, undefined, hud);
+  assert.deepEqual(result.png, before);
+  const gone = await perform(target, { action: "waitUntil", condition: "windowGone", title: "Pi nonexistent fixture", timeoutMs: 500 }, t.signal, undefined, hud);
+  assert.equal((gone.data as { matched: boolean }).matched, true);
+  await hud.close();
+  await assert.rejects(target.invoke({ action: "status", lease }, t.signal), /control stopped/);
+  assert.deepEqual((await perform(target, { action: "status" }, t.signal)).data.cursor, d.cursor);
+});
+
+test("live isolated Windows: native UIA guards a WPF fixture, watches transitions and captures without mouse input", {
+  skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_LIVE !== "1", timeout: 60_000,
+}, async t => {
+  // No keyboard, click, foreground switch or arbitrary application target. The
+  // window advertises its unique title only once the fixture has rendered.
+  const title = "Pi UIA fixture " + randomBytes(12).toString("hex");
+  const fixture = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework
+$form = [Windows.Markup.XamlReader]::Parse(@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    WindowStartupLocation="CenterScreen" Width="400" Height="380">
+  <StackPanel Margin="20">
+    <CheckBox AutomationProperties.AutomationId="preview" Content="Preview" />
+    <PasswordBox AutomationProperties.Name="OmittedLabel" AutomationProperties.AutomationId="OmittedId" />
+    <ListBox Height="80"><ListBoxItem AutomationProperties.AutomationId="choice" Content="Choice" /></ListBox>
+    <Button Name="Reveal" AutomationProperties.AutomationId="reveal" Content="Reveal" />
+    <Button Content="Duplicate" /><Button Content="Duplicate" />
+    <Button Name="Ready" AutomationProperties.AutomationId="ready" Content="Ready" Visibility="Collapsed" />
+  </StackPanel>
+</Window>
+'@)
+$timer = [Windows.Threading.DispatcherTimer]::new()
+$timer.Interval = [TimeSpan]::FromMilliseconds(350)
+$timer.Add_Tick({ $timer.Stop(); $form.FindName('Ready').Visibility = 'Visible' })
+$form.FindName('Reveal').Add_Click({ $timer.Start() })
+$form.FindName('Ready').Add_Click({ $form.FindName('Ready').Visibility = 'Collapsed' })
+$form.Add_ContentRendered({ $form.Title = '${title}' })
+[void]$form.ShowDialog()`;
+  const app = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
+    Buffer.from(fixture, "utf16le").toString("base64")], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+  const target = createTarget(undefined, true);
+  const hud = new Takeover();
+  t.after(async () => {
+    if (app.exitCode === null && app.signalCode === null) app.kill();
+    await hud.close();
+    await target.close?.();
+  });
+  const d = (await perform(target, { action: "status" }, t.signal)).data as Desktop;
+  assert.ok(d.uiaActions && target.inlineRegion);
+  const opened = (await perform(target, { action: "waitUntil", condition: "window", title, timeoutMs: 12000 }, t.signal)).data as any;
+  assert.ok(opened.matched && opened.window.title === title);
+  const window = opened.window.id as string;
+  await hud.show(target, d, t.signal);
+  const run = async (args: Args) => (await perform(target, { ...args, window }, t.signal, undefined, hud)).data as any;
+  const inspect = async () => {
+    const tree = await run({ action: "inspect" });
+    assert.equal(tree.truncated, false);
+    assert.doesNotMatch(JSON.stringify(tree), /OmittedLabel|OmittedId/);
+    return (id: string) => tree.elements.find((item: any) => item.automationId === id);
+  };
+  const box = (await inspect())("preview");
+  assert.equal(box.toggle, "Off");
+  assert.ok(box.operations.includes("toggle"));
+  const toggle = { action: "uia", window, operation: "toggle", element: box.element } as const;
+  const state = (value: "On" | "Off") => ({ event: "controlState", control: { automationId: "preview", toggle: value } } as const);
+  await assert.rejects(run({ ...toggle, waitFor: state("Off") }), /already met before input/);
+  await assert.rejects(run({ ...toggle, waitFor: { event: "controlAppeared", control: { name: "Duplicate" } } }), /Ambiguous/);
+  assert.equal((await inspect())("preview").toggle, "Off");
+  const changed = await perform(target, { ...toggle, waitFor: state("On"), captureAfter: box.bounds }, t.signal, undefined, hud);
+  assert.ok(changed.png && (changed.data as any).waitFor.matched);
+  assert.equal((changed.data as any).waitFor.control.toggle, "On");
+  await assert.rejects(run(toggle), /Stale|changed/);
+  const controls = await inspect();
+  assert.equal(controls("preview").toggle, "On");
+  const selected = await run({ action: "uia", operation: "select", element: controls("choice").element,
+    waitFor: { event: "controlState", control: { automationId: "choice", selected: true } } });
+  assert.ok(selected.waitFor.matched && selected.waitFor.control.selected);
+  const control = { automationId: "ready" };
+  const missing = await run({ action: "waitUntil", condition: "controlAppeared", control, timeoutMs: 100 });
+  assert.ok(missing.timedOut && !missing.matched && missing.control === null);
+  const appeared = await run({ action: "uia", operation: "invoke", element: (await inspect())("reveal").element,
+    waitFor: { event: "controlAppeared", control } });
+  assert.ok(appeared.waitFor.matched && appeared.waitFor.source === "uia");
+  assert.ok(appeared.waitFor.signals > 0, "delayed WPF notification should wake UIA before periodic reconciliation");
+  const gone = await run({ action: "uia", operation: "invoke", element: (await inspect())("ready").element,
+    waitFor: { event: "controlGone", control } });
+  assert.ok(gone.waitFor.matched && gone.waitFor.control === null);
+  assert.deepEqual((await perform(target, { action: "status" }, t.signal)).data.cursor, d.cursor);
 });
 
 test("live isolated Windows: default full-screen PNG preserves the pixels under the pointer and the banner", {
@@ -1540,208 +2312,6 @@ test("live isolated Windows: default full-screen PNG preserves the pixels under 
   }
 });
 
-test("Windows script encodes opaque RGB in plain and inline PNGs without reading the desktop", {
-  skip: process.platform !== "win32", timeout: 30_000,
-}, async () => {
-  const src = await readFile(new URL("../extensions/computer-use/helpers/windows.ps1", import.meta.url), "utf8");
-  // Use the real bitmap, encoder and response writer, substituting only the DC
-  // read. An odd width exercises 24-bit row padding. Never touch the screen.
-  const capture = src.match(/function Write-Capture\([\s\S]*?(?=function Read-UiaItem)/)![0]
-    .replace(/\$g\.CopyFromScreen\([^\r\n]+\)/, `
-      if ($bmp.PixelFormat -ne [Drawing.Imaging.PixelFormat]::Format24bppRgb) { throw 'Unexpected alpha channel' }
-      $g.Clear([Drawing.Color]::FromArgb(10, 20, 30))`);
-  assert.doesNotMatch(capture, /CopyFromScreen/);
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    Add-Type -AssemblyName System.Drawing
-    function Assert-Control {}
-    $state = $null
-    $area = @{x=-4; y=2; width=73; height=31}
-    $outputStream = [IO.MemoryStream]::new()
-    ${capture}
-    $serving = $false
-    Write-Capture $area $null
-    [Console]::WriteLine([Convert]::ToBase64String($outputStream.ToArray()))
-    $outputStream.SetLength(0)
-    $serving = $true
-    Write-Capture $area ([byte[]](123,125,10))
-    [Console]::WriteLine([Convert]::ToBase64String($outputStream.ToArray()))
-  `;
-  const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 25_000 });
-  const [raw, inline] = output.trim().split(/\r?\n/).map(s => Buffer.from(s, "base64"));
-  assert.deepEqual(inline, Buffer.concat([Buffer.from(`PI1 ${raw.length + 3}\n{}\n`), raw]));
-  const image = PNG.sync.read(raw);
-  assert.equal(image.width, 73);
-  assert.equal(image.height, 31);
-  assert.deepEqual(image.data, Buffer.alloc(73 * 31 * 4, Buffer.from([10, 20, 30, 255])));
-});
-
-test("Windows script confirms exclusion of every layer after composition and rejects blackout or stale affinity", {
-  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
-}, async () => {
-  const src = await readFile(new URL("../extensions/computer-use/helpers/overlay-windows.ps1", import.meta.url), "utf8");
-  const code = src.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
-  const mocked = code.replace(/\[DllImport\([^\n]+?\)\] (.*?)extern ([^;]+);/g, (_, prefix, signature: string) => {
-    const stub = prefix + signature;
-    if (signature.startsWith("bool SetWindowDisplayAffinity(")) return stub + " { return affinity == 0x11; }";
-    if (signature.startsWith("bool GetWindowDisplayAffinity(")) return stub + " { affinity = (uint)h.ToInt32(); return true; }";
-    if (signature.startsWith("int DwmFlush(")) return "public static int fail; " + stub + " { return fail; }";
-    return stub + " { throw new NotSupportedException(); }";
-  });
-  assert.doesNotMatch(mocked, /DllImport|\bextern\b/);
-  const script = `
-    $ErrorActionPreference='Stop'
-    Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-    if (![VisualNative]::Exclude([IntPtr]17)) { throw 'Missing exclusion' }
-    if ([VisualNative]::Exclude([IntPtr]1)) { throw 'Accepted WDA_MONITOR' }
-    if (![VisualNative]::CaptureReady([IntPtr[]]@(17,17))) { throw 'Expected two excluded layers' }
-    if ([VisualNative]::CaptureReady([IntPtr[]]@(17,0))) { throw 'Accepted stale cursor layer' }
-    if ([VisualNative]::CaptureReady([IntPtr[]]@())) { throw 'Accepted missing layers' }
-    [VisualNative]::fail = -1
-    if ([VisualNative]::CaptureReady([IntPtr[]]@(17,17))) { throw 'Ignored composition failure' }
-  `;
-  execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { input: mocked, timeout: 30_000 });
-});
-
-test("Windows sends the approach and stroke as uncoalesced input without an extra press", {
-  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
-}, async () => {
-  // Compile the real input builder, but replace every native import. Never
-  // move the developer's pointer, even if an old cursor-warp path returns.
-  const helper = await readFile(new URL("../extensions/computer-use/helpers/windows.ps1", import.meta.url), "utf8");
-  const native = helper.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
-  const source = native.replace(/\[DllImport\([^\n]+?\)\] (.*?)extern ([^;]+);/g, (_, prefix, signature: string) => {
-    const stub = prefix + signature;
-    if (signature.startsWith("int GetSystemMetrics(")) return stub + " { return index < 78 ? -512 : 1024; }";
-    if (signature.startsWith("uint SendInput(")) return stub + ` {
-        foreach (Input e in events) {
-            Mouse m = e.data.mouse;
-            Console.WriteLine(m.flags + ":" + m.x + ":" + m.y);
-        }
-        return count;
-    }`;
-    return stub + " { throw new NotSupportedException(); }";
-  });
-  assert.doesNotMatch(source, /DllImport|\bextern\b/);
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-    [DesktopNative]::Move(-512, 0)
-    [DesktopNative]::Pointer(-512, 0, 2, 0, 0)
-    [DesktopNative]::Move(511, 0)
-    [DesktopNative]::Release(4)
-  `;
-  const events = execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { input: source, encoding: "utf8", timeout: 30_000 });
-  assert.deepEqual(events.trim().split(/\r?\n/), [
-    `${0xe001}:32:32800`, `${0xc001}:32:32800`, "2:0:0", `${0xe001}:65504:32800`, "4:0:0",
-  ]);
-});
-
-test("Windows arrow eases instant jumps, retargets without queuing, and yields to real movement", {
-  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
-}, async () => {
-  const src = await readFile(new URL("../extensions/computer-use/helpers/overlay-windows.ps1", import.meta.url), "utf8");
-  const code = src.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
-  const script = `
-    $ErrorActionPreference='Stop'
-    Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-    $ms = [Diagnostics.Stopwatch]::Frequency / 1000
-    $p = [VisualNative+Point]::new(); $p.x = 400; $p.y = -200
-    function Tip($prev,$goal,$stamp,$now) {
-      $v = [VisualNative]::Glide($p, $prev, 0, $goal, -200, ($stamp*$ms), ($now*$ms))
-      $v.x
-    }
-    Tip 0 400 1 1
-    Tip 0 400 1 41
-    Tip 300 400 1 81
-    $p.x = 800; Tip 400 800 101 101
-    $p.x = 200; Tip 400 200 111 111
-    Tip 400 200 111 151
-    $p.x = 193; Tip 250 200 111 152
-    $p.x = 200; Tip 193 200 111 153
-    $p.x = 900; Tip 200 900 160 280
-    $p.x = 500; Tip 900 500 300 340
-  `;
-  const out = execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { input: code, encoding: "utf8", timeout: 30_000 });
-  assert.deepEqual(out.trim().split(/\s+/).map(Number), [0, 300, 400, 400, 400, 250, 193, 200, 900, 600]);
-});
-
-test("Windows guard refuses Session 0, disconnection, lock and a mid-gesture desktop switch", {
-  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
-}, async () => {
-  const guard = await readFile(new URL("../extensions/computer-use/helpers/session-windows.cs", import.meta.url), "utf8");
-  // Replace all OS interaction, including the process identity. No actual session switch.
-  const source = `using System; using System.Runtime.InteropServices;\n` + guard.replace(
-    /\[DllImport\([\s\S]*?extern void WTSFreeMemory\(IntPtr data\);/, `
-      public static int session=7, state=0, flags=1, input=1, freed=0;
-      public static string desktop="Default";
-      static uint GetCurrentThreadId() { return 1; }
-      static IntPtr GetThreadDesktop(uint thread) { return IntPtr.Zero; }
-      static bool GetInfo(IntPtr h, int n, out int answer, int size, out int needed) {
-          answer=input; needed=4; return n==6;
-      }
-      static bool GetName(IntPtr h, int n, System.Text.StringBuilder name, int size, out int needed) {
-          name.Append(desktop); needed=16; return n==2;
-      }
-      static bool WTSQuerySessionInformationW(IntPtr h, int id, int n, out IntPtr data, out int size) {
-          size=20; data=Marshal.AllocHGlobal(size);
-          Marshal.Copy(new int[]{1,0,id,state,flags},0,data,5); return n==25;
-      }
-      static void WTSFreeMemory(IntPtr data) { Marshal.FreeHGlobal(data); freed++; }`)
-    .replace(/static readonly int session = [^;]+;/, "").replace("Environment.UserInteractive", "true");
-  assert.doesNotMatch(source, /DllImport|\bextern\b/);
-  const script = `
-    $ErrorActionPreference='Stop'
-    Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-    function Blocked($call,$why) {
-      try { & $call } catch { if ($_.Exception.Message -match $why) { return }; throw }
-      throw "Guard allowed $why"
-    }
-    [SessionGuard]::session=0; Blocked { [SessionGuard]::Begin(0) } 'Session 0'
-    [SessionGuard]::session=7; Blocked { [SessionGuard]::Begin(8) } 'session changed'
-    [SessionGuard]::desktop='Other'; Blocked { [SessionGuard]::Begin(7) } 'Default desktop'
-    [SessionGuard]::desktop='Default'; [SessionGuard]::state=4; Blocked { [SessionGuard]::Begin(7) } 'disconnected'
-    [SessionGuard]::state=0; [SessionGuard]::flags=0; Blocked { [SessionGuard]::Begin(7) } 'locked'
-    [SessionGuard]::flags=1; [SessionGuard]::Begin(7)
-    [SessionGuard]::input=0; Blocked { [SessionGuard]::Check() } 'switched'
-    if ([SessionGuard]::freed -ne 3) { throw 'WTS buffer was not released' }
-  `;
-  const output = execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { input: source, encoding: "utf8", timeout: 30_000 });
-  assert.equal(output.trim(), "7");
-});
-
-test("native Windows PowerShell parses both helpers and compiles their interop bindings", {
-  skip: process.platform !== "win32" && !process.env.PI_TEST_PWSH,
-}, async () => {
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $errors = $null
-    $src = [Console]::In.ReadToEnd()
-    $ast = [Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$errors)
-    if ($errors) { throw ($errors | Out-String) }
-    $commands = $ast.FindAll({
-        param($item)
-        $item -is [Management.Automation.Language.CommandAst] -and $item.GetCommandName() -eq 'Add-Type'
-    }, $true)
-    $code = ($commands | Where-Object { $_.Extent.Text -match 'DesktopNative' })[0].CommandElements[-1].Value
-    Add-Type -TypeDefinition $code
-    [void][DesktopNative]
-  `;
-  const guard = await readFile(new URL("../extensions/computer-use/helpers/session-windows.cs", import.meta.url), "utf8");
-  for (const helper of ["windows.ps1", "overlay-windows.ps1"]) {
-    const input = (await readFile(new URL("../extensions/computer-use/helpers/" + helper, import.meta.url), "utf8"))
-      .replace("// __SESSION_GUARD__", () => guard);
-    const check = helper.startsWith("overlay") ? script.replaceAll("DesktopNative", "VisualNative") : script;
-    execFileSync(process.env.PI_TEST_PWSH || "powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-      Buffer.from(check, "utf16le").toString("base64")], { input, timeout: 30_000 });
-  }
-});
-
 test("manual sessions follow the shared cursor, end with the agent and respect Esc in the next session", async t => {
   const h = harness();
   t.after(h.shutdown);
@@ -1761,7 +2331,7 @@ test("manual sessions follow the shared cursor, end with the agent and respect E
   await assert.rejects(h.command("preview"), /already active/);
   const move = { action: "move", x: -500, y: -200 } as const;
   await h.run(move);
-  assert.deepEqual(requests.at(-1).motion, travel(overlay.start, move));
+  assert.deepEqual(requests.at(-1).motion, schedule(travel(overlay.start, move)));
   active.moveMouse(123, 80);
   const shot = JSON.parse((await h.run({ action: "screenshot" })).content[0].text);
   assert.deepEqual(shot.cursor, { x: 123, y: 80 });
@@ -1773,7 +2343,7 @@ test("manual sessions follow the shared cursor, end with the agent and respect E
   await h.run(click);
   const command = requests.at(-1);
   assert.equal(command.x, 773);
-  assert.deepEqual(command.motion, travel(shot.cursor, { x: 773, y: 240 }, "quick"));
+  assert.deepEqual(command.motion, schedule(travel(shot.cursor, { x: 773, y: 240 }, "quick")));
   const next = requests.filter(r => r.action === "overlay").at(-1);
   assert.notEqual(next.lease, overlay.lease);
   assert.equal(command.lease, next.lease);
@@ -1798,7 +2368,7 @@ test("reordered monitor data preserves the indicator until screen geometry actua
   t.after(h.shutdown);
   const remote = mockRemote(requests);
   registerWorkspaceExec(h.pi, () => remote);
-  const target = resolveTarget(h.pi, h.ctx.cwd);
+  const target = resolveMock(h.pi, h.ctx.cwd);
   const indicator = new Takeover();
   t.after(() => indicator.close());
   await indicator.show(target, desktop, t.signal);
@@ -1820,7 +2390,7 @@ test("automatic indicators close on agent end and all indicators close on abort 
   t.after(h.shutdown);
   const remote = mockRemote(requests);
   registerWorkspaceExec(h.pi, () => remote);
-  const target = resolveTarget(h.pi, h.ctx.cwd);
+  const target = resolveMock(h.pi, h.ctx.cwd);
   const indicator = new Takeover();
   const scope = new AbortController();
   await indicator.show(target, desktop, scope.signal);

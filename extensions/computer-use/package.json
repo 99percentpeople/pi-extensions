@@ -5,7 +5,8 @@
   "description": "Screen coordinates, screenshots, mouse and keyboard input, focus and UI inspection on local or SSH Remote desktops",
   "type": "module",
   "scripts": {
-    "build": "bun run ../../scripts/build-package.ts"
+    "build": "bun run ../../scripts/package-computer-native.ts && bun run ../../scripts/build-package.ts",
+    "build:native": "bun run ../../scripts/build-computer-native.ts"
   },
   "pi": {
     "extensions": [
@@ -19,7 +20,7 @@
       "pngjs"
     ],
     "assets": [
-      "helpers"
+      "native-manifest.json"
     ]
   },
   "keywords": [

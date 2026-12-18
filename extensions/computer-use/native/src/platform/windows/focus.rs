@@ -1,0 +1,196 @@
+use super::{Window, describe};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use windows::Win32::{
+    System::{Com::*, Ole::*},
+    UI::Accessibility::*,
+};
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+// The worker is single-threaded. Release UIA interfaces before their apartment.
+thread_local! {
+    static AUTOMATION: Option<(IUIAutomation, Apartment)> = initialize();
+}
+fn initialize() -> Option<(IUIAutomation, Apartment)> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let apartment = Apartment;
+        let api = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        Some((api, apartment))
+    }
+}
+
+pub fn available() -> bool {
+    AUTOMATION.with(Option::is_some)
+}
+
+pub(super) fn automation() -> Result<IUIAutomation> {
+    AUTOMATION
+        .with(|state| state.as_ref().map(|(api, _)| api.clone()))
+        .context("UI Automation unavailable")
+}
+
+pub(super) fn runtime_id(element: &IUIAutomationElement) -> Result<String> {
+    struct Id(*mut SAFEARRAY);
+    impl Drop for Id {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+    // GetRuntimeId transfers a one-dimensional SAFEARRAY of 32-bit integers.
+    unsafe {
+        let ptr = element.GetRuntimeId()?;
+        ensure!(!ptr.is_null(), "Missing focus identity");
+        let id = Id(ptr);
+        ensure!(
+            SafeArrayGetDim(id.0) == 1 && SafeArrayGetElemsize(id.0) == 4,
+            "Invalid focus identity"
+        );
+        let start = SafeArrayGetLBound(id.0, 1)?;
+        let end = SafeArrayGetUBound(id.0, 1)?;
+        ensure!(
+            (0..256).contains(&(i64::from(end) - i64::from(start))),
+            "Invalid focus identity"
+        );
+        let mut values = Vec::new();
+        for index in start..=end {
+            let mut value = 0_i32;
+            SafeArrayGetElement(id.0, &index, (&mut value as *mut i32).cast())?;
+            values.push(value.to_string());
+        }
+        Ok(values.join("."))
+    }
+}
+
+pub(super) fn role(id: i32) -> String {
+    // UIA's contiguous control type range begins at UIA_ButtonControlTypeId.
+    let types = [
+        "Button",
+        "Calendar",
+        "CheckBox",
+        "ComboBox",
+        "Edit",
+        "Hyperlink",
+        "Image",
+        "ListItem",
+        "List",
+        "Menu",
+        "MenuBar",
+        "MenuItem",
+        "ProgressBar",
+        "RadioButton",
+        "ScrollBar",
+        "Slider",
+        "Spinner",
+        "StatusBar",
+        "Tab",
+        "TabItem",
+        "Text",
+        "ToolBar",
+        "ToolTip",
+        "Tree",
+        "TreeItem",
+        "Custom",
+        "Group",
+        "Thumb",
+        "DataGrid",
+        "DataItem",
+        "Document",
+        "SplitButton",
+        "Window",
+        "Pane",
+        "Header",
+        "HeaderItem",
+        "Table",
+        "TitleBar",
+        "Separator",
+        "SemanticZoom",
+        "AppBar",
+    ];
+    let name = types
+        .get(id.wrapping_sub(UIA_ButtonControlTypeId.0) as usize)
+        .unwrap_or(&"Custom");
+    format!("ControlType.{name}")
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Focus {
+    pub window: Window,
+    pub focus_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<Value>,
+    #[serde(skip)]
+    pub handles: (HWND, HWND),
+}
+
+pub fn handles() -> Result<(HWND, HWND)> {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { GetGUIThreadInfo(0, &mut gui) } != 0
+            && !gui.hwndActive.is_null()
+            && !gui.hwndFocus.is_null()
+            && unsafe { GetForegroundWindow() } == gui.hwndActive,
+        "No stable foreground keyboard target"
+    );
+    Ok((gui.hwndActive, gui.hwndFocus))
+}
+
+pub fn read() -> Result<Focus> {
+    let pair = handles()?;
+    let window = describe(pair.0).context("Cannot identify foreground window")?;
+    let mut focus_id = format!("win:{}:{}", window.id, pair.1 as isize);
+    let element = AUTOMATION.with(|uia| -> Option<Value> {
+        let (uia, _) = uia.as_ref()?;
+        unsafe {
+            let e = uia.GetFocusedElement().ok()?;
+            // Never request a password name, text, or ValuePattern. Unknown
+            // protection state cannot authorize literal typing either.
+            let password = e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            if let Ok(id) = runtime_id(&e) {
+                focus_id.push(':');
+                focus_id.push_str(&id);
+            }
+            let mut info = json!({
+                "password": password,
+                "role": role(e.CurrentControlType().map(|id| id.0).unwrap_or(0)),
+                "enabled": e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+            });
+            if !password && let Ok(name) = e.CurrentName() {
+                info["name"] = json!(name.to_string().chars().take(160).collect::<String>());
+            }
+            if let Ok(r) = e.CurrentBoundingRectangle()
+                && let Some(bounds) = super::rect(windows_sys::Win32::Foundation::RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                })
+            {
+                info["bounds"] = json!(bounds);
+            }
+            Some(info)
+        }
+    });
+    ensure!(handles()? == pair, "Focus changed. Run focus again.");
+    Ok(Focus {
+        window,
+        focus_id,
+        element,
+        handles: pair,
+    })
+}

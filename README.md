@@ -273,13 +273,27 @@ use the remote binary workspace provider instead of a local staging directory.
 
 ### Computer Use
 
-Let Pi click, drag, type and verify changes on Windows, Linux X11 or macOS.
-Watch the animated pointer, compare screenshots or operate Windows controls directly.
+Ask Pi to **operate a desktop and show what changed** on Windows, Linux X11
+or macOS. Work locally or follow the active [SSH Remote](#ssh-remote) workspace.
 
-Use `/computer status` to check the target, `/computer view` to observe only,
-and `/computer stop` to revoke access.
+> Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
-[Computer Use quick start →](extensions/computer-use/README.md#quick-start)
+- **Watch the action.** An animated pointer tracks the shared mouse. The control
+  banner stays visible on the desktop but out of Pi's screenshots.
+- **Batch and verify.** Send up to 128 steps in one request, then compare up to
+  16 screen regions or wait for a window to settle.
+- **Inspect controls directly.** Toggle a Windows checkbox and confirm its state
+  without moving the mouse, or read a debugging-enabled Chromium tab's DOM.
+
+Install `npm:@99percentpeople/pi-computer-use` or [build the bridge from source](extensions/computer-use/REFERENCE.md#building-from-source). Run
+`/computer preview` to see the indicator without sending input. Desktop access
+is enabled by default. Use `/computer view` for observation only and
+`/computer stop` to revoke access. Windows requires the same unlocked session.
+Pi fetches the verified Rust bridge from npm only on first explicit use for
+[the target OS and CPU](extensions/computer-use/REFERENCE.md#desktop-requirements):
+Windows, Linux X11 or macOS 14+, on x64 or ARM64. SSH targets need no internet access.
+
+[Quick start and examples →](extensions/computer-use/README.md#quick-start)
 
 ### Cursor Effect
 
@@ -436,6 +450,7 @@ normal package loaders.
 ```bash
 pi -e ./extensions/background-tasks/index.ts
 pi -e ./extensions/codex-api/index.ts
+bun run --cwd extensions/computer-use build:native
 pi -e ./extensions/computer-use/index.ts
 pi -e ./extensions/cursor-effect/index.ts
 pi -e ./extensions/ssh-remote/index.ts --ssh devbox:/srv/project
@@ -470,7 +485,8 @@ Windows SSH integration requires a live test host. See
 from package-specific tags through npm Trusted Publishing and GitHub Actions
 OIDC. No `NPM_TOKEN` is required.
 
-Configure a Trusted Publisher separately for each of the ten active npm packages:
+Configure a Trusted Publisher separately for each published package, including
+`@99percentpeople/pi-computer-use-native` as well as `@99percentpeople/pi-computer-use`:
 
 - **Provider:** GitHub Actions
 - **Organization or user:** `99percentpeople`
@@ -487,6 +503,13 @@ computer-use-v0.1.1
 ssh-remote-v0.5.3
 workspace-files-v0.1.1
 ```
+
+A `computer-use-vX.Y.Z` tag publishes six platform versions under the **same**
+`@99percentpeople/pi-computer-use-native` name. Each has a platform suffix and
+matching dist-tag, e.g. `X.Y.Z-linux-arm64` tagged `linux-arm64`. The workflow
+checks the exact tarballs on npm before publishing the TS extension at `X.Y.Z`.
+Do not publish a partial development build. For a first release, ensure the
+scope and Trusted Publishing configuration allow publishing both names.
 
 To release a package:
 

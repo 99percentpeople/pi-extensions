@@ -1,0 +1,23 @@
+name: Build macOS Computer Use helpers
+description: Link, ad hoc sign and verify Intel and Apple Silicon workers with the Apple SDK
+runs:
+  using: composite
+  steps:
+    - name: Test Quartz offscreen and build both architectures
+      shell: bash
+      env:
+        MACOSX_DEPLOYMENT_TARGET: '14.0'
+      run: |
+        manifest=extensions/computer-use/native/Cargo.toml
+        rustup target add x86_64-apple-darwin aarch64-apple-darwin
+        cargo test --locked --manifest-path "$manifest"
+        for target in x86_64-apple-darwin aarch64-apple-darwin; do
+          cargo clippy --locked --manifest-path "$manifest" --all-targets --target "$target" -- -D warnings
+          bun run --cwd extensions/computer-use build:native "$target"
+        done
+        for arch in x64 arm64; do
+          bin="extensions/computer-use/native/bin/darwin-$arch/pi-computer"
+          codesign --verify --strict "$bin"
+          test "$(shasum -a 256 < "$bin" | cut -d ' ' -f 1)" = "$(<"$bin.sha256")"
+        done
+        extensions/computer-use/native/bin/darwin-$(node -p process.arch)/pi-computer version

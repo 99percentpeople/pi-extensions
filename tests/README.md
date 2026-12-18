@@ -64,22 +64,91 @@ codes), see [e2e/README.md](../e2e/README.md).
 The default suite tests geometry, desktop routing, explicit and automatic
 session starts, indicator failures, tool stop, agent completion, Esc, SSH
 disconnects, view-only limits and capture storage with fake desktops.
-Native macOS and Windows tests compile the platform helpers without taking
-screenshots or moving the mouse. Windows also tests drag event order, session
-binding, lock, disconnection and desktop changes with stubbed native imports. Set `PI_TEST_PWSH` to a PowerShell executable to run
-the Windows parser, compiler and input simulation tests on another OS.
+`tests/computer-assets.test.ts` simulates npm downloads for all six target
+versions of the single native package, with cold and warm SSH caches, offline
+reuse, concurrent requests, cancellation, invalid archives and hash mismatches.
+No real npm requests are made. `tests/packages.test.ts` checks the actual packed
+tarballs for locally built targets, or all six with `PI_TEST_COMPUTER_RELEASE=1`.
+`node scripts/publish-computer-native.ts` without flags verifies a complete
+stage offline without publishing. Set `PI_TEST_PWSH` to test Windows SSH
+bootstrap parsing on another OS.
+
+macOS CI builds and ad hoc signs both native architectures with the Apple
+SDK. It checks Mach-O headers and digests, tests RGB encoding offscreen,
+and runs local and SSH-style PI1 requests with a revoked lease before any
+access to the graphical session. The SSH cache tests use a temporary home.
+To run the native subset on
+macOS 14+ with Rust and a recent SDK:
+
+```sh
+cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml
+bun run --cwd extensions/computer-use build:native
+PI_TEST_COMPUTER_MACOS_NATIVE=1 node --import tsx --test --test-name-pattern='native macOS' tests/computer-use.test.ts
+```
+
+Only on an isolated, unlocked Mac with Screen Recording, Accessibility and
+Input Monitoring permissions, use `PI_TEST_COMPUTER_MACOS_LIVE=1` and
+`--test-name-pattern='live isolated macOS'`. Keep the pointer stationary on
+the primary display over a static background, at least 64 points from each
+edge. This displays the actual indicator, checks focus and capture exclusion,
+then revokes the lease. It does not click or type and is not enabled in CI.
+
+Windows CI also builds the native worker, runs Rust tests for PI1 requests,
+keyboard and pointer encoding, WTS guards, shared leases and UIA event sinks.
+A deliberately wrong session ID tests local and PowerShell-launched binaries,
+including UIA requests, without interacting with a desktop. Portable Rust tests
+also check the UTF-16 reference format, password subtree exclusion,
+bounded traversal, ambiguity, selection and toggle state. The
+cache test uses a temporary directory with the real ACL and hash checks. To
+run this subset in PowerShell on Windows:
+
+```powershell
+cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml
+bun run --cwd extensions/computer-use build:native
+$env:PI_TEST_COMPUTER_WIN32_NATIVE = '1'
+node --import tsx --test --test-name-pattern='native Windows' tests/computer-use.test.ts
+```
 
 Only in a dedicated, unlocked Windows 10 2004+ or Windows 11 test VM, set
 `PI_TEST_COMPUTER_WIN32_LIVE=1` and run with `--test-name-pattern='live isolated Windows'`.
-The tests display the real HUD. The default PowerShell backend compares pixels
-under the pointer and banner in full-monitor, virtual-screen and `captureAfter`
-PNGs. Keep the pointer still over a static background on the primary
+The tests display the real HUD and compare pixels under the pointer and banner
+in full-monitor, virtual-screen and `captureAfter` PNGs. They also check a
+fixed crop, event waits, preview, renewal and
+revocation. A separate UIA test opens a temporary WPF window and uses only
+its own checkbox, list and button. It checks password omission, stale references,
+pre-input rejection, event subscriptions and inline PNGs. Let the fixture stay
+in the foreground. Keep the pointer still over a static background on the primary
 display at least 64 pixels from its edges. Use a virtual desktop under 25 MP.
 These live tests are not enabled in CI. Windows CI tests RGB encoding with an
-offscreen bitmap instead, without accessing desktop pixels.
+offscreen bitmap instead, without accessing desktop pixels. The Linux release job cross-builds
+Windows x64 and ARM64 with LLVM-MinGW and verifies the PE headers and digests
+in the staged package; it does not run either Windows executable.
 
-On Linux, the optional live test needs Xvfb, Openbox, Chromium, xmessage, xinput, ImageMagick `convert` and `import` (independent test references only), and the
-[X11 helper dependencies](../extensions/computer-use/README.md). Use an
+The **separate** `PI_TEST_COMPUTER_WIN32_TYPING=1` test sends real keystrokes.
+Run only in a dedicated, unlocked Windows VM with no other foreground apps,
+using `--test-name-pattern='live isolated Windows: type reaches'`. It opens a
+fresh RichEdit fixture, pins its window and focus, and checks exact text hashes
+after short, ASCII, 81-character mixed, 12-line (two requests) and emoji samples.
+Run separately with the desired IME states; the test never changes the IME.
+Portable Rust tests inspect the actual Windows keyboard packets without sending
+anything. The default JS tests check the same input across the PI1 boundary.
+
+Rust tests exercise read-only CDP against an isolated loopback fixture. They
+check method and selector allowlists, error redaction, page filtering, limits,
+password omission, editable and shadow trees, and HTTP redirect rejection.
+The separate Linux headless test starts its own temporary Chromium profile on
+an ephemeral port. It exercises the real binary with an empty `PATH`, local
+PI1 and both SSH-style transports, without an X server or Node on the target.
+Set `PI_TEST_CHROMIUM` to use an executable other than `chromium`.
+
+```sh
+bun run --cwd extensions/computer-use build:native
+PI_TEST_COMPUTER_CDP=1 node --import tsx --test --test-name-pattern='live isolated Chromium' tests/computer-use.test.ts
+```
+
+On Linux, the optional live desktop test needs Xvfb, Openbox, Chromium,
+xmessage, xinput, xdotool, x11-utils and ImageMagick (independent test
+references only). Use an
 isolated X server because the test moves, clicks, drags and types. It creates
 a temporary browser profile and page, then verifies the DOM after clicking
 through the indicator. It also checks double-click events, multi-point drags,
@@ -92,6 +161,17 @@ and agent completion.
 To test the transparent glow, start `xcompmgr -n` inside the same Xvfb session
 before running the test.
 
+The Rust unit tests do not
+require a display. The live suite uses `RemoteProcessRunner` with a temporary
+home to exercise shell deployment, checksums, preview, renewal and dismissal
+on both one-shot and duplex paths. It also tests that killing the HUD revokes
+input even if the socket file survives, plus real X11 and Chromium interactions. Keep `-noreset` if
+running without a window manager, since Xvfb otherwise resets the pointer each
+time its last client disconnects.
+
 ```sh
-PI_TEST_COMPUTER_X11=1 xvfb-run -a sh -c 'openbox >/dev/null 2>&1 & node --import tsx --test tests/computer-use.test.ts'
+cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml
+bun run --cwd extensions/computer-use build:native
+PI_TEST_COMPUTER_X11=1 xvfb-run -a -s '-screen 0 1280x900x24 -noreset -nolisten tcp' \
+  sh -c 'openbox >/dev/null 2>&1 & node --import tsx --test --test-name-pattern="live isolated X11|physical pointer and AI" tests/computer-use.test.ts'
 ```

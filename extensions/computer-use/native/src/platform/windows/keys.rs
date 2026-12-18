@@ -1,0 +1,217 @@
+//! Windows keyboard packets. This module builds SDK records but never calls
+//! user32, so tests can inspect the actual SendInput batches on any host.
+use anyhow::{Result, bail, ensure};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+pub fn key(vk: u16, scan: u16, up: bool) -> INPUT {
+    let flags = match vk {
+        0 => KEYEVENTF_UNICODE,
+        33..=40 | 46 | VK_LWIN => KEYEVENTF_EXTENDEDKEY,
+        _ => 0,
+    } | if up { KEYEVENTF_KEYUP } else { 0 };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+pub enum Keys<'a> {
+    Chord(&'a [u16]),
+    Text(&'a str),
+}
+
+impl Keys<'_> {
+    pub fn send(self, mut dispatch: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
+        let mut events = Vec::new();
+        match self {
+            Self::Text(text) => {
+                for unit in text.encode_utf16() {
+                    events.extend([key(0, unit, false), key(0, unit, true)]);
+                }
+            }
+            Self::Chord(keys) => {
+                events.extend(keys.iter().map(|&k| key(k, 0, false)));
+                events.extend(keys.iter().rev().map(|&k| key(k, 0, true)));
+            }
+        }
+        let n = dispatch(&events);
+        if n == events.len() {
+            return Ok(());
+        }
+        // Release only the pressed prefix. Never replay missing input or
+        // send the low surrogate if the high surrogate was interrupted.
+        let releases = match self {
+            Self::Text(_) => &events[n..n + n % 2],
+            Self::Chord(_) => {
+                let held = n.min(events.len() - n);
+                &events[events.len() - held..]
+            }
+        };
+        if !releases.is_empty() {
+            ensure!(
+                dispatch(releases) == releases.len(),
+                "Cannot confirm Windows key release"
+            );
+        }
+        bail!("Keyboard input incomplete. Observe before retrying.")
+    }
+}
+
+/// One native dispatch and its following pause. LF is a real Enter key.
+pub fn typing(mut text: &str, delay: u16) -> impl Iterator<Item = (Keys<'_>, u16)> {
+    // SendInput reports queue insertion, not consumption by the editor/IME.
+    // Don't flood it with a line of VK_PACKETs. Pace the whole mixed request
+    // (even the ASCII runs), keeping both halves of a surrogate pair together.
+    // This fits the host's existing 10 ms per-character scheduling allowance.
+    const UNICODE_GAP_MS: u16 = 8;
+    let minimum = if text.is_ascii() { 0 } else { UNICODE_GAP_MS };
+    std::iter::from_fn(move || {
+        let first = text.chars().next()?;
+        let enter = first == '\n';
+        let n = if enter || delay > 0 || minimum > 0 {
+            first.len_utf8()
+        } else {
+            text.find('\n').unwrap_or(text.len())
+        };
+        let (part, rest) = text.split_at(n);
+        text = rest;
+        let keys = if enter {
+            Keys::Chord(&[VK_RETURN])
+        } else {
+            Keys::Text(part)
+        };
+        // Keep the safety gap at a step boundary too: a sequence may go
+        // straight from a trailing Enter to typing the next line.
+        let requested = if rest.is_empty() { 0 } else { delay };
+        let pause = requested.max(if enter { 50 } else { minimum });
+        Some((keys, pause))
+    })
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)] // Inspect only the initialized KEYBDINPUT arm.
+mod tests {
+    use super::*;
+
+    fn record(event: &INPUT) -> KEYBDINPUT {
+        assert_eq!(event.r#type, INPUT_KEYBOARD);
+        unsafe { event.Anonymous.ki }
+    }
+
+    fn check(text: &str, delay: u16) {
+        let mut units = Vec::new();
+        let mut batches = typing(text, delay).peekable();
+        while let Some((keys, pause)) = batches.next() {
+            let mut part = vec![];
+            keys.send(|events| {
+                let (pairs, remainder) = events.as_chunks::<2>();
+                assert!(remainder.is_empty());
+                for pair in pairs {
+                    let (down, up) = (record(&pair[0]), record(&pair[1]));
+                    assert_eq!((down.wVk, down.wScan), (up.wVk, up.wScan));
+                    assert_eq!(up.dwFlags, down.dwFlags | KEYEVENTF_KEYUP);
+                    if down.wVk == VK_RETURN {
+                        assert_eq!((down.wScan, down.dwFlags), (0, 0));
+                        part.push(10);
+                    } else {
+                        assert_eq!((down.wVk, down.dwFlags), (0, KEYEVENTF_UNICODE));
+                        part.push(down.wScan);
+                    }
+                }
+                events.len()
+            })
+            .unwrap();
+            let scalar = String::from_utf16(&part).unwrap();
+            assert_eq!(scalar.chars().count(), 1, "one scalar per dispatch");
+            let requested = if batches.peek().is_some() { delay } else { 0 };
+            let minimum = if scalar == "\n" {
+                50
+            } else if text.is_ascii() {
+                0
+            } else {
+                8
+            };
+            assert_eq!(pause, requested.max(minimum));
+            units.extend(part);
+        }
+        assert_eq!(units, text.encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mixed_text_keeps_distinct_unicode_packets_and_line_breaks() {
+        let sample = format!("长文本输入测试 ABC abc {}", "中文，English１２。".repeat(5));
+        assert_eq!(sample.chars().count(), 81);
+        check(&sample, 0);
+        check("中文😀 A\n\nＢ，e\u{301}。\n", 0);
+        check("中A。", 1);
+        check("ASCII\n😀", 25);
+        check("a\nb", 100);
+        check("abc\n", 1);
+        let line = format!("{}{}", "中文，English１２。".repeat(5), "x".repeat(71));
+        let mut text = vec![line; 12].join("\n");
+        text.pop(); // Shorten the final line by one ASCII character.
+        // Exercise separate requests under the 1024 UTF-16 unit limit.
+        let (first, second) = text.split_at(text.match_indices('\n').nth(5).unwrap().0 + 1);
+        assert_eq!(text.chars().count(), 1642);
+        assert_eq!(text.matches('。').count(), 60);
+        check(first, 0);
+        check(second, 0);
+    }
+
+    #[test]
+    fn ascii_keeps_fast_path() {
+        let text = "Aa1!?_".repeat(95);
+        let text = &text[..566];
+        let mut batches = typing(text, 0);
+        assert!(matches!(batches.next(), Some((Keys::Text(s), 0)) if s == text));
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn partial_input_only_releases_pressed_keys() {
+        let mut calls = 0;
+        let result = Keys::Text("😀").send(|events| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(events.len(), 4);
+                return 1;
+            }
+            assert_eq!(events.len(), 1);
+            let release = record(&events[0]);
+            assert_eq!(release.wScan, 0xd83d);
+            assert_eq!(release.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            1
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+
+        let mut packets = Vec::new();
+        let result = Keys::Chord(&[VK_CONTROL, VK_SHIFT, 65]).send(|events| {
+            let n = if packets.is_empty() { 4 } else { events.len() };
+            for event in &events[..n] {
+                let k = record(event);
+                packets.push((k.wVk, k.dwFlags));
+            }
+            n
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            packets,
+            [
+                (VK_CONTROL, 0),
+                (VK_SHIFT, 0),
+                (65, 0),
+                (65, KEYEVENTF_KEYUP),
+                (VK_SHIFT, KEYEVENTF_KEYUP),
+                (VK_CONTROL, KEYEVENTF_KEYUP)
+            ]
+        );
+    }
+}

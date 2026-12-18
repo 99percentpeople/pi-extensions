@@ -54,13 +54,48 @@ jobs:
         ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null
         ssh -o BatchMode=yes -T localhost true
 
+    - name: Build Linux and Windows desktop helpers
+      if: runner.os == 'Linux'
+      uses: ./.github/actions/computer-native
+
+    - name: Exercise native CDP on a dedicated headless Chromium profile
+      if: runner.os == 'Linux'
+      env:
+        PI_TEST_CHROMIUM: google-chrome
+        PI_TEST_COMPUTER_CDP: '1'
+      run: node --import tsx --test --test-name-pattern='live isolated Chromium' tests/computer-use.test.ts
+
+    - name: Exercise native worker, HUD and remote cache on an isolated X server
+      if: runner.os == 'Linux'
+      env:
+        PI_TEST_COMPUTER_X11: '1'
+      run: |
+        sudo apt-get install -y xvfb xauth x11-utils xinput
+        xvfb-run -a -s '-screen 0 1280x900x24 -noreset -nolisten tcp' node --import tsx --test --test-name-pattern='live isolated X11: (native |one remote)' tests/computer-use.test.ts
+
+    - name: Build and verify macOS desktop helpers
+      if: runner.os == 'macOS'
+      uses: ./.github/actions/computer-native-macos
+
     - name: Unit tests
       if: runner.os != 'Windows'
+      env:
+        PI_TEST_COMPUTER_MACOS_NATIVE: ${{ runner.os == 'macOS' && '1' || '0' }}
       run: bun run test
+
+    - name: Test native Windows worker without desktop input
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        cargo test --manifest-path extensions/computer-use/native/Cargo.toml --locked
+        bun run --cwd extensions/computer-use build:native
+        extensions/computer-use/native/bin/win32-x64/pi-computer.exe version
 
     - name: Windows-specific tests
       if: runner.os == 'Windows'
-      run: node --import tsx --test --test-isolation=process tests/background-tasks.test.ts tests/computer-use.test.ts tests/pwsh-adapter.test.ts tests/ssh-remote.test.ts
+      env:
+        PI_TEST_COMPUTER_WIN32_NATIVE: '1'
+      run: node --import tsx --test --test-isolation=process tests/background-tasks.test.ts tests/computer-assets.test.ts tests/computer-use.test.ts tests/pwsh-adapter.test.ts tests/ssh-remote.test.ts
 
   packages:
     needs: validate
