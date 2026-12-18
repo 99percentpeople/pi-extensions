@@ -1,4 +1,6 @@
-use super::{Desktop, Point, check_window, cursor, cursor_json, focus, layout, lease::timestamp};
+use super::{
+    Desktop, Point, check_window, cursor, cursor_json, editor, focus, layout, lease::timestamp,
+};
 use crate::{
     plan::validate,
     protocol::{Action, Button, Pointer, Request, Step},
@@ -105,24 +107,21 @@ fn validate_chord(keys: &[u16]) -> Result<()> {
     );
     Ok(())
 }
-fn protected(f: &focus::Focus) -> bool {
-    f.element.as_ref().is_none_or(|e| e["password"] != false)
-}
 impl Desktop {
-    fn keyboard(&self, target: &focus::Focus, keys: Keys<'_>) -> Result<()> {
+    pub(super) fn check_keyboard(&self, target: &focus::Focus) -> Result<()> {
         self.live()?;
         check_modifiers()?;
         ensure!(
             focus::handles()? == target.handles,
             "Focus changed. Run focus again."
         );
+        Ok(())
+    }
+    fn keyboard(&self, target: &focus::Focus, keys: Keys<'_>) -> Result<()> {
+        self.check_keyboard(target)?;
         keys.send(dispatch)
     }
-    fn type_text(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
-        ensure!(
-            !protected(target),
-            "Cannot type into a protected field or a field with unknown protection state"
-        );
+    fn type_keys(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
         let mut checked = Instant::now();
         let mut after_enter = false;
         for (i, (keys, pause)) in typing(text, delay).enumerate() {
@@ -133,7 +132,7 @@ impl Desktop {
                     current.focus_id == target.focus_id,
                     "Focus changed. Run focus again."
                 );
-                ensure!(!protected(&current), "Cannot type into a protected field");
+                ensure!(!current.protected(), "Cannot type into a protected field");
                 checked = Instant::now();
             }
             self.keyboard(target, keys)?;
@@ -170,6 +169,7 @@ impl Desktop {
         let mut input = Input {
             desktop: self,
             req,
+            queued_input: false,
             up: 0,
             mods: 0,
         };
@@ -182,7 +182,15 @@ impl Desktop {
                 return Err(error);
             }
         }
-        if !sequence && matches!(steps[0], Step::Type { .. } | Step::Key { .. }) {
+        if !sequence && matches!(steps[0], Step::Type { .. }) {
+            let method = if input.queued_input {
+                "sendInput"
+            } else {
+                "replaceSelection"
+            };
+            return Ok(json!({"sent":true,"typeMethod":method}));
+        }
+        if !sequence && matches!(steps[0], Step::Key { .. }) {
             return Ok(json!({"sent":true}));
         }
         Ok(json!({"cursor":cursor_json()?,"completed":steps.len()}))
@@ -212,6 +220,9 @@ pub(super) fn emergency_release(up: u32, mods: u32) -> Result<()> {
 struct Input<'a> {
     desktop: &'a Desktop,
     req: &'a Request,
+    // A synchronous edit can overtake earlier queued input (e.g. Ctrl+A).
+    // Keep the rest of such a sequence in the same input queue.
+    queued_input: bool,
     up: u32,
     mods: u32,
 }
@@ -296,20 +307,34 @@ impl Input<'_> {
                 );
                 return match step {
                     Step::Key { chord, .. } => {
+                        self.queued_input = true;
                         self.desktop.keyboard(&target, Keys::Chord(&chord.windows))
                     }
                     Step::Type {
                         text,
                         type_delay_ms,
                         ..
-                    } => self
-                        .desktop
-                        .type_text(&target, text, type_delay_ms.unwrap_or(0)),
+                    } => {
+                        ensure!(
+                            !target.protected(),
+                            "Cannot type into a protected field or a field with unknown protection state"
+                        );
+                        let delay = type_delay_ms.unwrap_or(0);
+                        if !self.queued_input
+                            && delay == 0
+                            && editor::insert(self.desktop, &target, text)?
+                        {
+                            return Ok(());
+                        }
+                        self.queued_input = true;
+                        self.desktop.type_keys(&target, text, delay)
+                    }
                     _ => unreachable!(),
                 };
             }
             Step::Click(p) | Step::Move(p) | Step::Scroll(p) | Step::Mousedown(p) => p,
         };
+        self.queued_input = true;
         let point = self.approach(p)?;
         if self.up != 0 {
             return Ok(());

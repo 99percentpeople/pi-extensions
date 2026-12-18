@@ -638,17 +638,26 @@ example focus ID with the one returned by the target.
 {"action":"key","key":"Tab","focusId":"FOCUS_ID"}
 ```
 
-- `type` sends up to 1024 UTF-16 units without using the clipboard. LF and
-  CRLF send **Enter**. Use multiline text only in a verified multiline editor:
-  Enter can submit a form, message or command. Focus is checked again between
-  lines, but that cannot undo submission. Use `key` separately for Tab.
-  `typeDelayMs` (0–1000) requests a delay between Unicode code points; omit
-  for native speed. On Windows, a `type` step containing any non-ASCII text
-  sends one Unicode code point per `SendInput` call with at least 8 ms
-  between characters, even at `typeDelayMs: 0`. Pure ASCII retains the fast
-  path. No clipboard or input method switching is involved. Focus checks and
-  system scheduling affect actual speed. `sent` confirms injection, not what
-  the editor accepted. Verify the result before sending any more text.
+- `type` sends up to 1024 UTF-16 units without using the clipboard or
+  switching input methods. Use multiline text only in a verified multiline
+  editor: on the keyboard path LF and CRLF send **Enter**, which can submit a
+  form, message or command. Use `key` for an actual Enter or Tab keystroke.
+- For long text on Windows, prefer a standalone `type` with `focusId` and
+  no delay. In supported Unicode multiline Edit/RichEdit controls (including
+  common Notepad versions), the helper inserts the whole string at the caret
+  or replaces the current selection in one undoable `EM_REPLACESEL` operation.
+  Line breaks are literal, not keypresses. `typeMethod: "replaceSelection"`
+  means the final caret position matched the expected UTF-16 advance. This
+  catches truncation, not same-length substitutions: the helper does not
+  read back the document. An uncertain edit is never resent as keystrokes.
+- Other Windows targets (including browsers), positive `typeDelayMs`, and
+  typing after queued mouse or keyboard input in the same sequence use
+  `SendInput`. This prevents an edit overtaking e.g. Ctrl+A. A standalone
+  result reports `typeMethod: "sendInput"` on this path. Non-ASCII requests
+  send one Unicode code point at a time with an 8 ms minimum gap; pure ASCII
+  retains the fast path. `typeDelayMs` (0–1000) requests spacing in ms between
+  code points. `sent` alone confirms dispatch, not what the app accepted.
+  Verify before sending more text.
   A single type action and a sequence have an estimated 18 s input budget.
   Example: `{"action":"type","text":"first line\nsecond line","typeDelayMs":25,"focusId":"FOCUS_ID"}`.
   The result omits

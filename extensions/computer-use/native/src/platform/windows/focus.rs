@@ -135,6 +135,12 @@ pub struct Focus {
     pub handles: (HWND, HWND),
 }
 
+impl Focus {
+    pub(super) fn protected(&self) -> bool {
+        self.element.as_ref().is_none_or(|e| e["password"] != false)
+    }
+}
+
 pub fn handles() -> Result<(HWND, HWND)> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,

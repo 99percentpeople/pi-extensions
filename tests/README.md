@@ -120,15 +120,19 @@ pre-input rejection, event subscriptions and inline PNGs. Let the fixture stay
 in the foreground. Keep the pointer still over a static background on the primary
 display at least 64 pixels from its edges. Use a virtual desktop under 25 MP.
 These live tests are not enabled in CI. Windows CI tests RGB encoding with an
-offscreen bitmap instead, without accessing desktop pixels. The Linux release job cross-builds
+offscreen bitmap instead, without accessing desktop pixels. Its native tests
+also exercise selection replacement, exact content and Undo on their own
+hidden Edit and RichEdit controls without focusing them. The Linux release job cross-builds
 Windows x64 and ARM64 with LLVM-MinGW and verifies the PE headers and digests
 in the staged package; it does not run either Windows executable.
 
 The **separate** `PI_TEST_COMPUTER_WIN32_TYPING=1` test sends real keystrokes.
 Run only in a dedicated, unlocked Windows VM with no other foreground apps,
 using `--test-name-pattern='live isolated Windows: type reaches'`. It opens a
-fresh RichEdit fixture, pins its window and focus, and checks exact text hashes
-after short, ASCII, 81-character mixed, 12-line (two requests) and emoji samples.
+fresh RichEdit and Edit fixture in turn, pins window and focus, and checks
+selection replacement and exact text hashes after short, ASCII, 81-character
+mixed, 12-line (two requests) and emoji samples. It requires `replaceSelection`
+for each default-speed sample, then `sendInput` for explicitly paced text.
 Run separately with the desired IME states; the test never changes the IME.
 Portable Rust tests inspect the actual Windows keyboard packets without sending
 anything. The default JS tests check the same input across the PI1 boundary.

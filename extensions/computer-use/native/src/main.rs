@@ -23,6 +23,9 @@ mod quartz;
 #[cfg(unix)]
 mod unix;
 
+#[cfg(all(test, not(windows)))]
+#[path = "platform/windows/editor/mod.rs"]
+mod windows_editor;
 #[cfg(any(windows, test))]
 #[path = "platform/windows/keys.rs"]
 mod windows_keys;

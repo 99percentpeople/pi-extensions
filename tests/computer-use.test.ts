@@ -2070,7 +2070,7 @@ test("native Windows rejects a different session over local and bootstrapped Win
 });
 
 // Synthetic samples matching the reported lengths, including a request split
-// just after an Enter. The 1,642-unit document is not a single type action.
+// just after a newline. The 1,642-unit document is not a single type action.
 function windowsTypingSamples() {
   const mixed = "中文，English１２。".repeat(5);
   const sample = "长文本输入测试 ABC abc " + mixed;
@@ -2098,7 +2098,12 @@ test("native Windows type preserves mixed text across the PI1 boundary without r
         assert.equal(req.focusId, focused.focusId);
         assert.equal(req.windowsSessionId, 7);
         sent.push(req.text);
-        opts.onStdout!(Buffer.from('{"sent":true}'));
+        if (req.text === "uncertain") {
+          opts.onStderr!(Buffer.from("Insertion uncertain. Observe before retrying."));
+          return { ...ok, exitCode: 1 };
+        }
+        const typeMethod = req.typeDelayMs ? "sendInput" : "replaceSelection";
+        opts.onStdout!(Buffer.from(JSON.stringify({ sent: true, typeMethod, text: req.text })));
       }
       return ok;
     },
@@ -2106,27 +2111,32 @@ test("native Windows type preserves mixed text across the PI1 boundary without r
   const samples = windowsTypingSamples();
   for (const text of samples) {
     const result = await perform(target, { action: "type", focusId: focused.focusId, text: text.replaceAll("\n", "\r\n") }, t.signal);
+    assert.equal((result.data as any).typeMethod, "replaceSelection");
     assert.ok(!JSON.stringify(result.data).includes(text));
   }
+  const paced = await perform(target, { action: "type", text: "paced", typeDelayMs: 25 }, t.signal);
+  assert.equal((paced.data as any).typeMethod, "sendInput");
   await assert.rejects(perform(target, { action: "type", text: samples[3] + samples[4] }, t.signal), /1024/);
-  assert.deepEqual(sent, samples);
+  await assert.rejects(perform(target, { action: "type", text: "uncertain" }, t.signal), /Insertion uncertain/);
+  assert.deepEqual(sent, [...samples, "paced", "uncertain"]);
 });
 
-test("live isolated Windows: type reaches a dedicated RichEdit intact, including mixed punctuation and newlines", {
+for (const control of ["RichTextBox", "TextBox"]) test(`live isolated Windows: type reaches a dedicated ${control} intact, including mixed punctuation and newlines`, {
   skip: process.platform !== "win32" || process.env.PI_TEST_COMPUTER_WIN32_TYPING !== "1", timeout: 90_000,
 }, async t => {
   // Explicit opt-in only. The fixture reports a match index after a quiet
   // interval, never the editor text. Only observe while waiting for a match.
   const title = "Pi typing fixture " + randomBytes(12).toString("hex");
-  const samples = windowsTypingSamples();
-  const hashes = samples.map((_, i) => createHash("sha256").update(samples.slice(0, i + 1).join("")).digest("hex").toUpperCase());
+  const samples = [...windowsTypingSamples(), "ok"];
+  const hashes = samples.map((_, i) => createHash("sha256").update("[" + samples.slice(0, i + 1).join("") + "]").digest("hex").toUpperCase());
   const fixture = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 $form = [Windows.Forms.Form]::new()
-$box = [Windows.Forms.RichTextBox]::new()
+$box = [Windows.Forms.${control}]::new()
 $box.Dock = 'Fill'
 $box.Multiline = $true
+$box.Text = '[replace]'
 $form.Controls.Add($box)
 $hash = [Security.Cryptography.SHA256]::Create()
 $expected = @('${hashes.join("','")}')
@@ -2139,7 +2149,7 @@ $timer.Add_Tick({
   $form.Text = '${title} match ' + [Array]::IndexOf($expected, $digest)
 })
 $box.Add_TextChanged({ $timer.Stop(); $timer.Start() })
-$form.Add_Shown({ if ($box.Focus()) { $form.Text = '${title} ready' } })
+$form.Add_Shown({ if ($box.Focus()) { $box.Select(1, 7); $form.Text = '${title} ready' } })
 [void]$form.ShowDialog()`;
   const app = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
     Buffer.from(fixture, "utf16le").toString("base64")], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
@@ -2160,10 +2170,12 @@ $form.Add_Shown({ if ($box.Focus()) { $form.Text = '${title} ready' } })
   assert.equal(focus.window.id, window);
   assert.equal(focus.element?.password, false);
   for (const [index, text] of samples.entries()) {
-    await run({ action: "type", text, window, focusId: focus.focusId });
+    const paced = index === samples.length - 1;
+    const typed = await run({ action: "type", text, window, focusId: focus.focusId, typeDelayMs: paced ? 25 : undefined });
+    assert.equal(typed.typeMethod, paced ? "sendInput" : "replaceSelection");
     const expected = `${title} match ${index}`;
     const result = await run({ action: "waitUntil", condition: "window", title: expected, timeoutMs: 4000 });
-    assert.ok(result.matched && result.window.id === window && result.window.title === expected, `Unexpected RichEdit contents after sample ${index}`);
+    assert.ok(result.matched && result.window.id === window && result.window.title === expected, `Unexpected ${control} contents after sample ${index}`);
   }
 });
 

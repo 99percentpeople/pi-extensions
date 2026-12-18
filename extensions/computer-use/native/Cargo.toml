@@ -42,8 +42,11 @@ xkeysym = "0.2"
 
 [dev-dependencies]
 sha2 = "0.10"
-# Test Windows INPUT records on any host, without calling user32.
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+# Test Windows INPUT records and editor styles on any host, without calling user32.
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
@@ -54,7 +57,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console", "Win32_System_Memory", "Win32_System_Performance",
     "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation", "Wdk_System_SystemServices",
-    "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi",
+    "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Magnification", "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -34,7 +34,7 @@ const pointer = {
 };
 const keyboard = {
   focusId: Type.Optional(Type.String({ minLength: 1, maxLength: 512, description: "Expected keyboard target from focus. Use with type or key to reject stale focus." })),
-  text: Type.Optional(Type.String({ minLength: 1, maxLength: 1024, description: "Literal text for type. LF/CRLF sends Enter and can submit a form or command. Use only in a verified multiline editor. Use key for Tab." })),
+  text: Type.Optional(Type.String({ minLength: 1, maxLength: 1024, description: "Literal text for type. LF/CRLF may send Enter and submit a form or command. Use only in a verified multiline editor. Use key for Tab." })),
   typeDelayMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000, description: "Requested spacing in ms between Unicode characters for type. Omit for native speed." })),
   key: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "One key or combination, e.g. Enter, Shift+Tab, Ctrl+A, Cmd+Left." })),
 };
@@ -294,6 +294,7 @@ export async function perform(
     const result = await sendInput({ action, ...input, focusId: f.focusId });
     if (result?.sent !== true) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
     return finish({ sent: true, window: f.window.id, focusId: f.focusId,
+      ...(action === "type" && (result.typeMethod === "replaceSelection" || result.typeMethod === "sendInput") && { typeMethod: result.typeMethod }),
       ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result.waitFor);
   }
   if (action === "tabs" || action === "dom") {

@@ -1,4 +1,5 @@
 mod bitmap;
+mod editor;
 mod events;
 mod focus;
 mod input;
