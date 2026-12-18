@@ -70,7 +70,7 @@ jobs:
       env:
         PI_TEST_COMPUTER_X11: '1'
       run: |
-        sudo apt-get install -y xvfb xauth x11-utils xinput
+        sudo apt-get install -y xvfb xauth x11-utils xinput xdotool
         xvfb-run -a -s '-screen 0 1280x900x24 -noreset -nolisten tcp' node --import tsx --test --test-name-pattern='live isolated X11: (native |one remote)' tests/computer-use.test.ts
 
     - name: Build and verify macOS desktop helpers
