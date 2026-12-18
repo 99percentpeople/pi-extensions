@@ -227,7 +227,9 @@ fn hidden_native_controls_replace_only_the_selection_and_support_undo() -> Resul
                 WS_EX_NOACTIVATE,
                 class,
                 null(),
-                WS_POPUP | ES_MULTILINE as u32,
+                // The fixture inserts 50 lines into a 200px viewport. Without
+                // vertical scrolling EDIT can reject lines beyond the viewport.
+                WS_POPUP | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
                 0,
                 0,
                 300,
@@ -254,10 +256,17 @@ fn hidden_native_controls_replace_only_the_selection_and_support_undo() -> Resul
         let aborted = editor.edit(kind, &text, |_| anyhow::bail!("Focus changed"));
         assert!(aborted.is_err());
         assert_eq!(read_fixture(), "[replace]");
-        editor.edit(kind, &text, |selection| {
-            assert_eq!(selection, (1, 8));
-            Ok(())
-        })?;
+        editor
+            .edit(kind, &text, |selection| {
+                assert_eq!(selection, (1, 8));
+                Ok(())
+            })
+            .with_context(|| {
+                format!(
+                    "{kind:?} fixture selection after edit: {:?}",
+                    editor.selection()
+                )
+            })?;
         assert_eq!(read_fixture(), format!("[{text}]"));
         assert_ne!(editor.message(EM_UNDO, 0, 0)?, 0);
         assert_eq!(read_fixture(), "[replace]");
