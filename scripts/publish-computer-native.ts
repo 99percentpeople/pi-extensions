@@ -21,6 +21,7 @@ for (const { target, file } of tarballs) {
   if (!entry) throw new Error(`Missing release helper: ${target}`);
   unpack(await readFile(file), target, entry);
 }
+const pending = [];
 for (const { target, file } of tarballs) {
   const id = `${nativePackage}@${nativeVersion(version, target)}`;
   if (!publish) { console.log(`Verified ${id}`); continue; }
@@ -34,10 +35,24 @@ for (const { target, file } of tarballs) {
     return true;
   };
   if (await available()) continue;
+  pending.push({ target, file, id, available });
+}
+// Verify every existing pin before publishing anything new. Submit missing
+// platforms once, then let npm process them concurrently. Never retry a PUT.
+for (const { target, file } of pending) {
   execFileSync("npm", ["publish", "--ignore-scripts", "--access", "public", "--tag", target, file], { stdio: "inherit" });
-  for (let attempt = 1; ; attempt++) {
-    await delay(5000);
-    if (await available()) break;
-    if (attempt === 24) throw new Error(`${id} is not yet available on npm`);
+}
+// npm can acknowledge publication several minutes before the tarball is
+// readable. Only a 404 is pending; any mismatch still blocks the main package.
+const deadline = Date.now() + 20 * 60_000;
+while (pending.length) {
+  await delay(15_000);
+  for (const item of [...pending]) {
+    if (!await item.available()) continue;
+    console.log(`Verified ${item.id} on npm`);
+    pending.splice(pending.indexOf(item), 1);
+  }
+  if (pending.length && Date.now() >= deadline) {
+    throw new Error(`Not yet available on npm: ${pending.map(item => item.id).join(", ")}`);
   }
 }

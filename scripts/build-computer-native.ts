@@ -21,7 +21,10 @@ if (windows) {
   // -static to LLVM-MinGW alone still leaves -lunwind in the dynamic group.
   const encoded = env.CARGO_ENCODED_RUSTFLAGS !== undefined;
   const key = encoded ? "CARGO_ENCODED_RUSTFLAGS" : "RUSTFLAGS";
-  env[key] = [env[key], "-Ctarget-feature=+crt-static"].filter(Boolean).join(encoded ? "\x1f" : " ");
+  // MinGW otherwise embeds the link time in the PE header, changing the
+  // binary and npm integrity on every retry of the same release tag.
+  const timestamp = target.endsWith("-msvc") ? "-Clink-arg=/Brepro" : "-Clink-arg=-Wl,--no-insert-timestamp";
+  env[key] = [env[key], "-Ctarget-feature=+crt-static", timestamp].filter(Boolean).join(encoded ? "\x1f" : " ");
 }
 execFileSync("cargo", ["build", "--locked", "--release", "--target", target, "--target-dir", "target"], { cwd, env, stdio: "inherit" });
 const binary = join(cwd, "target", target, "release", name);
@@ -31,7 +34,12 @@ if (darwin) {
   execFileSync("codesign", ["--verify", "--strict", binary]);
 }
 const bytes = await readFile(binary);
-if (windows) checkWindowsRuntime(bytes, target);
+if (windows) {
+  checkWindowsRuntime(bytes, target);
+  if (!target.endsWith("-msvc") && bytes.readUInt32LE(bytes.readUInt32LE(0x3c) + 8) !== 0) {
+    throw new Error(`Unexpected PE timestamp in ${target}; refusing a non-repeatable release build`);
+  }
+}
 const dir = join(cwd, "bin", (windows ? "win32-" : darwin ? "darwin-" : "linux-") + arch);
 await mkdir(dir, { recursive: true });
 const output = join(dir, name);
