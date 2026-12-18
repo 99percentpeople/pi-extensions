@@ -7,7 +7,10 @@ use windows::Win32::{
     System::{Com::*, Ole::*},
     UI::Accessibility::*,
 };
-use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::{Input::Ime::ImmGetDefaultIMEWnd, WindowsAndMessaging::*},
+};
 
 struct Apartment;
 impl Drop for Apartment {
@@ -143,6 +146,43 @@ impl Focus {
         let mut result = json!(self);
         result["nativeInsert"] = super::editor::available(self).into();
         result
+    }
+    // Explicit focus observation only. The IME belongs to the foreground
+    // thread, not this helper. Query mode flags only; never request composition
+    // text, change input methods, or delay a guarded dispatch for a probe.
+    pub(super) fn ime_mode(&self) -> &'static str {
+        if self.protected() || handles().ok() != Some(self.handles) {
+            return "unknown";
+        }
+        let ime = unsafe { ImmGetDefaultIMEWnd(self.handles.1) };
+        if ime.is_null() || super::process(ime) != Some(self.window.pid) {
+            return "unknown";
+        }
+        const IMC_GETOPENSTATUS: usize = 5;
+        const IMC_GETCONVERSIONMODE: usize = 1;
+        let query = |command| {
+            let mut result = 0;
+            let ok = unsafe {
+                SendMessageTimeoutW(
+                    ime,
+                    WM_IME_CONTROL,
+                    command,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    40,
+                    &mut result,
+                )
+            };
+            (ok != 0).then_some(result)
+        };
+        let mode = crate::windows_keys::ime_mode(query(IMC_GETOPENSTATUS), || {
+            query(IMC_GETCONVERSIONMODE)
+        });
+        if handles().ok() == Some(self.handles) {
+            mode
+        } else {
+            "unknown"
+        }
     }
     fn matches(&self, guard: &Window, transition: Transition) -> bool {
         transition.accepts_frame(guard, &self.window, true)

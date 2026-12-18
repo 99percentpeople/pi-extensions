@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { origin, previewPath, type Desktop } from "./coordinates.ts";
 import { cleanError, type Target } from "./transport.ts";
 
+export const desktopLost = "Windows desktop unavailable: session locked, disconnected or switched";
+
 interface Visual {
   target: Target;
   lease: string;
@@ -79,7 +81,7 @@ export class Takeover {
       if (lost || prefix.includes("PI-HUD-ESC")) {
         this.active = undefined;
         this.closing = current.done;
-        const reason = lost ? "Windows desktop unavailable: session locked, disconnected or switched" : "Esc";
+        const reason = lost ? desktopLost : "Esc";
         if (!initialized) ready.reject(new Error(reason));
         this.onExit?.(reason);
         return;

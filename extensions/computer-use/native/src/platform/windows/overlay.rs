@@ -1,5 +1,6 @@
 //! The indicator owns the lease, message loop and the emergency release path.
 //! Nothing in the worker waits for the animation or the indicator's stdout.
+mod escape;
 mod layers;
 use super::{
     cursor, events, input, layout,
@@ -19,10 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE},
-    Magnification::*,
-};
+use windows_sys::Win32::UI::Magnification::*;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,7 +91,7 @@ pub fn overlay(_: &AtomicBool) -> Result<()> {
             );
             let state = Lease::create(&req.lease)?;
             let result = run(&session, &state, &monitors, preview, &path);
-            state.alive.store(0, SeqCst);
+            state.revoke();
             // Let a cooperative worker finish releasing first. TerminateProcess
             // and an SSH disconnect can prevent its own cleanup from running.
             if state.release.load(SeqCst) != 0 || state.modifiers.load(SeqCst) != 0 {
@@ -117,6 +115,7 @@ fn run(
 ) -> Result<()> {
     let monitors = layout(areas)?;
     let mut layers = layers::Layers::new(&monitors)?;
+    let escape = escape::Monitor::new(state.escape_tag, preview);
     let hz = frequency()?;
     let initial = cursor()?;
     let mut follower = Follower::new(initial, timestamp() as f64 / hz);
@@ -139,14 +138,14 @@ fn run(
         }
         events::pump()?;
         let stop = if session.check().is_err() {
-            Some("PI-HUD-DESKTOP-LOST")
-        } else if unsafe { GetAsyncKeyState(VK_ESCAPE.into()) } < 0 {
-            Some("PI-HUD-ESC")
+            Some((Lease::DESKTOP_LOST, "PI-HUD-DESKTOP-LOST"))
+        } else if escape.stopped() {
+            Some((Lease::ESC, "PI-HUD-ESC"))
         } else {
             None
         };
-        if let Some(reason) = stop {
-            state.alive.store(0, SeqCst);
+        if let Some((code, reason)) = stop {
+            state.alive.store(code, SeqCst);
             writeln!(out, "{reason}")?;
             out.flush()?;
             break;
@@ -190,6 +189,6 @@ fn run(
         }
         thread::sleep(Duration::from_millis(8));
     }
-    state.alive.store(0, SeqCst);
+    state.revoke();
     Ok(())
 }

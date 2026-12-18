@@ -2944,6 +2944,7 @@ $dirty = [Windows.Forms.Timer]::new()
 $dirty.Interval = 20
 $dirty.Add_Tick({ $dirty.Stop(); $form.Text = '* ${title} second' })
 $second.Add_KeyDown({
+  if ($_.KeyCode -eq 'Escape') { $form.Text = '${title} escape received'; $_.SuppressKeyPress = $true }
   if ($_.KeyCode -eq 'F6') { $dirty.Start() }
   if ($_.KeyCode -eq 'F7') { $form.Text = '${title} another document' }
 })
@@ -2979,6 +2980,7 @@ $form.Add_Shown({ if ($box.Focus()) { $box.Select(1, 7); $form.Text = '${title} 
   const focus = await run({ action: "focus", window });
   assert.equal(focus.window.id, window);
   assert.equal(focus.element?.password, false);
+  assert.match(focus.imeMode, /^(native|alphanumeric|closed|unknown)$/);
   for (const [index, text] of samples.entries()) {
     const paced = index === samples.length - 1;
     const verifyText = text.length > 1024;
@@ -3010,6 +3012,12 @@ $form.Add_Shown({ if ($box.Focus()) { $box.Select(1, 7); $form.Text = '${title} 
   await assert.rejects(run({ action: "sequence", window, steps: [
     { action: "key", key: "F7" }, { action: "wait", ms: 150 }, { action: "key", key: "End" },
   ] }), /Step 3: Window changed/);
+  const lease = hud.lease;
+  await run({ action: "key", window, focusId: tabbed.focusId, key: "Escape" });
+  const escaped = await run({ action: "waitUntil", condition: "window", title: title + " escape received", timeoutMs: 2000 });
+  assert.ok(escaped.matched && escaped.window.id === window);
+  assert.ok(lease && hud.lease === lease);
+  await target.invoke({ action: "renew", lease }, t.signal);
 });
 
 for (const control of ["TextBox", "RichTextBox"]) test(`live isolated Windows: temporary paste replaces a ${control} selection and restores the clipboard`, {
@@ -3301,7 +3309,8 @@ test("manual sessions follow the shared cursor, end with the agent and respect E
   assert.equal(command.lease, next.lease);
   const queued = h.run(move);
   next.escape();
-  await assert.rejects(queued, /access or workspace changed/);
+  await assert.rejects(queued, /Computer stopped: Esc/);
+  assert.equal((await h.run({ action: "status" })).details.stopReason, "Esc");
   await h.end();
   await h.run({ action: "stop" });
   await assert.rejects(h.run({ action: "start" }), /stopped/);
@@ -3312,6 +3321,69 @@ test("manual sessions follow the shared cursor, end with the agent and respect E
   await h.command("stop");
   assert.deepEqual(actions().slice(-3), ["status", "overlay", "closed"]);
   await assert.rejects(h.run(move), /stopped/);
+});
+
+test("indicator stop reason survives worker teardown, and explicit restart clears it", async t => {
+  for (const [marker, reason] of [
+    ["PI-HUD-ESC", "Esc"],
+    ["PI-HUD-DESKTOP-LOST", "Windows desktop unavailable: session locked, disconnected or switched"],
+    ["", "Indicator disconnected"],
+  ]) {
+    const sent = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Buffer>();
+    let exited = Promise.withResolvers<Buffer>();
+    let emit!: (chunk: Buffer) => void;
+    const h = harness(() => ({
+      label: "fixture", remote: false, windowsEvents: true,
+      async invoke(request, _signal, stream) {
+        if (request.action === "overlay") {
+          emit = stream!;
+          emit(Buffer.from("PI-HUD-READY\n"));
+          return exited.promise;
+        }
+        if (request.action === "dismiss") exited.resolve(Buffer.alloc(0));
+        if (request.action === "windows") { sent.resolve(); return pending.promise; }
+        return Buffer.from(JSON.stringify(desktop));
+      },
+      async close() { pending.reject(new Error("Desktop helper stopped")); },
+    }));
+    t.after(h.shutdown);
+    const running = h.run({ action: "windows" });
+    await sent.promise;
+    if (marker) emit(Buffer.from(marker + "\n"));
+    exited.resolve(Buffer.alloc(0));
+    await assert.rejects(running, new RegExp(`Computer stopped: ${reason}`));
+    const status = await h.run({ action: "status" });
+    assert.equal(status.details.session, "stopped");
+    assert.equal(status.details.stopReason, reason);
+    assert.equal(JSON.parse(status.content[0].text).stopReason, reason);
+    await assert.rejects(h.run({ action: "start" }), /stopped/);
+    exited = Promise.withResolvers<Buffer>();
+    await h.command("start");
+    const resumed = (await h.run({ action: "status" })).details;
+    assert.equal(resumed.session, "active");
+    assert.equal(resumed.stopReason, undefined);
+    await h.command("stop");
+    assert.equal((await h.run({ action: "status" })).details.stopReason, "User command");
+  }
+});
+
+test("a Windows lease revoked before the HUD notification preserves step progress and stops access", async t => {
+  const done = Promise.withResolvers<Buffer>();
+  const h = harness(() => ({
+    label: "fixture", remote: false, windowsEvents: true,
+    async invoke(request, _signal, stream) {
+      if (request.action === "overlay") { stream!(Buffer.from("PI-HUD-READY\n")); return done.promise; }
+      if (request.action === "dismiss") done.resolve(Buffer.alloc(0));
+      if (request.action === "sequence") throw new Error("Step 2: Computer control stopped: Esc");
+      return Buffer.from(JSON.stringify(desktop));
+    },
+  }));
+  t.after(h.shutdown);
+  await assert.rejects(h.run({ action: "sequence", steps: [{ action: "wait", ms: 5 }, { action: "wait", ms: 5 }] }),
+    /Step 2: Computer control stopped: Esc.*Completed 1\/2 steps/);
+  assert.equal((await h.run({ action: "status" })).details.stopReason, "Esc");
+  await assert.rejects(h.run({ action: "windows" }), /stopped: Esc/);
 });
 
 test("reordered monitor data preserves the indicator until screen geometry actually changes", async t => {

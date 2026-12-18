@@ -149,6 +149,15 @@ between tool calls and while the model is thinking within that run.
 Press **Esc on the controlled desktop** or run `/computer stop`
 to revoke access and cancel pending actions. Use `/computer view` to keep
 observation access only. Stop an active session before previewing.
+`status.stopReason` distinguishes Esc, a user stop command, a lost Windows
+session and a disconnected indicator when known. Queued actions are cancelled;
+a pending action may already have had effects. Do not replay it.
+
+On Windows the active indicator uses a temporary, non-blocking keyboard hook
+for Esc. It passes every event through, keeps no keystroke history and ignores
+only injected Esc events tagged by this session. Physical Esc still stops
+control during a synthetic press. If the hook is unavailable, conservative
+key-state polling remains enabled and a synthetic Esc may also stop control.
 
 You and the AI share the system pointer. The small blue-violet arrow follows
 your mouse even when the AI is idle. It rotates around its tip, points along
@@ -861,8 +870,13 @@ field ID across a focus change.
 - On Windows, Blender can expose the viewport and its search popup as the
   same window-level control. In that case keyboard `type` refuses literal
   input rather than reporting unverified Unicode packets as a successful edit.
-  Confirm the search box visually, use individual `key` steps for short ASCII
-  terms and check before submitting. Shifted letter shortcuts use scan codes
+  Confirm the search box visually and inspect `imeMode` from `action: "focus"`.
+  This read-only Windows IME hint is `native` (native script or full-width),
+  `alphanumeric`, `closed`, or `unknown`. Legacy IME reports can be incomplete;
+  the tool never reads composition text or changes the input method. Space
+  may commit a conversion rather than insert a space. Prefer menus if unsure.
+  Verify short ASCII `key` sequences visually before submitting.
+  Shifted letter shortcuts use scan codes
   when the active keyboard layout maps the whole chord unambiguously. No
   alternate input method is tried after dispatch.
 - Standalone keyboard input prepares the target **before** the verification

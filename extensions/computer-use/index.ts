@@ -5,7 +5,7 @@ import { readSettingsNamespace, registerExtensionSettings, writeSettingsNamespac
 import { resolveWorkspaceFiles } from "@99percentpeople/pi-workspace-files";
 import { desktop, isInput, parameters, perform, type Args } from "./computer.ts";
 import { checkBrowserTarget, isBrowserRead } from "./browser.ts";
-import { Takeover } from "./overlay.ts";
+import { desktopLost, Takeover } from "./overlay.ts";
 import { sequenceCall, stepCount } from "./sequence-view.ts";
 import { authorize, featureDefaults, featureNames, features, withGrants, type Scope } from "./features.ts";
 import { ColdNativeCache } from "./artifacts.ts";
@@ -13,6 +13,7 @@ import { cleanError, resolveTarget as workspaceTarget, type Target } from "./tra
 
 const namespace = "computer-use";
 type Access = "auto" | "view" | "stopped";
+class ControlStopped extends Error {}
 
 function statusSummary(target: string, d: Awaited<ReturnType<typeof desktop>>, session: string, readOnly: boolean): string {
   const monitor = d.monitors.find(m => m.primary) ?? d.monitors[0];
@@ -61,10 +62,11 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
     return { readOnly: input?.readOnly === true, autoCheck: input?.autoCheck !== false, visuals: input?.visuals !== false, features: featureDefaults(input?.features) };
   });
   const indicator = new Takeover(reason => {
-    void reset("stopped");
+    void reset("stopped", reason);
     session?.ui.notify("Computer stopped: " + reason + "\n/computer start to resume", "info");
   });
   let access: Access = "auto";
+  let stopReason: string | undefined;
   let active: Target | undefined;
   let scope: Scope | undefined;
   let session: ExtensionContext | undefined;
@@ -75,27 +77,30 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
   function sessionInfo() {
     return {
       session: active ? "active" : access === "stopped" ? "stopped" : "idle",
+      ...(access === "stopped" && stopReason && { stopReason }),
       readOnly: settings.readOnly || access === "view",
       indicator: !!indicator.lease && !indicator.previewing,
       features: scope ?? settings.features,
     };
   }
 
-  function endSession() {
+  function endSession(reason?: string) {
     const target = active;
     active = undefined;
     scope = undefined;
     const closing = Promise.all([indicator.close(), target?.close?.()]).then(() => {});
-    generation.abort(new Error("Computer access or workspace changed"));
+    generation.abort(reason ? new ControlStopped(`Computer stopped: ${reason}. Check the desktop before continuing; do not replay input.`)
+      : new Error("Computer access or workspace changed"));
     generation = new AbortController();
     return closing;
   }
 
   // Changing workspaces must not lift a user stop or a view-only restriction.
-  function reset(next: Access = access) {
+  function reset(next: Access = access, reason?: string) {
     access = next;
+    stopReason = next === "stopped" ? reason ?? stopReason : undefined;
     recent = [];
-    return endSession();
+    return endSession(reason);
   }
 
   function enqueue<T>(work: (signal: AbortSignal) => Promise<T>, cancel?: AbortSignal) {
@@ -108,10 +113,22 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
       try {
         return await work(scope.signal);
       } catch (error) {
-        // The worker can detect a switch before the indicator, or run without one.
-        if (generation === scope && active?.windowsEvents && /Windows desktop unavailable:/.test(cleanError(error))) {
-          await reset("stopped");
-          session?.ui.notify("Computer stopped\nReturn to the unlocked desktop, then /computer start", "warning");
+        // Closing the duplex worker can reject an in-flight request before
+        // cancellation reaches the transport. Preserve the original HUD reason.
+        if (scope.signal.reason instanceof ControlStopped) {
+          const progress = cleanError(error);
+          if (/^Step \d+:|^Action completed/.test(progress)) throw new Error(`${scope.signal.reason.message} ${progress}`);
+          throw scope.signal.reason;
+        }
+        // The worker can see lease revocation or a desktop switch before the HUD stream.
+        if (generation === scope && active?.windowsEvents) {
+          const message = cleanError(error);
+          const reason = message.includes("Computer control stopped: Esc") ? "Esc"
+            : message.includes("Windows desktop unavailable:") ? desktopLost : undefined;
+          if (reason) {
+            await reset("stopped", reason);
+            session?.ui.notify(`Computer stopped: ${reason}\n/computer start to resume`, "warning");
+          }
         }
         throw error;
       } finally {
@@ -124,7 +141,7 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
 
   async function openSession(cwd: string, args: Args, signal: AbortSignal, grants?: Scope): Promise<Target> {
     const { action } = args;
-    if (access === "stopped") throw new Error("Computer stopped. Use /computer start to resume.");
+    if (access === "stopped") throw new Error(`Computer stopped${stopReason ? `: ${stopReason}` : ""}. Use /computer start to resume.`);
     checkBrowserTarget(args);
     if (isInput(args) || action === "clipboard") {
       if (settings.readOnly) throw new Error("Computer control is disabled in /99settings");
@@ -211,7 +228,8 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
         (!target.windowsEvents || d.uia) && !d.notes.length;
       if (!signal.aborted && (!remoteOnly || !healthy)) {
         const { session, readOnly } = sessionInfo();
-        ctx.ui.notify(statusSummary(target.label, d, session, readOnly), healthy ? "info" : "warning");
+        const reason = stopReason ? `\nStopped: ${stopReason}` : "";
+        ctx.ui.notify(statusSummary(target.label, d, session, readOnly) + reason, healthy ? "info" : "warning");
       }
     } catch (error) {
       if (remoteOnly && error instanceof ColdNativeCache) return;
@@ -258,7 +276,7 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
         });
       }
       if (mode === "stop") {
-        await reset("stopped");
+        await reset("stopped", "User command");
         ctx.ui.notify("Computer stopped. Use /computer start to resume.", "info");
         return;
       }
@@ -311,7 +329,7 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
       "Use computer inspect or find then control with a fresh element and listed operation. Use window with an observed ID. A close request may prompt; verify the outcome.",
       'For debugging-enabled Chromium use action:"browser" for every page operation: tabs, then find with tab and control (name, automationId or role). Use role text for short text matches. If scanIncomplete, absence is not proven; if resultsLimited, narrow the query. For dom: elements use browser, never control: pass the foreground window ID, tab, element and listed operation click/focus/type. Focus the field before type. Stay within the user\'s authorization for external or irreversible actions.',
       "Computer features are fixed for the session. Never bypass a disabled feature. Use clipboard only if requested. Status reports formats, copy replaces contents, paste uses existing contents. Do not paste after an unconfirmed copy. Use type method paste (also in a sequence) only for approved text in a verified field.",
-      "In Excel, use F2 on a confirmed cell before multi-character input and verify the selection (F2 edits existing text). In Blender, visually confirm the search box before using individual key steps for short ASCII terms; check the result before submitting.",
+      "In Excel, use F2 on a confirmed cell before multi-character input and verify the selection (F2 edits existing text). In Blender, visually confirm search and check focus.imeMode before ASCII key steps. A native IME can convert letters on Space. Prefer menus if uncertain; never switch input methods or submit unverified text.",
       "For AutoCAD commands target the frame window, one single-line type per command and a separate Enter. Omit focusId only to allow a verified canvas-to-command editor handoff. Never replay an interrupted command.",
     ],
     async execute(id, args, cancel, _update, ctx) {

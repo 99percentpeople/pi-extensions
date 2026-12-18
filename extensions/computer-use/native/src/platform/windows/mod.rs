@@ -257,7 +257,9 @@ impl Desktop {
                 result["minimized"] = json!(minimized);
             }
             Action::Focus => {
-                result["focused"] = focus::read()?.snapshot();
+                let focused = focus::read()?;
+                result["focused"] = focused.snapshot();
+                result["focused"]["imeMode"] = focused.ime_mode().into();
             }
             _ => (),
         }

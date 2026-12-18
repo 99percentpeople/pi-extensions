@@ -145,7 +145,7 @@ impl Desktop {
     fn type_keys(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
         ensure!(
             !command::blender_surface(target),
-            "Blender exposes only the window, not a verified text field. No text sent. Check the search box visually and use individual key steps for short ASCII terms."
+            "Blender exposes only the window, not a verified text field. No text sent. Check the search box visually and inspect focus.imeMode. Prefer menus if an IME may convert letters. Verify any ASCII key steps before submitting."
         );
         let packets = guarded_typing(text, delay, || command::excel_cell(target))?;
         let mut checked = Instant::now();
@@ -403,7 +403,12 @@ impl Input<'_> {
                             && command::excel_editor(&target);
                         let scans = blender_scans(&target, keys);
                         self.desktop.check_keyboard(&target)?;
-                        Keys::Chord(keys).send_with_scans(scans.as_deref(), dispatch)?;
+                        let tag = self
+                            .desktop
+                            .lease
+                            .as_ref()
+                            .map_or(0, |lease| lease.escape_tag);
+                        Keys::Chord(keys).send_with_options(scans.as_deref(), tag, dispatch)?;
                         self.excel_commit = commit;
                         Ok(())
                     }

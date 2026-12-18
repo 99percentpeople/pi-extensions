@@ -3,7 +3,62 @@
 use anyhow::{Result, bail, ensure};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+// An IME's reported mode is a hint, never proof of ASCII output.
+pub fn ime_mode(open: Option<usize>, conversion: impl FnOnce() -> Option<usize>) -> &'static str {
+    const NATIVE_OR_FULL_WIDTH: usize = 0x01 | 0x08;
+    match open {
+        Some(0) => "closed",
+        Some(1) => match conversion() {
+            Some(flags) if flags <= 0xffff && flags & NATIVE_OR_FULL_WIDTH != 0 => "native",
+            Some(flags) if flags <= 0xffff => "alphanumeric",
+            _ => "unknown",
+        },
+        _ => "unknown",
+    }
+}
+
+// dwExtraInfo is visible to other applications. Never put the lease in it.
+pub fn escape_tag(lease: &str) -> usize {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(lease.as_bytes());
+    usize::from_le_bytes(hash[..size_of::<usize>()].try_into().unwrap()) | 1
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct EscapeState {
+    stopped: bool,
+    poll_after: Option<std::time::Instant>,
+}
+
+impl EscapeState {
+    // Latch even a very short physical press, including during a synthetic
+    // pair. A missing key-up must never indefinitely mask the polling backup.
+    pub fn observe(
+        &mut self,
+        tag: usize,
+        extra: usize,
+        injected: bool,
+        up: bool,
+        now: std::time::Instant,
+    ) {
+        if injected && tag != 0 && extra == tag {
+            // The hook runs *before* the async state changes. Even on key-up
+            // the next poll can briefly see our own key still down.
+            self.poll_after = Some(now + std::time::Duration::from_millis(if up { 8 } else { 50 }));
+        } else if !up {
+            self.stopped = true;
+        }
+    }
+    pub fn stop(self, down: bool, now: std::time::Instant) -> bool {
+        self.stopped || (down && self.poll_after.is_none_or(|until| now >= until))
+    }
+}
+
 pub fn key(vk: u16, scan: u16, up: bool) -> INPUT {
+    tagged_key(vk, scan, up, 0)
+}
+
+fn tagged_key(vk: u16, scan: u16, up: bool, tag: usize) -> INPUT {
     let flags = match vk {
         0 => KEYEVENTF_UNICODE,
         33..=40 | 46 | VK_LWIN => KEYEVENTF_EXTENDEDKEY,
@@ -16,6 +71,7 @@ pub fn key(vk: u16, scan: u16, up: bool) -> INPUT {
                 wVk: vk,
                 wScan: scan,
                 dwFlags: flags,
+                dwExtraInfo: if vk == VK_ESCAPE { tag } else { 0 },
                 ..Default::default()
             },
         },
@@ -64,12 +120,13 @@ fn scan_event(scan: u16, up: bool) -> INPUT {
 
 impl Keys<'_> {
     pub fn send(self, dispatch: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
-        self.send_with_scans(None, dispatch)
+        self.send_with_options(None, 0, dispatch)
     }
 
-    pub fn send_with_scans(
+    pub fn send_with_options(
         self,
         scans: Option<&[u16]>,
+        escape_tag: usize,
         mut dispatch: impl FnMut(&[INPUT]) -> usize,
     ) -> Result<()> {
         let mut events = Vec::new();
@@ -85,8 +142,12 @@ impl Keys<'_> {
                     events.extend(codes.iter().map(|&s| scan_event(s, false)));
                     events.extend(codes.iter().rev().map(|&s| scan_event(s, true)));
                 } else {
-                    events.extend(keys.iter().map(|&k| key(k, 0, false)));
-                    events.extend(keys.iter().rev().map(|&k| key(k, 0, true)));
+                    events.extend(keys.iter().map(|&k| tagged_key(k, 0, false, escape_tag)));
+                    events.extend(
+                        keys.iter()
+                            .rev()
+                            .map(|&k| tagged_key(k, 0, true, escape_tag)),
+                    );
                 }
             }
         }
@@ -217,6 +278,57 @@ mod tests {
     fn record(event: &INPUT) -> KEYBDINPUT {
         assert_eq!(event.r#type, INPUT_KEYBOARD);
         unsafe { event.Anonymous.ki }
+    }
+
+    #[test]
+    fn ime_hint_never_guesses_a_failed_query_or_queries_a_closed_ime() {
+        assert_eq!(ime_mode(None, || unreachable!()), "unknown");
+        assert_eq!(ime_mode(Some(0), || unreachable!()), "closed");
+        assert_eq!(ime_mode(Some(1), || None), "unknown");
+        assert_eq!(ime_mode(Some(1), || Some(usize::MAX)), "unknown");
+        assert_eq!(ime_mode(Some(1), || Some(0)), "alphanumeric");
+        assert_eq!(ime_mode(Some(1), || Some(0x401)), "native");
+        assert_eq!(ime_mode(Some(1), || Some(8)), "native");
+    }
+
+    #[test]
+    fn escape_tag_is_scoped_to_the_lease_and_only_escape_packets() {
+        let tag = escape_tag("first");
+        assert_ne!(tag, 0);
+        assert_ne!(tag, escape_tag("second"));
+        let mut batches = vec![];
+        let result = Keys::Chord(&[VK_SHIFT, VK_ESCAPE]).send_with_options(None, tag, |events| {
+            batches.push(
+                events
+                    .iter()
+                    .map(|e| record(e).dwExtraInfo)
+                    .collect::<Vec<_>>(),
+            );
+            2 // Interrupt the chord after both key-downs, then release both.
+        });
+        assert!(result.is_err());
+        assert_eq!(batches, [vec![0, tag, tag, 0], vec![tag, 0]]);
+    }
+
+    #[test]
+    fn only_own_injected_escape_is_exempt_and_polling_recovers_after_a_lost_release() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut state = EscapeState::default();
+        assert!(state.stop(true, now));
+        state.observe(42, 42, true, false, now);
+        assert!(!state.stop(true, now));
+        assert!(state.stop(true, now + Duration::from_millis(51)));
+        for (extra, injected) in [(42, false), (0, false), (0, true), (43, true)] {
+            let mut interrupted = state;
+            interrupted.observe(42, extra, injected, false, now);
+            interrupted.observe(42, 42, true, true, now);
+            assert!(interrupted.stop(false, now));
+        }
+        state.observe(42, 42, true, true, now);
+        assert!(!state.stop(true, now)); // Async key state can lag the up event.
+        assert!(!state.stop(false, now + Duration::from_millis(10)));
+        assert!(state.stop(true, now + Duration::from_millis(10)));
     }
 
     fn check(text: &str, delay: u16) {
@@ -409,7 +521,7 @@ mod tests {
             .unwrap();
             assert_eq!(codes, expected);
             let mut calls = 0;
-            let result = Keys::Chord(keys).send_with_scans(Some(&codes), |events| {
+            let result = Keys::Chord(keys).send_with_options(Some(&codes), 0, |events| {
                 calls += 1;
                 if calls == 1 {
                     assert_eq!(events.len(), keys.len() * 2);

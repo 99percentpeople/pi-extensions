@@ -6,6 +6,7 @@ export interface DesktopWindow extends Rect { id: string; title: string; pid?: n
 export interface Focus {
   focusId: string;
   nativeInsert?: boolean;
+  imeMode?: "native" | "alphanumeric" | "closed" | "unknown";
   window: DesktopWindow;
   element?: { role?: string; name?: string; password?: boolean; enabled?: boolean; bounds?: Rect };
 }

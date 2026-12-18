@@ -29,6 +29,7 @@ pub struct Lease {
     mapping: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     owner: HANDLE,
+    pub escape_tag: usize,
 }
 
 impl Deref for Lease {
@@ -102,6 +103,7 @@ impl Lease {
                 mapping: handle,
                 view,
                 owner: null_mut(),
+                escape_tag: crate::windows_keys::escape_tag(id),
             }
         };
         if create {
@@ -112,9 +114,24 @@ impl Lease {
         }
         Ok(lease)
     }
+    // Preserve the first stop reason for workers already holding the mapping.
+    // A worker can observe revocation before Pi sees the HUD's stdout.
+    pub fn revoke(&self) {
+        let _ = self.alive.compare_exchange(1, 0, SeqCst, SeqCst);
+    }
+    pub const ESC: u32 = 2;
+    pub const DESKTOP_LOST: u32 = 3;
     pub fn check(&self) -> Result<()> {
+        let status = self.alive.load(SeqCst);
+        match status {
+            Self::ESC => anyhow::bail!("Computer control stopped: Esc"),
+            Self::DESKTOP_LOST => anyhow::bail!(
+                "Windows desktop unavailable: session locked, disconnected or switched"
+            ),
+            _ => (),
+        }
         ensure!(
-            self.alive.load(SeqCst) == 1
+            status == 1
                 && !self.owner.is_null()
                 && unsafe { WaitForSingleObject(self.owner, 0) } == WAIT_TIMEOUT,
             "Computer control stopped"
@@ -152,7 +169,27 @@ mod tests {
         let client = Lease::open(&id).unwrap();
         client.pulse.store(1, SeqCst);
         assert_eq!(state.pulse.swap(0, SeqCst), 1);
-        state.alive.store(0, SeqCst);
+        assert_eq!(state.escape_tag, client.escape_tag);
+        state.alive.store(Lease::ESC, SeqCst);
+        state.revoke();
+        assert!(
+            client
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("stopped: Esc")
+        );
+        state.alive.store(Lease::DESKTOP_LOST, SeqCst);
+        state.revoke();
+        assert!(
+            client
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("Windows desktop unavailable")
+        );
+        state.alive.store(1, SeqCst);
+        state.revoke();
         assert!(client.check().is_err());
         drop(client);
         drop(state);
