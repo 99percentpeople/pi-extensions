@@ -34,7 +34,6 @@ pub enum Toggle {
     Indeterminate,
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Selector {
@@ -45,8 +44,8 @@ pub struct Selector {
     selected: Option<bool>,
     toggle: Option<Toggle>,
 }
-#[cfg(any(windows, test))]
 impl Selector {
+    #[cfg(any(windows, test))]
     pub fn validate(&self, state: bool) -> Result<()> {
         ensure!(
             (self.name.is_some() || self.automation_id.is_some())
@@ -221,6 +220,12 @@ pub trait Provider {
 pub struct Tree<N> {
     elements: Vec<Item>,
     truncated: bool,
+    #[serde(rename = "scanIncomplete")]
+    scan_incomplete: bool,
+    #[serde(rename = "resultsLimited")]
+    results_limited: bool,
+    #[serde(skip)]
+    find: bool,
     #[serde(skip)]
     visited: usize,
     #[serde(skip)]
@@ -233,14 +238,35 @@ impl<N: Clone> Tree<N> {
         filter: Option<&Selector>,
         wanted: Option<&str>,
     ) -> Result<Self> {
+        Self::scan(provider, root, filter, wanted, false)
+    }
+    pub fn inspect(
+        provider: &impl Provider<Node = N>,
+        root: &N,
+        filter: Option<&Selector>,
+    ) -> Result<Self> {
+        Self::scan(provider, root, filter, None, filter.is_some())
+    }
+    fn scan(
+        provider: &impl Provider<Node = N>,
+        root: &N,
+        filter: Option<&Selector>,
+        wanted: Option<&str>,
+        find: bool,
+    ) -> Result<Self> {
         let mut tree = Self {
             elements: vec![],
             truncated: false,
+            scan_incomplete: false,
+            results_limited: false,
+            find,
             visited: 0,
             target: None,
         };
         tree.visit(provider, root, 0, filter, wanted)?;
-        if tree.truncated {
+        tree.scan_incomplete = tree.truncated;
+        tree.truncated |= tree.results_limited;
+        if tree.scan_incomplete {
             // Incomplete traversal cannot establish uniqueness. Keep the
             // inspection useful, but never advertise an unusable operation.
             for item in &mut tree.elements {
@@ -271,7 +297,11 @@ impl<N: Clone> Tree<N> {
             Ok(false) => (),
         }
         if let Some(item) = provider.item(node, depth, filter)?
-            && (filter.is_none() || item.bounds.is_some())
+            && (filter.is_none() || self.find || item.bounds.is_some())
+            && (!self.find
+                || filter.is_some_and(|s| {
+                    s.matches(&item.role, &item.automation_id, &item.name) && s.state(&item)
+                }))
         {
             if wanted.is_some() && item.element.as_deref() == wanted {
                 ensure!(
@@ -280,11 +310,25 @@ impl<N: Clone> Tree<N> {
                 );
                 self.target = Some(node.clone());
             }
-            self.elements.push(item.for_display());
+            if self.find && self.elements.len() >= 20 {
+                self.results_limited = true;
+                if item.focused {
+                    self.elements[19] = item.for_display();
+                }
+            } else if wanted.is_none() {
+                self.elements.push(item.for_display());
+            }
         }
         let mut child = provider.first_child(node)?;
         while let Some(current) = child {
-            if depth >= 15 || self.visited >= 200 {
+            // Resolve a returned reference with at least the same scan budget.
+            // Inspection and event waits keep their original bounds.
+            let (max_depth, max_nodes) = if self.find || wanted.is_some() {
+                (24, 1024)
+            } else {
+                (15, 200)
+            };
+            if depth >= max_depth || self.visited >= max_nodes {
                 self.truncated = true;
                 break;
             }
@@ -292,6 +336,23 @@ impl<N: Clone> Tree<N> {
             child = provider.next_sibling(&current)?;
         }
         Ok(())
+    }
+    #[cfg(windows)]
+    pub fn needs_focus(&self) -> bool {
+        self.find && self.scan_incomplete && !self.elements.iter().any(|item| item.focused)
+    }
+    #[cfg(windows)]
+    pub fn add_focus(&mut self, mut item: Item, filter: &Selector) {
+        if !self.needs_focus() || !item.focused || !filter.state(&item) {
+            return;
+        }
+        // A focused match can help locate a cell but cannot prove uniqueness.
+        item.element = None;
+        if self.elements.len() == 20 {
+            self.elements.pop();
+            self.results_limited = true;
+        }
+        self.elements.insert(0, item.for_display());
     }
     pub fn target(self) -> Result<N> {
         ensure!(

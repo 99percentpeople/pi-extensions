@@ -231,10 +231,43 @@ fn read_item(
     }
 }
 
-pub(super) fn inspect(d: &Desktop, guard: &Window) -> Result<Value> {
+// Excel's focused cell can follow a large ribbon. Check the complete
+// control-view ancestry before reading any metadata from a focused fallback.
+fn focused_match(root: &Root, view: &View<'_>, filter: &Selector) -> Result<Option<Item>> {
+    let element = unsafe { root.api.GetFocusedElement()? };
+    let mut current = element.clone();
+    for depth in 0..=32 {
+        view.live()?;
+        if view.password(&current)? {
+            return Ok(None);
+        }
+        if unsafe { root.api.CompareElements(&root.element, &current)? }.as_bool() {
+            if view.password(&element)? {
+                return Ok(None);
+            }
+            return view.item(&element, depth, Some(filter));
+        }
+        current = unsafe { view.walker.GetParentElement(&current)? };
+    }
+    Ok(None)
+}
+
+pub(super) fn inspect(d: &Desktop, guard: &Window, filter: Option<&Selector>) -> Result<Value> {
     check_window(Some(guard))?;
     let root = Root::open(&guard.id)?;
-    let tree = root.read(d, None, None)?;
+    let view = View {
+        desktop: d,
+        window: guard.id.clone(),
+        walker: unsafe { root.api.ControlViewWalker() }.context("Cannot read UIA control view")?,
+    };
+    let mut tree = Tree::inspect(&view, &root.element, filter)?;
+    if tree.needs_focus()
+        && let Some(filter) = filter
+        && let Ok(Some(item)) = focused_match(&root, &view, filter)
+    {
+        tree.add_focus(item, filter);
+    }
+    d.live()?;
     root.check()?;
     check_window(Some(guard))?;
     Ok(serde_json::to_value(tree)?)

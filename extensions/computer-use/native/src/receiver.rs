@@ -15,16 +15,63 @@ pub struct Hint {
     pub role: Option<String>,
 }
 
+// Only continuations may observe a changing edit marker. Excel can briefly
+// keep its cell editor focused even after Enter has been queued.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Initial,
+    Continue,
+    ExcelCommit,
+}
+
+#[cfg(any(windows, test))]
+impl Transition {
+    pub fn accepts_frame(
+        self,
+        expected: &crate::protocol::Window,
+        actual: &crate::protocol::Window,
+        foreground: bool,
+    ) -> bool {
+        if self == Self::ExcelCommit && !foreground {
+            return false;
+        }
+        expected == actual
+            || (foreground && self != Self::Initial && expected.edit_marker_changed(actual))
+    }
+
+    pub fn accepts_field(self, element: Option<&Value>, pid: u32) -> bool {
+        self != Self::ExcelCommit
+            || element.is_some_and(|e| {
+                e["pid"] == pid
+                    && e["role"] == "ControlType.DataItem"
+                    && e["enabled"] == true
+                    && e["password"] == false
+            })
+    }
+}
+
 // A click/key can return before the receiving thread has consumed it. Only
 // repeat reads; a missing sample breaks stability. Lease errors are fatal.
 pub fn settle<T>(
+    live: impl FnMut() -> Result<()>,
+    sample: impl FnMut() -> Option<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<Option<T>> {
+    settle_with_budget(false, live, sample, same)
+}
+
+pub fn settle_with_budget<T>(
+    extended: bool,
     mut live: impl FnMut() -> Result<()>,
     mut sample: impl FnMut() -> Option<T>,
     same: impl Fn(&T, &T) -> bool,
 ) -> Result<Option<T>> {
-    let until = Instant::now() + Duration::from_millis(300);
+    let (attempts, budget) = if extended { (24, 800) } else { (8, 300) };
+    let until = Instant::now() + Duration::from_millis(budget);
     let mut last = None;
-    for delay in [40, 30, 30, 30, 30, 30, 30, 30] {
+    for i in 0..attempts {
+        let delay = if i == 0 { 40 } else { 30 };
         live()?;
         std::thread::sleep(Duration::from_millis(delay));
         live()?;
@@ -72,6 +119,96 @@ pub fn after(
 mod tests {
     use super::*;
     use anyhow::bail;
+
+    #[test]
+    fn marker_changes_while_sampling_only_settle_on_the_original_foreground_frame() {
+        use crate::protocol::Window;
+        use Transition::*;
+        let base: Window = serde_json::from_value(serde_json::json!({
+            "id":"5", "pid":7, "title":"Scene", "x":1,"y":2,"width":800,"height":600
+        }))
+        .unwrap();
+        let mut dirty = base.clone();
+        dirty.title = "* Scene".into();
+        assert!(!Initial.accepts_frame(&base, &dirty, true));
+        assert!(!Continue.accepts_frame(&base, &dirty, false));
+        assert!(!ExcelCommit.accepts_frame(&base, &base, false));
+        let mut samples = [&base, &dirty, &dirty].into_iter();
+        let result = settle(
+            || Ok(()),
+            || {
+                samples
+                    .next()
+                    .filter(|w| Continue.accepts_frame(&base, w, true))
+            },
+            PartialEq::eq,
+        )
+        .unwrap();
+        assert!(result == Some(&dirty));
+        assert_eq!(samples.len(), 0);
+        let mut other = dirty.clone();
+        other.title = "* * Scene".into();
+        assert!(!Continue.accepts_frame(&base, &other, true));
+        other = dirty.clone();
+        other.id = "6".into();
+        assert!(!Continue.accepts_frame(&base, &other, true));
+        #[cfg(windows)]
+        {
+            other = dirty.clone();
+            other.pid += 1;
+            assert!(!Continue.accepts_frame(&base, &other, true));
+            other = dirty.clone();
+            other.owner = Some("12".into());
+            assert!(!Continue.accepts_frame(&base, &other, true));
+        }
+    }
+
+    #[test]
+    fn excel_commit_skips_stale_editor_and_requires_two_safe_grid_observations() {
+        let policy = Transition::ExcelCommit;
+        let cell = serde_json::json!({"role":"ControlType.DataItem", "pid":7, "password":false, "enabled":true});
+        let mut editor = cell.clone();
+        editor["role"] = "ControlType.Pane".into();
+        assert!(Transition::Continue.accepts_field(Some(&editor), 7));
+        assert!(!policy.accepts_field(Some(&cell), 8));
+        assert!(!policy.accepts_field(None, 7));
+        for (key, value) in [("password", true), ("enabled", false)] {
+            let mut unsafe_cell = cell.clone();
+            unsafe_cell[key] = value.into();
+            assert!(!policy.accepts_field(Some(&unsafe_cell), 7));
+        }
+        // A slow editor survives beyond the normal eight observations. A
+        // missing observation after the first grid sample breaks the pair.
+        let mut samples = std::iter::repeat_n(Some(&editor), 8).chain([
+            Some(&cell),
+            None,
+            Some(&cell),
+            Some(&cell),
+        ]);
+        let result = settle_with_budget(
+            true,
+            || Ok(()),
+            || {
+                samples
+                    .next()
+                    .unwrap()
+                    .filter(|e| policy.accepts_field(Some(e), 7))
+            },
+            PartialEq::eq,
+        )
+        .unwrap();
+        assert_eq!(result, Some(&cell));
+        assert!(samples.next().is_none());
+        assert!(
+            settle_with_budget::<u8>(
+                true,
+                || bail!("lost foreground"),
+                || panic!(),
+                PartialEq::eq
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn stale_and_interrupted_observations_never_become_the_next_pin() {

@@ -140,7 +140,9 @@ selection replacement and exact text hashes after short, ASCII, 81-character
 mixed, 12-line (two requests) and emoji samples. It requires `replaceSelection`
 for each default-speed sample, then `sendInput` for explicitly paced text.
 It also checks Tab/Shift+Tab focus changes, refusal of a stale pin and a
-window-scoped sequence that follows focus into a second edit control.
+window-scoped sequence that follows focus into a second edit control. The
+second control schedules a dirty marker during keyboard preparation, then
+changes the document title to verify that only the marker is tolerated.
 Run separately with the desired IME states; the test never changes the IME.
 Portable Rust tests inspect the actual Windows keyboard packets without sending
 anything. The default JS tests check the same input across the PI1 boundary.
@@ -174,7 +176,7 @@ and AT-SPI (at-spi2-core, with accessibility enabled for the test applications).
 The GTK fixture also needs Python 3 with PyGObject and GTK 3; these are test
 references, not dependencies of the desktop bridge. Use an
 isolated X server because the test moves, clicks, drags and types. It creates
-a temporary browser profile and page, then verifies the DOM after clicking
+a temporary browser profile and page, then checks bounded `browser find` results after clicking
 through the indicator. It also checks double-click events, multi-point drags,
 instant and smooth moves, mixed keyboard sequences, Unicode text, shortcut
 handling, keymap restoration, DOM focus, rejection after a focus switch,

@@ -1,4 +1,5 @@
 use super::{Window, describe};
+use crate::receiver::Transition;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -143,9 +144,10 @@ impl Focus {
         result["nativeInsert"] = super::editor::available(self).into();
         result
     }
-    fn matches(&self, guard: &Window) -> bool {
-        self.window == *guard
-            || (super::owned_panel(guard, &self.window)
+    fn matches(&self, guard: &Window, transition: Transition) -> bool {
+        transition.accepts_frame(guard, &self.window, true)
+            || (transition != Transition::ExcelCommit
+                && super::owned_panel(guard, &self.window)
                 && self.element.as_ref().is_some_and(|e| {
                     e["role"] == "ControlType.Edit"
                         && e["enabled"] == true
@@ -177,7 +179,12 @@ pub fn handles() -> Result<(HWND, HWND)> {
 }
 
 impl super::Desktop {
-    pub(super) fn keyboard_target(&self, guard: Option<&Window>, allowed: bool) -> Result<Focus> {
+    pub(super) fn keyboard_target(
+        &self,
+        guard: Option<&Window>,
+        allowed: bool,
+        transition: Transition,
+    ) -> Result<Focus> {
         let Some(w) = guard else {
             return read();
         };
@@ -188,20 +195,30 @@ impl super::Desktop {
         // Ctrl+L is still changing the UIA receiver. Pin the settled field for
         // this step only. Never follow another window or resend the shortcut.
         let hwnd = w.id.parse::<isize>()? as HWND;
-        crate::receiver::settle(
+        let committing = transition == Transition::ExcelCommit;
+        crate::receiver::settle_with_budget(
+            committing,
             || {
                 self.live()?;
-                super::check_window(Some(w))?;
+                // The edit marker can flip between *any* two observations.
+                // Always compare against the original guard, not a rolling title.
+                let current = describe(hwnd).context("Window changed. Observe again.")?;
+                let foreground = unsafe { GetForegroundWindow() } == hwnd;
+                ensure!(transition.accepts_frame(w, &current, foreground), "Window changed. Observe again.");
                 ensure!(
                     unsafe { super::IsWindowEnabled(hwnd) } != 0,
                     "Window disabled. Select the active dialog."
                 );
                 Ok(())
             },
-            || read_details(false).ok().filter(|f| f.matches(w)),
-            |a, b| a.focus_id == b.focus_id && a.handles == b.handles && a.element == b.element,
+            || read_details(false).ok().filter(|f| {
+                f.matches(w, transition) && transition.accepts_field(f.element.as_ref(), w.pid)
+            }),
+            |a, b| a.window == b.window && a.focus_id == b.focus_id && a.handles == b.handles && a.element == b.element,
         )?
-        .context(if allowed {
+        .context(if committing {
+            "Excel grid focus did not settle after Enter. Check the active cell or dialog before continuing."
+        } else if allowed {
             "Focus changed or did not settle in the requested window. Check focus or select the new dialog."
         } else {
             "Focus changed. Automatic activation is disabled for this step. Check focus or select the new dialog."
@@ -211,6 +228,10 @@ impl super::Desktop {
 
 pub(super) fn hint() -> Option<crate::receiver::Hint> {
     let f = read_details(false).ok()?;
+    // A window-only sample while UIA is initializing is not a field pin.
+    if available() && f.element.is_none() {
+        return None;
+    }
     let role = f
         .element
         .as_ref()

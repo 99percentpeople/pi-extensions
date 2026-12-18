@@ -4,12 +4,13 @@ import { chord, literal, pointerModifiers, typing } from "./keyboard.ts";
 
 type Step = NonNullable<Args["steps"]>[number];
 
-function timing({ durationMs, moveSteps, easing, mode }: Step | Args) {
+function timing({ durationMs, moveSteps, easing, trajectory, mode }: Step | Args) {
   if (durationMs !== undefined && (!Number.isInteger(durationMs) || durationMs < 1 || durationMs > 5000)) throw new Error("durationMs must be 1–5000");
   if (moveSteps !== undefined && (!Number.isInteger(moveSteps) || moveSteps < 1 || moveSteps > 240)) throw new Error("moveSteps must be 1–240");
   if (easing !== undefined && easing !== "linear" && easing !== "easeInOut") throw new Error("Unknown easing");
   const custom = durationMs !== undefined || moveSteps !== undefined || easing !== undefined;
-  if (custom && mode === "instant") throw new Error("Instant movement cannot use motion timing");
+  if (trajectory !== undefined && trajectory !== "straight" && trajectory !== "curve") throw new Error("Unknown trajectory");
+  if ((custom || trajectory) && mode === "instant") throw new Error("Instant movement cannot use motion timing or trajectory");
   return custom;
 }
 
@@ -28,19 +29,20 @@ export function pointerCommand(step: Step | Args, from: Point | undefined, to: P
   const { action, button, count, mode, delta } = step;
   if (action === "scroll" && !delta) throw new Error("Use a nonzero scroll delta");
   const custom = timing(step);
-  if (!to && (mode || custom)) throw new Error("Movement options require x and y");
+  if (!to && (mode || custom || step.trajectory)) throw new Error("Movement options require x and y");
   if (step.holdMs !== undefined && (!Number.isInteger(step.holdMs) || step.holdMs < 0 || step.holdMs > 5000)) throw new Error("holdMs must be 0–5000");
   const nativeAction = action === "doubleclick" ? "click" : action;
-  const fractions = to && mode !== "instant" && (custom || animated || mode === "smooth")
+  const fractions = to && mode !== "instant" && (custom || animated || step.trajectory || mode === "smooth")
     ? travel(from, to, nativeAction === "click" ? "quick" : "normal", step) : undefined;
   const durationMs = custom ? step.durationMs ?? Math.round(((fractions?.length ?? 0) + 1) * 1000 / 60) : undefined;
   return {
-    action: nativeAction, ...to, motion: fractions && schedule(fractions, durationMs), holdMs: step.holdMs, button: button ?? "left",
+    action: nativeAction, ...to, holdMs: step.holdMs, button: button ?? "left",
+    motion: fractions && { ...schedule(fractions, durationMs), ...(step.trajectory && { trajectory: step.trajectory }) },
     count: action === "doubleclick" ? 2 : count ?? 1, delta, modifiers: pointerModifiers(step.modifiers),
   };
 }
 
-const movement = ["mode", "durationMs", "moveSteps", "easing"];
+const movement = ["mode", "durationMs", "moveSteps", "easing", "trajectory"];
 const pointFields = ["x", "y", "window", "monitor", ...movement];
 const fields: Record<Step["action"], string[]> = {
   drag: [...pointFields, "button", "toX", "toY", "modifiers"],
@@ -93,7 +95,7 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
     source.push(index + 1, index + 1);
     return [
       { action: "mousedown", window: step.window, x, y, monitor, button, mode: "instant", modifiers: step.modifiers },
-      { action: "move", x: toX, y: toY, monitor, mode: mode ?? "smooth", durationMs, moveSteps, easing },
+      { action: "move", x: toX, y: toY, monitor, mode: mode ?? "smooth", durationMs, moveSteps, easing, trajectory: step.trajectory },
       { action: "mouseup" },
     ];
   });
@@ -142,7 +144,10 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       const point = positioned ? context.point() : undefined;
       const inherit = point && mode !== "instant";
       const command = pointerCommand({
-        ...step, mode: mode ?? (point && (timing(step) ? "smooth" : args.mode)),
+        ...step, mode: mode ?? (point && (timing(step) || step.trajectory ? "smooth" : args.mode)),
+        // Never bend a drawing or drag via a free-travel default. Each held
+        // segment must opt in independently, including the expanded drag.
+        trajectory: step.trajectory ?? (inherit && !held ? args.trajectory : undefined),
         durationMs: step.durationMs ?? (inherit ? args.durationMs : undefined),
         moveSteps: step.moveSteps ?? (inherit ? args.moveSteps : undefined),
         easing: step.easing ?? (inherit ? args.easing : undefined),

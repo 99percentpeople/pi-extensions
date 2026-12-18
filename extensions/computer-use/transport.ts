@@ -105,7 +105,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
     label: remote ? cleanError(remote.target) : "local",
     remote: !!remote,
     async invoke(request, signal, stream) {
-      const browser = request.action === "tabs" || request.action === "dom";
+      const browser = request.action === "tabs" || request.action === "browserFind";
       const waitMs = request.eventWait?.timeoutMs ?? 0;
       const control = request.action === "dismiss" || request.action === "renew";
       const overlay = request.action === "overlay" || control;

@@ -180,7 +180,7 @@ pub(in crate::platform) fn controls(d: &Desktop, req: &Request) -> Result<Value>
     };
     let view = View { d, window: w, pid };
     let Action::Uia { element, operation } = &req.action else {
-        let tree = Tree::read(&view, &root, None, None)?;
+        let tree = Tree::inspect(&view, &root, req.control.as_ref())?;
         super::super::check_window(Some(w), None)?;
         return Ok(serde_json::to_value(tree)?);
     };

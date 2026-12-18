@@ -24,7 +24,7 @@ fn class(hwnd: HWND) -> String {
     wide(&buf)
 }
 
-fn is_acad(pid: u32) -> bool {
+fn process_named(pid: u32, name: &str) -> bool {
     let mut path = [0; 1024];
     let mut len = path.len() as u32;
     unsafe {
@@ -38,8 +38,50 @@ fn is_acad(pid: u32) -> bool {
             && wide(&path)
                 .rsplit('\\')
                 .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("acad.exe"))
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
     }
+}
+
+// Blender's canvas and its custom search field expose the same window-level
+// UIA receiver. Never turn literal text into shortcuts on an unknown canvas.
+pub(super) fn blender_surface(target: &Focus) -> bool {
+    target.handles.0 == target.handles.1
+        && target.window.owner.is_none()
+        && target
+            .element
+            .as_ref()
+            .is_some_and(|e| e["role"] == "ControlType.Window" && e["pid"] == target.window.pid)
+        && process_named(target.window.pid, "blender.exe")
+}
+
+fn excel(target: &Focus) -> bool {
+    class(target.handles.0).eq_ignore_ascii_case("XLMAIN")
+        && process_named(target.window.pid, "excel.exe")
+}
+
+// F2 can expose an in-place Pane instead of an Edit. Only a plain Enter
+// from that editor may arm a one-step wait for the same workbook's grid.
+pub(super) fn excel_editor(target: &Focus) -> bool {
+    !target.protected()
+        && target.handles.0 != target.handles.1
+        && target.element.as_ref().is_some_and(|e| {
+            e["pid"] == target.window.pid
+                && matches!(
+                    e["role"].as_str(),
+                    Some("ControlType.Edit" | "ControlType.Pane")
+                )
+        })
+        && excel(target)
+}
+
+// Opening Excel's cell editor changes HWND after the first packet. Do
+// not silently switch receivers or press F2 (it edits rather than replaces).
+pub(super) fn excel_cell(target: &Focus) -> bool {
+    target
+        .element
+        .as_ref()
+        .is_some_and(|e| e["role"] == "ControlType.DataItem" && e["pid"] == target.window.pid)
+        && excel(target)
 }
 
 fn canvas_class(hwnd: HWND) -> bool {
@@ -66,7 +108,7 @@ pub(super) fn starts_on_canvas(target: &Focus, frame: &Window) -> bool {
         && class(target.handles.0).starts_with("AfxMDIFrame")
         && canvas_class(target.handles.1)
         && process(target.handles.1) == Some(frame.pid)
-        && is_acad(frame.pid)
+        && process_named(frame.pid, "acad.exe")
 }
 
 // No activation, key replay, or search for another window here. Reject a

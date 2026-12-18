@@ -22,8 +22,15 @@ use wire::Connection;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum Query {
-    Tabs { port: NonZeroU16 },
-    Dom { port: NonZeroU16, tab: String },
+    Tabs {
+        port: NonZeroU16,
+    },
+    #[serde(rename = "browserFind")]
+    Find {
+        port: NonZeroU16,
+        tab: String,
+        control: dom::Filter,
+    },
 }
 
 struct Browser<'a> {
@@ -60,6 +67,9 @@ fn internal(url: &str) -> bool {
     )
 }
 fn clean(text: &str) -> String {
+    clean_label(text).0
+}
+fn clean_label(text: &str) -> (String, bool) {
     let mut out = String::new();
     let mut space = false;
     let mut remaining = 160;
@@ -70,7 +80,7 @@ fn clean(text: &str) -> String {
         }
         let cost = ch.len_utf16() + usize::from(space);
         if cost > remaining {
-            break;
+            return (out, true);
         }
         remaining -= cost;
         if space {
@@ -79,20 +89,23 @@ fn clean(text: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    (out, false)
 }
 
 pub fn execute(query: Query, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     let (port, tab) = match query {
         Query::Tabs { port } => (port, None),
-        Query::Dom { port, tab } => (port, Some(tab)),
+        Query::Find { port, tab, control } => {
+            control.validate()?;
+            (port, Some((tab, control)))
+        }
     };
     let browser = Browser {
         address: SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())),
         deadline: Instant::now() + Duration::from_secs(8),
         cancelled,
     };
-    let result = browser.inspect(tab.as_deref());
+    let result = browser.inspect(tab);
     browser.check()?;
     // All diagnostics below are fixed local strings. Never forward a response
     // body, page value, supplied tab ID or CDP error message to the agent.
@@ -114,9 +127,9 @@ struct Reply<'a> {
 }
 
 impl Browser<'_> {
-    fn inspect(&self, tab: Option<&str>) -> Result<Value> {
+    fn inspect(&self, query: Option<(String, dom::Filter)>) -> Result<Value> {
         const UNKNOWN: &str = "Unknown tab ID. Run browser operation tabs again.";
-        ensure!(tab.is_none_or(valid_id), UNKNOWN);
+        ensure!(query.as_ref().is_none_or(|(tab, _)| valid_id(tab)), UNKNOWN);
         let body = self.list()?;
         let pages: Vec<Page> =
             serde_json::from_slice(&body).context("Invalid Chromium page list")?;
@@ -124,7 +137,7 @@ impl Browser<'_> {
             .into_iter()
             .filter(|p| p.kind == "page" && valid_id(&p.id) && !internal(&p.url))
             .take(100);
-        let Some(tab) = tab else {
+        let Some((tab, control)) = query else {
             return Ok(
                 json!({"tabs":pages.map(|p| json!({"id":p.id,"title":clean(&p.title)})).collect::<Vec<_>>()}),
             );
@@ -147,7 +160,7 @@ impl Browser<'_> {
             "params":{"nodeId":document.id,"selector":":focus"}}),
         )?;
         let _ = socket.close(None);
-        document.snapshot(&focused, tab, None).map(|(tree, _)| tree)
+        document.find(&focused, &tab, &control)
     }
 
     fn call(

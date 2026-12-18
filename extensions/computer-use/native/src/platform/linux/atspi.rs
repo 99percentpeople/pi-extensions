@@ -453,7 +453,7 @@ impl Desktop<'_> {
         let w = req.guard.as_ref().context("Select an X11 window")?;
         let (view, root) = View::open(self, w, Duration::from_secs(12))?;
         let Action::Uia { element, operation } = &req.action else {
-            let tree = Tree::read(&view, &root, None, None)?;
+            let tree = Tree::inspect(&view, &root, req.control.as_ref())?;
             self.check_window(Some(w))?;
             return Ok(serde_json::to_value(tree)?);
         };

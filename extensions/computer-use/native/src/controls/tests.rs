@@ -156,6 +156,9 @@ impl Provider for Fixture {
         if *n == 0 {
             item.bounds = None;
         }
+        if *n == 250 {
+            item.name = "Late cell".into();
+        }
         if *n == 2 {
             item.toggle = Some(Toggle::On);
         }
@@ -172,6 +175,34 @@ impl Provider for Fixture {
     fn next_sibling(&self, n: &usize) -> Result<Option<usize>> {
         Ok((!self.deep && *n < self.last).then_some(n + 1))
     }
+}
+
+#[test]
+fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans() {
+    let mut f = Fixture {
+        last: 300,
+        ..Fixture::default()
+    };
+    let query: Selector = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
+    let result = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert!(!result.truncated);
+    assert_eq!(result.elements.len(), 1);
+    let reference = result.elements[0].element.as_deref().unwrap();
+    assert_eq!(
+        Tree::read(&f, &0, None, Some(reference))
+            .unwrap()
+            .target()
+            .unwrap(),
+        250
+    );
+    let many: Selector = serde_json::from_value(json!({"toggle":"Off"})).unwrap();
+    let result = Tree::inspect(&f, &0, Some(&many)).unwrap();
+    assert!(result.results_limited && !result.scan_incomplete);
+    assert_eq!(result.elements.len(), 20);
+    f.last = 1200;
+    let result = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert!(result.scan_incomplete && !result.results_limited);
+    assert!(result.elements[0].element.is_none());
 }
 
 #[test]

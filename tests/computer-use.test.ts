@@ -39,6 +39,7 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
     <input id="entry" autofocus value="omitted-value">
     <textarea>omitted-initial</textarea><p contenteditable>omitted-editable</p>
     <button aria-label="Example action">Read only 中文 😀</button>
+    ${"<div><span></span></div>".repeat(300)}<button id="late"><span>Nested action</span></button>
     <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>`);
   const chrome = spawn(process.env.PI_TEST_CHROMIUM || "chromium", ["--headless=new", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-address=127.0.0.1",
@@ -76,7 +77,12 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
     if (!tab) await delay(100);
   }
   assert.ok(tab);
-  const reference = onceNative({ action: "dom", tab });
+  const control = { role: "text" };
+  const reference = onceNative({ action: "browserFind", tab, control });
+  const late = onceNative({ action: "browserFind", tab, control: { name: "Nested action" } });
+  assert.equal(late.elements[0].automationId, "late");
+  assert.equal(late.scanIncomplete, false);
+  assert.equal(reference.nodes, undefined);
   assert.doesNotMatch(JSON.stringify(reference), /omitted-|fixture\.html|attachShadow/);
   assert.match(JSON.stringify(reference), /Read only 中文 😀/);
   assert.match(JSON.stringify(reference), /Shadow text/);
@@ -97,10 +103,10 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
     try {
       const list = (await read({ action: "browser", operation: "tabs" })).data as { tabs: { id: string; title: string }[] };
       assert.deepEqual(list.tabs.find(p => p.id === tab), { id: tab, title: "Pi CDP fixture" });
-      await assert.rejects(read({ action: "browser", operation: "dom", tab: "../invalid" }), /Unknown tab ID/);
-      await assert.rejects(read({ action: "browser", operation: "dom", tab: "missing" }), /Unknown tab ID/);
+      await assert.rejects(read({ action: "browser", operation: "find", control, tab: "../invalid" }), /Unknown tab ID/);
+      await assert.rejects(read({ action: "browser", operation: "find", control, tab: "missing" }), /Unknown tab ID/);
       if (mode !== "local") await assert.rejects(read({ action: "status" }), /No DISPLAY/);
-      const result = await read({ action: "browser", operation: "dom", tab });
+      const result = await read({ action: "browser", operation: "find", tab, control });
       assert.deepEqual(result.data, reference);
       if (mode === "serve") assert.deepEqual(launches, ["serve"]);
       if (mode === "once") assert.deepEqual(launches, Array(5).fill("once"));
@@ -349,7 +355,7 @@ test("live isolated X11: Chromium input is bound to the foreground page and refu
   const find = async (id: string) => (await run({ action: "browser", operation: "find", tab, control: { automationId: id } })).elements[0]?.element;
   const editor = await until(() => find("entry"));
   assert.match(editor, /^dom:[a-f0-9]{24}$/);
-  const dom = async () => JSON.stringify(await run({ action: "browser", operation: "dom", tab }));
+  const dom = async () => JSON.stringify(await run({ action: "browser", operation: "find", tab, control: { role: "text" } }));
   assert.doesNotMatch(await dom(), /secret/);
   const action = { action: "browser", window, tab, element: editor } as const;
   await assert.rejects(run({ ...action, operation: "type", text: "no" }), /Focus the inspected field/);
@@ -434,15 +440,15 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   assert.ok(win);
   const { tabs } = (await invoke({ action: "browser", operation: "tabs" })).data as { tabs: { title: string; id: string }[] };
   const tab = tabs.find(p => p.title.includes("Pi desktop test"))!.id;
-  const dom = async () => JSON.stringify((await invoke({ action: "browser", operation: "dom", tab })).data);
+  const dom = async (control: Args["control"] = { role: "text" }) => JSON.stringify((await invoke({ action: "browser", operation: "find", tab, control })).data);
   // The native worker can read the DOM before Chromium consumes the last
   // XTEST event. Wait for the observed state, never repeat the input.
-  const expectDom = async (pattern: RegExp) => {
+  const expectDom = async (pattern: RegExp, control?: Args["control"]) => {
     const deadline = performance.now() + 2000;
-    let data = await dom();
+    let data = await dom(control);
     while (!pattern.test(data) && performance.now() < deadline) {
       await delay(30);
-      data = await dom();
+      data = await dom(control);
     }
     assert.match(data, pattern);
     return data;
@@ -480,7 +486,7 @@ test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
   assert.equal(tabbed.focusWindow, window);
   const appeared = await invoke({ action: "waitUntil", condition: "window", title: "pi desktop test" });
   assert.equal((appeared.data as any).window.id, window);
-  const nodes = JSON.parse(await expectDom(/\{(?=[^{}]*"focused":true)(?=[^{}]*"id":"entry")/)).nodes;
+  const nodes = JSON.parse(await expectDom(/"focused":true/, { automationId: "entry" })).elements;
   assert.equal(nodes.find((node: { focused?: boolean }) => node.focused)?.id, "entry");
   const input = (await invoke({ action: "focus" })).data as Focus;
   assert.equal(tabbed.focusId, input.focusId);
@@ -748,6 +754,9 @@ function mockRemote(requests: any[], errors: Record<string, string> = {}) {
             ? { sent: true, typeMethod: "paste" } : request.operation === "write" ? { written: true, text: request.text }
             : { sent: true, clipboardChanged: true, empty: false, hasText: true, hasImage: false, hasFiles: false, cleared: true, text: "not for output" };
           options.onStdout(Buffer.from(JSON.stringify(result)));
+        } else if (action === "browserFind") {
+          assert.ok(request.control);
+          options.onStdout(Buffer.from(JSON.stringify({ elements: [], truncated: false })));
         } else if (action === "window" || action === "browser") {
           options.onStdout(Buffer.from(JSON.stringify({ sent: true })));
         } else if (action === "type" || action === "key") {
@@ -798,7 +807,7 @@ test("tool start and stop share one indicator across observations and input, the
   await h.run({ action: "windows" });
   await h.run({ action: "inspect", window: "123" });
   await h.run({ action: "browser", operation: "tabs" });
-  await h.run({ action: "browser", operation: "dom", tab: "page" });
+  await h.run({ action: "browser", operation: "find", tab: "page", control: { role: "link" } });
   await h.run({ action: "screenshot", window: "123" });
   await h.run({ action: "click", x: 123, y: 45 });
   await h.run({ action: "key", key: "Enter" });
@@ -866,26 +875,29 @@ test("browser groups all page operations, separates view-only reads and guides w
   }
   await assert.rejects(run({ action: "find", tab: "page", control: { name: "Go" } }), /action:"browser", operation:"find"/);
   await assert.rejects(run({ action: "browser", operation: "click", element }), /missing: window, tab.*operation:"tabs"/);
-  await assert.rejects(run({ action: "browser", operation: "dom" }), /requires tab.*operation:"tabs"/);
+  assert.throws(() => checked({ action: "browser", operation: "dom", tab: "page" }));
+  await assert.rejects(run({ action: "browser", operation: "find", control: { name: "Go" } }), /requires tab.*operation:"tabs"/);
   await assert.rejects(run({ ...click, operation: "type" }), /missing: text/);
   await assert.rejects(run({ ...click, element: "uia:" + "b".repeat(24) }), /action:"control"/);
   await assert.rejects(run(click), /browserInput/);
   assert.deepEqual(requests, []);
   await h.command("view");
-  for (const operation of ["tabs", "dom", "find"] as const) {
+  for (const operation of ["tabs", "find"] as const) {
     const query = { action: "browser", operation, ...(operation !== "tabs" && { tab: "page" }),
       ...(operation === "find" && { control: { name: "Go" } }) } as const;
     authorize(query, featureDefaults({ controls: false, browserInput: false, pointer: false, keyboard: false }));
     const result = await run(query);
     assert.equal(result.details.operation, operation);
     assert.equal(result.details.readOnly, true);
-    assert.equal(requests.at(-1).action, operation === "tabs" ? "tabs" : "dom");
+    assert.equal(requests.at(-1).action, operation === "tabs" ? "tabs" : "browserFind");
+    if (operation === "find") assert.deepEqual(requests.at(-1).control, { name: "Go" });
     assert.equal(requests.at(-1).tab, query.tab);
   }
-  await assert.rejects(run({ ...click, operation: "dom" }), /Unexpected browser field/);
+  await assert.rejects(run({ ...click, operation: "find" }), /Unexpected browser field/);
+  await assert.rejects(run({ action: "browser", operation: "find", tab: "page", control: { enabled: true } }), /state filters are native only/);
   await assert.rejects(run({ action: "browser", operation: "find", tab: "page" }), /control filter/);
   await assert.rejects(run(click), /view-only/);
-  assert.deepEqual(requests.filter(r => !["overlay", "status"].includes(r.action)).map(r => r.action), ["tabs", "dom", "dom"]);
+  assert.deepEqual(requests.filter(r => !["overlay", "status"].includes(r.action)).map(r => r.action), ["tabs", "browserFind"]);
 });
 
 test("find and control use exact provider-bound references and never fall back to pointer input", async t => {
@@ -897,6 +909,7 @@ test("find and control use exact provider-bound references and never fall back t
       calls.push(req.action);
       if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, controls: provider, uia: provider === "uia", uiaActions: provider === "uia" }));
       assert.deepEqual(req.guard, desktop.windows![0]);
+      if (req.action === "inspect") assert.equal(req.control.name, "Tasks");
       if (req.action === "inspect") return Buffer.from(JSON.stringify({ elements: [
         { name: "Tasks", role: "Tree", enabled: true, element, operations: ["expand"] }, { name: "tasks", role: "Tree", enabled: true },
       ] }));
@@ -1146,7 +1159,7 @@ test("indicator startup failure blocks access, while a headless CDP session cann
   errors.status = "No DISPLAY. Run in an authenticated X11 desktop session.";
   const tabs = await h.run({ action: "browser", operation: "tabs" });
   assert.equal(tabs.details.indicator, false);
-  await h.run({ action: "browser", operation: "dom", tab: "page" });
+  await h.run({ action: "browser", operation: "find", tab: "page", control: { name: "Go" } });
   await assert.rejects(h.run({ action: "focus" }), /No DISPLAY/);
   delete errors.status;
   delete errors.overlay;
@@ -1477,6 +1490,15 @@ test("live isolated X11: the registered tool can observe and move without UI or 
   assert.equal(visible(), false);
   await h.command("stop");
   await assert.rejects(h.run(area), /stopped/);
+});
+
+test("Windows single-line verification explains the restriction without dispatching text", async t => {
+  const focused = { window: desktop.windows![0], focusId: "field", nativeInsert: false, element: { password: false } };
+  const target = { label: "fake", remote: false, async invoke({ action }: { action: string }) {
+    assert.equal(action, "focus");
+    return Buffer.from(JSON.stringify({ ...desktop, windowsSessionId: 7, nativeText: true, focused }));
+  } };
+  await assert.rejects(perform(target, { action: "type", text: "测试", verifyText: true }, t.signal), /multiline editor.*No text sent.*auto without verifyText/);
 });
 
 test("keyboard rejects missing focus, protected fields and unavailable input before any visual or input", async t => {
@@ -2048,8 +2070,16 @@ test("straight drags preserve step numbers, preflight the endpoint and count the
   assert.equal(steps[1].x, 100);
   assert.equal(steps[1].motion.endUs, 160_000);
   assert.equal(steps[2].button, "right");
+  errors.sequence = "Step 1: Excel cell would switch to an editor mid-input. No text sent. Use F2.";
+  await assert.rejects(h.run({ action: "sequence", steps: [{ action: "type", text: "品名" }, { action: "key", key: "Enter" }] }), (e: Error) => {
+    assert.match(e.message, /No text sent.*Completed 0\/2/);
+    assert.doesNotMatch(e.message, /partially executed/);
+    return true;
+  });
+  errors.sequence = "Step 6: preflight failed before any input: Window changed";
+  await assert.rejects(h.run(args), /Step 3: preflight failed before any input: Window changed$/);
   errors.sequence = "Step 6: Target window is covered";
-  await assert.rejects(h.run(args), /Step 3: Target window is covered/);
+  await assert.rejects(h.run(args), /Step 3: Target window is covered.*Completed 2\/.*do not replay/);
 });
 
 test("Windows one-shot helpers pin the session across probes, HUD and input; a switch requires explicit resume", async t => {
@@ -2143,6 +2173,34 @@ test("negotiated Windows region capture shares the input RPC and guard errors pr
   invalid = true;
   await assert.rejects(perform(target, args, t.signal), /Input was dispatched/);
   assert.equal(requests.length, 6);
+});
+
+test("trajectory affects free travel but each polyline segment and drag opts in separately", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const active = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => active);
+  const run = (args: Args) => h.run(validateToolArguments(h.tool, { name: "computer", id: "trajectory", arguments: args }));
+  await run({ action: "move", x: 500, y: 110, trajectory: "curve" });
+  assert.deepEqual(requests.at(-1).motion, { ...schedule(travel(desktop.cursor, { x: 500, y: 110 })), trajectory: "curve" });
+  const stroke = { action: "drag", x: 20, y: 70, toX: 140, toY: 70 } as const;
+  await run({ action: "sequence", trajectory: "curve", durationMs: 200, steps: [
+    { action: "click", x: 200, y: 110 }, { action: "move", x: 200, y: 180, trajectory: "straight" },
+    { action: "mousedown", x: 100, y: 100, mode: "instant" },
+    { action: "move", x: 300, y: 100 }, { action: "move", x: 300, y: 250, trajectory: "curve" },
+    { action: "move", x: 450, y: 250 }, { action: "mouseup" }, stroke, { ...stroke, trajectory: "curve" },
+  ] });
+  const { steps } = requests.at(-1);
+  assert.deepEqual(steps.map((s: any) => s.motion?.trajectory ?? (s.motion ? "straight" : "-")), [
+    "curve", "straight", "-", "straight", "curve", "straight", "-", "-", "straight", "-", "-", "curve", "-",
+  ]);
+  assert.deepEqual(steps.slice(2, 7).map((s: any) => s.action), ["mousedown", "move", "move", "move", "mouseup"]);
+  assert.deepEqual(steps.slice(3, 6).map((s: any) => [s.x, s.y, s.motion.endUs]), [[300, 100, 200000], [300, 250, 200000], [450, 250, 200000]]);
+  await assert.rejects(run({ action: "move", x: 1, y: 1, trajectory: "curve", mode: "instant" }), /Instant movement/);
+  await assert.rejects(run({ action: "sequence", steps: [stroke, { action: "click", trajectory: "curve" }] }), /Step 2: Movement options require/);
+  await assert.rejects(run({ action: "wait", ms: 10, trajectory: "curve" }), /Motion options require/);
+  assert.equal(requests.filter(r => r.action === "sequence").length, 1);
 });
 
 test("motion defaults, per-step overrides, timing bounds and abortable observation waits", async t => {
@@ -2476,6 +2534,16 @@ test("live isolated X11: one remote process serves timed motion, clicks and bina
   assert.ok(performance.now() - start >= 235);
   assert.equal(result.png?.readUInt32BE(16), 90);
   assert.equal((result.data as any).area.x, 53);
+  // Observe the actual X pointer during the flight, not only the final reply.
+  const flight = invoke({ action: "move", x: 453, y: 90, durationMs: 600, trajectory: "curve" });
+  let bent = false;
+  for (let i = 0; i < 35 && !bent; i++) {
+    await delay(20);
+    const position = execFileSync("xdotool", ["getmouselocation", "--shell"], { encoding: "utf8" });
+    bent = Number(position.match(/^Y=(\d+)/m)?.[1]) > 100;
+  }
+  assert.deepEqual(((await flight).data as Desktop).cursor, { x: 453, y: 90 });
+  assert.ok(bent, "curve should leave the horizontal chord");
   const strokes = await invoke({ action: "sequence", steps: [
     { action: "drag", x: 60, y: 90, toX: 120, toY: 110, durationMs: 120 },
     { action: "drag", x: 60, y: 120, toX: 140, toY: 130, durationMs: 120 },
@@ -2589,7 +2657,7 @@ test("native macOS rejects stale leases before desktop access in local and SSH w
         { action: "sequence", steps: [{ action: "wait", ms: 5001 }, { action: "key", chord: chord("Cmd+F4") }] }]) {
         await assert.rejects(target.invoke({ ...req, lease }, t.signal), /Computer control stopped/);
       }
-      await assert.rejects(target.invoke({ action: "dom", port: 9222, tab: "../invalid" }, t.signal), /Unknown tab ID/);
+      await assert.rejects(target.invoke({ action: "browserFind", port: 9222, tab: "../invalid", control: { role: "button" } }, t.signal), /Unknown tab ID/);
       await assert.rejects(target.invoke({ action: "renew", lease }, t.signal), /Invalid control indicator directory/);
     } finally { await target.close?.(); }
     await assert.rejects(target.invoke({ action: "dismiss", lease }, t.signal), /Invalid control indicator directory/);
@@ -2691,10 +2759,10 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
           const request = (data: Buffer) => {
             const req = JSON.parse(Buffer.from(data.toString(), "base64").toString());
             seen.push(mode + ":" + req.action);
-            if (req.action === "tabs" || req.action === "dom") {
+            if (req.action === "tabs" || req.action === "browserFind") {
               assert.equal(req.windowsSessionId, undefined);
               assert.equal(req.port, 9222);
-              if (req.action === "dom") assert.equal(req.tab, "fixture");
+              if (req.action === "browserFind") assert.equal(req.tab, "fixture");
             } else if (req.action !== "status") {
               assert.equal(req.windowsSessionId, 7);
               assert.equal(req.lease, lease);
@@ -2729,7 +2797,7 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
     await perform(target, { action: "status" }, t.signal);
     assert.equal(target.inlineRegion, duplex);
     await target.invoke({ action: "tabs", port: 9222 }, t.signal);
-    await target.invoke({ action: "dom", port: 9222, tab: "fixture" }, t.signal);
+    await target.invoke({ action: "browserFind", port: 9222, tab: "fixture", control: { role: "button" } }, t.signal);
     for (const action of ["overlay", "renew"]) await target.invoke({ action, lease }, t.signal);
     const guard = desktop.windows![0];
     const wait = { intervalMs: 1000, timeoutMs: 500 };
@@ -2743,7 +2811,7 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
     await target.close?.();
     await target.invoke({ action: "dismiss", lease }, t.signal);
     const mode = duplex ? "serve" : "once";
-    assert.deepEqual(seen, [mode + ":status", mode + ":tabs", mode + ":dom", "overlay:overlay", "overlay:renew", mode + ":inspect", mode + ":waitUntil",
+    assert.deepEqual(seen, [mode + ":status", mode + ":tabs", mode + ":browserFind", "overlay:overlay", "overlay:renew", mode + ":inspect", mode + ":waitUntil",
       mode + ":uia", mode + ":sequence", mode + ":click", "overlay:dismiss"]);
   }
 });
@@ -2870,6 +2938,15 @@ $form.Controls.Add($box)
 $box.TabIndex = 0; $box.AcceptsTab = $false
 $second = [Windows.Forms.TextBox]::new(); $second.Dock = 'Bottom'; $second.TabIndex = 1
 $second.Add_TextChanged({ $form.Text = '${title} ' + $(if ($second.Text -ceq 'ok') { 'second' } else { 'unexpected' }) })
+# Change the marker asynchronously during the next receiver check. A real
+# document-title change on the same HWND must still stop the next step.
+$dirty = [Windows.Forms.Timer]::new()
+$dirty.Interval = 20
+$dirty.Add_Tick({ $dirty.Stop(); $form.Text = '* ${title} second' })
+$second.Add_KeyDown({
+  if ($_.KeyCode -eq 'F6') { $dirty.Start() }
+  if ($_.KeyCode -eq 'F7') { $form.Text = '${title} another document' }
+})
 $form.Controls.Add($second)
 $hash = [Security.Cryptography.SHA256]::Create()
 $expected = @('${hashes.join("','")}')
@@ -2924,6 +3001,15 @@ $form.Add_Shown({ if ($box.Focus()) { $box.Select(1, 7); $form.Text = '${title} 
   assert.equal(switched.focusWindow, window);
   const result = await run({ action: "waitUntil", condition: "window", title: title + " second", timeoutMs: 4000 });
   assert.ok(result.matched && result.window.id === window);
+  const marked = await run({ action: "sequence", window, steps: [
+    { action: "key", key: "F6" }, { action: "key", key: "Home", focusId: tabbed.focusId },
+  ] });
+  assert.equal(marked.completed, 2);
+  const dirty = await run({ action: "waitUntil", condition: "window", title: "* " + title + " second", timeoutMs: 2000 });
+  assert.ok(dirty.matched && dirty.window.id === window);
+  await assert.rejects(run({ action: "sequence", window, steps: [
+    { action: "key", key: "F7" }, { action: "wait", ms: 150 }, { action: "key", key: "End" },
+  ] }), /Step 3: Window changed/);
 });
 
 for (const control of ["TextBox", "RichTextBox"]) test(`live isolated Windows: temporary paste replaces a ${control} selection and restores the clipboard`, {

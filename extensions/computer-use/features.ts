@@ -9,7 +9,7 @@ export const features = {
   keyboard: ["Keyboard", "Type text and send shortcuts.", true],
   windowManagement: ["Manage windows", "Activate, arrange, minimize or request closure of application windows.", true],
   controls: ["Accessibility controls", "Inspect and operate supported native application controls.", true],
-  browserRead: ["Browser inspection", "Read tabs and redacted DOM from an existing loopback Chromium debugging port.", true],
+  browserRead: ["Browser inspection", "List tabs and find matching elements on an existing loopback Chromium debugging port.", true],
   browserInput: ["Browser input", "Operate inspected elements in an active Chromium page. Requires browser inspection.", false],
   clipboardRead: ["Read clipboard", "Check formats, allow pasting existing contents or expose text to the model and session history.", false],
   clipboardWrite: ["Write clipboard", "Replace or clear the clipboard, including copying a selection.", false],

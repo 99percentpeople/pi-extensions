@@ -132,9 +132,9 @@ pub fn act(
         "DOM.querySelector",
         json!({"nodeId":document.id,"selector":":focus"}),
     )?;
-    let (_, target) = document.snapshot(&focused, tab, Some(element))?;
-    let target =
-        target.context("Browser element changed or protected. Run browser dom or find again.")?;
+    let target = document
+        .target(&focused, tab, element)?
+        .context("Browser element changed or protected. Run browser find again.")?;
     ensure!(
         target.editable != matches!(operation, Operation::Click),
         "Use a listed browser operation: click for a button or link, focus/type for a text field."
@@ -152,7 +152,7 @@ pub fn act(
             .as_str()
             .is_some_and(|u| page.url.split('#').next() == Some(u))
             && main["id"].is_string(),
-        "Page changed. Run browser dom or find again."
+        "Page changed. Run browser find again."
     );
     let world = value(call(
         "Page.createIsolatedWorld",

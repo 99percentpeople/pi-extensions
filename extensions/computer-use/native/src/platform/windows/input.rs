@@ -5,7 +5,8 @@ use super::{
 use crate::{
     plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
-    windows_keys::{Keys, key, send_command, typing},
+    receiver::Transition,
+    windows_keys::{Keys, guarded_typing, key, mapped_scans, scan_candidate, send_command},
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -93,6 +94,25 @@ fn check_modifiers() -> Result<()> {
     }
     Ok(())
 }
+fn blender_scans(target: &focus::Focus, keys: &[u16]) -> Option<Vec<u16>> {
+    if !scan_candidate(keys) || !command::blender_surface(target) {
+        return None;
+    }
+    let thread = unsafe { GetWindowThreadProcessId(target.handles.1, std::ptr::null_mut()) };
+    if thread == 0 {
+        return None;
+    }
+    let layout = unsafe { GetKeyboardLayout(thread) };
+    if layout.is_null() {
+        return None;
+    }
+    mapped_scans(keys, |vk| {
+        let scan = unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) };
+        // The non-EX reverse map returns generic modifiers (VK_SHIFT etc.).
+        let back = unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout) };
+        (back == u32::from(vk)).then_some(scan.try_into().ok()?)
+    })
+}
 fn validate_chord(keys: &[u16]) -> Result<()> {
     let Some((&vk, mods)) = keys.split_last() else {
         bail!("Empty chord")
@@ -123,23 +143,44 @@ impl Desktop {
         keys.send(dispatch)
     }
     fn type_keys(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
+        ensure!(
+            !command::blender_surface(target),
+            "Blender exposes only the window, not a verified text field. No text sent. Check the search box visually and use individual key steps for short ASCII terms."
+        );
+        let packets = guarded_typing(text, delay, || command::excel_cell(target))?;
         let mut checked = Instant::now();
         let mut after_enter = false;
-        for (i, (keys, pause)) in typing(text, delay).enumerate() {
+        let mut sent = 0;
+        let progress = |e: anyhow::Error, n: usize| {
+            if n == 0 {
+                e
+            } else {
+                anyhow::anyhow!(
+                    "{e} Already sent {n} characters to the input queue. Inspect the field; do not replay."
+                )
+            }
+        };
+        for (i, (keys, pause)) in packets.enumerate() {
             let enter = matches!(keys, Keys::Chord([VK_RETURN]));
             if i > 0 && (enter || after_enter || checked.elapsed() >= Duration::from_millis(80)) {
-                let current = focus::read()?;
-                ensure!(
-                    current.focus_id == target.focus_id,
-                    "Focus changed. Run focus again."
-                );
-                ensure!(!current.protected(), "Cannot type into a protected field");
+                let current = focus::read().map_err(|e| progress(e, sent))?;
+                if current.focus_id != target.focus_id || current.protected() {
+                    return Err(progress(
+                        anyhow::anyhow!("Focus changed or protected field."),
+                        sent,
+                    ));
+                }
                 checked = Instant::now();
             }
-            self.keyboard(target, keys)?;
+            let count = match keys {
+                Keys::Text(s) => s.chars().count(),
+                Keys::Chord(_) => 1,
+            };
+            self.keyboard(target, keys).map_err(|e| progress(e, sent))?;
+            sent += count;
             // Start the gap *after* insertion so focus checks can't consume it.
             if pause > 0 {
-                self.wait(pause)?;
+                self.wait(pause).map_err(|e| progress(e, sent))?;
             }
             after_enter = enter;
         }
@@ -166,15 +207,46 @@ impl Desktop {
         let mut input = Input {
             desktop: self,
             req,
-            guard: targets.default,
+            guard: targets.default.cloned(),
             queued_input: false,
+            excel_commit: false,
             handoff: None,
             up: 0,
             mods: 0,
         };
+        let mut previous = None;
         for (i, step) in steps.iter().enumerate() {
-            input.guard = targets.at(i);
-            if let Err(error) = input.step(step, targets.may_activate(steps, i)) {
+            let activate = targets.may_activate(steps, i);
+            let mut transition = Transition::Initial;
+            if !matches!(step, Step::Wait { .. }) {
+                let expected = targets.at(i);
+                input.guard = expected.cloned();
+                let committed = std::mem::take(&mut input.excel_commit);
+                if let Some(w) = expected
+                    && previous == Some(w)
+                {
+                    if matches!(
+                        step,
+                        Step::Key { .. } | Step::Type { .. } | Step::Paste { .. }
+                    ) {
+                        // Never relax initial activation. A continuation samples
+                        // against the original guard throughout focus settling.
+                        if !activate {
+                            transition = if committed {
+                                Transition::ExcelCommit
+                            } else {
+                                Transition::Continue
+                            };
+                        }
+                    } else if let Some(active) = super::describe(unsafe { GetForegroundWindow() })
+                        && w.edit_marker_changed(&active)
+                    {
+                        input.guard = Some(active);
+                    }
+                }
+                previous = expected;
+            }
+            if let Err(error) = input.step(step, activate, transition) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {error}", i + 1);
@@ -224,10 +296,11 @@ pub(super) fn emergency_release(up: u32, mods: u32) -> Result<()> {
 struct Input<'a> {
     desktop: &'a Desktop,
     req: &'a Request,
-    guard: Option<&'a Window>,
+    guard: Option<Window>,
     // A synchronous edit can overtake earlier queued input (e.g. Ctrl+A).
     // Keep the rest of such a sequence in the same input queue.
     queued_input: bool,
+    excel_commit: bool,
     handoff: Option<focus::Focus>,
     up: u32,
     mods: u32,
@@ -258,7 +331,7 @@ impl Input<'_> {
     fn target(&self, point: Point) -> Result<()> {
         self.desktop.live()?;
         ensure!(cursor()? == point, "System pointer could not reach target");
-        if let Some(guard) = self.guard {
+        if let Some(guard) = &self.guard {
             check_window(Some(guard))?;
             let p = POINT {
                 x: point.0.into(),
@@ -292,7 +365,7 @@ impl Input<'_> {
         send(&[motion((x, y), true)?])?;
         Ok((x, y))
     }
-    fn step(&mut self, step: &Step, auto_activate: bool) -> Result<()> {
+    fn step(&mut self, step: &Step, auto_activate: bool, transition: Transition) -> Result<()> {
         self.desktop.live()?;
         let p = match step {
             Step::Wait { ms } => return self.desktop.wait(*ms),
@@ -303,7 +376,9 @@ impl Input<'_> {
             Step::Key { focus_id, .. }
             | Step::Type { focus_id, .. }
             | Step::Paste { focus_id, .. } => {
-                let target = self.desktop.keyboard_target(self.guard, auto_activate)?;
+                let target =
+                    self.desktop
+                        .keyboard_target(self.guard.as_ref(), auto_activate, transition)?;
                 ensure!(
                     focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
                     "Focus changed. The supplied focusId no longer matches. Check the latest focusWindow and focusId or run focus again."
@@ -322,7 +397,15 @@ impl Input<'_> {
                     }
                     Step::Key { chord, .. } => {
                         self.queued_input = true;
-                        self.desktop.keyboard(&target, Keys::Chord(&chord.windows))
+                        let keys = &chord.windows;
+                        let commit = self.guard.is_some()
+                            && keys == &[VK_RETURN]
+                            && command::excel_editor(&target);
+                        let scans = blender_scans(&target, keys);
+                        self.desktop.check_keyboard(&target)?;
+                        Keys::Chord(keys).send_with_scans(scans.as_deref(), dispatch)?;
+                        self.excel_commit = commit;
+                        Ok(())
                     }
                     Step::Type {
                         text,
@@ -350,7 +433,7 @@ impl Input<'_> {
                         };
                         if unpinned
                             && !text.contains('\n')
-                            && let Some(frame) = self.guard
+                            && let Some(frame) = &self.guard
                             && command::starts_on_canvas(&target, frame)
                         {
                             let canvas = target.handles.1;

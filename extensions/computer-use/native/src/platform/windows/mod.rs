@@ -79,7 +79,11 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
         Action::PrepareKeyboard { auto_activate } => {
             let w = req.guard.as_ref().context("Missing keyboard window")?;
-            let focused = desktop.keyboard_target(Some(w), *auto_activate)?;
+            let focused = desktop.keyboard_target(
+                Some(w),
+                *auto_activate,
+                crate::receiver::Transition::Initial,
+            )?;
             let mut result = desktop.status(&Action::Status)?;
             result["focused"] = focused.snapshot();
             result
@@ -88,9 +92,11 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             check_window(req.guard.as_ref())?;
             return desktop.capture(*area, vec![]);
         }
-        Action::Inspect => {
-            uia::inspect(&desktop, req.guard.as_ref().context("Select a UIA window")?)?
-        }
+        Action::Inspect => uia::inspect(
+            &desktop,
+            req.guard.as_ref().context("Select a UIA window")?,
+            req.control.as_ref(),
+        )?,
         Action::WaitUntil => {
             let spec = req.event_wait.as_ref().context("Missing desktop event")?;
             events::Listener::subscribe(&desktop, spec, false)?.wait(&desktop)?

@@ -27,7 +27,8 @@ const pointer = {
   mode: Type.Optional(choices(["smooth", "instant"], "Default smooth. Instant moves the real pointer immediately; only the visual arrow briefly glides. A sequence can set the default for its steps.")),
   durationMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 5000, description: "Movement duration in ms. Use mode instant instead for no animation." })),
   moveSteps: Type.Optional(Type.Integer({ minimum: 1, maximum: 240, description: "Number of motion samples including the destination." })),
-  easing: Type.Optional(choices(["linear", "easeInOut"], "Motion curve. Default easeInOut.")),
+  trajectory: Type.Optional(choices(["straight", "curve"], "Path of smooth movement. Prefer curve for ordinary travel, straight (default) for precision. Sequence defaults do not bend held strokes; set curve on a drag or held move explicitly.")),
+  easing: Type.Optional(choices(["linear", "easeInOut"], "Speed profile along the path. Default easeInOut.")),
   holdMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Time to hold each click before releasing, in ms." })),
   button: Type.Optional(choices(["left", "right", "middle"], "Default left. mouseup inherits the held button.")),
   count: Type.Optional(Type.Integer({ minimum: 1, maximum: 2, description: "Click count. Use 2 for double-click." })),
@@ -60,10 +61,10 @@ const control = Type.Optional(Type.Object({
   role: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
   enabled: Type.Optional(Type.Boolean()), selected: Type.Optional(Type.Boolean()),
   toggle: Type.Optional(choices(["On", "Off", "Indeterminate"], "Expected TogglePattern state.")),
-}, { additionalProperties: false, description: "For find, match exact name, automationId, role or state. Windows waits require name or automationId." }));
+}, { additionalProperties: false, description: "find: exact name, automationId or role (browser: searchbox, textbox, link, button, text or tag; max 20 results). State filters are native only. Windows waits require name or automationId." }));
 export const parameters = Type.Object({
   action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "window", "clipboard", "find", "control", "browser"],
-    "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target. browser handles Chromium tabs, DOM and dom: elements; control is native only."),
+    "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target. browser handles Chromium tabs, targeted queries and dom: elements; control is native only."),
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
@@ -72,8 +73,8 @@ export const parameters = Type.Object({
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
   method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
   verifyText: Type.Optional(Type.Boolean({ description: "Require exact target-side verification where supported. Does not return field contents." })),
-  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find → control. dom: from browser dom/find → browser with window, tab and a listed operation." })),
-  operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "dom", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; dom (tab); find (tab, control filter); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
+  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find → control. dom: from browser find → browser with window, tab and a listed operation." })),
+  operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; find (tab, control filter); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
     description: "After input or wait, return a PNG. true uses the specified window or monitor; use an object for another area.",
   })),
@@ -221,18 +222,21 @@ export async function perform(
     if ((!browser && !args.window) || !filter || !Object.keys(filter).length || Object.values(filter).some(v => v === undefined)) {
       throw new Error(`${browser ? "browser find requires tab" : "find requires window"} and a nonempty control filter`);
     }
-    const result = await perform(target, browser ? { action: "browser", operation: "dom", tab: args.tab }
-      : { action: "inspect", window: args.window }, signal, undefined, session);
-    const tree = result.data as { elements?: Record<string, unknown>[]; nodes?: Record<string, unknown>[]; truncated?: boolean };
-    const items = (browser ? tree.nodes : tree.elements) ?? [];
-    const elements = items.filter(item => Object.entries(filter).every(([key, value]) => item[key] === value));
-    return { data: { elements, truncated: !!tree.truncated } };
+    if (browser) {
+      if (Object.entries(filter).some(([k, v]) => !["name", "automationId", "role"].includes(k) || typeof v !== "string" || !v.trim())) {
+        throw new Error("Browser find requires name, automationId or role; state filters are native only");
+      }
+      const data = decode(await target.invoke({ action: "browserFind", tab: args.tab, port, control: filter }, signal));
+      if (!Array.isArray(data?.elements) || data.elements.length > 20 || Buffer.byteLength(JSON.stringify(data.elements)) > 8192) {
+        throw new Error("Invalid browser find result");
+      }
+      return { data: { elements: data.elements, truncated: !!data.truncated, scanIncomplete: !!data.scanIncomplete, resultsLimited: !!data.resultsLimited } };
+    }
   }
   // Read-only PI1 queries stay separate from desktop-gated browser input.
-  if (action === "browser" && (args.operation === "tabs" || args.operation === "dom")) {
-    if (args.operation === "tabs") only("operation");
-    else only("operation", "tab");
-    return { data: decode(await target.invoke({ action: args.operation, tab: args.tab, port }, signal)) };
+  if (action === "browser" && args.operation === "tabs") {
+    only("operation");
+    return { data: decode(await target.invoke({ action: "tabs", port }, signal)) };
   }
   const resultFields = ["waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
   if (clipboardKey) {
@@ -266,7 +270,7 @@ export async function perform(
       probe: (kind, poll) => desktop(target, kind, poll),
     });
   }
-  if ([args.condition, args.timeoutMs, args.intervalMs, args.stableMs, args.title, args.control].some(v => v !== undefined)) {
+  if ([args.condition, args.timeoutMs, args.intervalMs, args.stableMs, args.title, action === "find" ? undefined : args.control].some(v => v !== undefined)) {
     throw new Error("Condition options require waitUntil");
   }
   if (args.verifyChange && (!input || !shot)) throw new Error("verifyChange requires input and captureAfter");
@@ -281,7 +285,7 @@ export async function perform(
   if (args.ms !== undefined && action !== "wait") throw new Error("Use ms only for wait");
   if (args.settleMs !== undefined && (!Number.isInteger(args.settleMs) || args.settleMs < 0 || args.settleMs > 5000)) throw new Error("Invalid settleMs");
   if (args.holdMs !== undefined && action !== "click" && action !== "doubleclick") throw new Error("Use holdMs only for clicks");
-  if ((args.durationMs !== undefined || args.moveSteps !== undefined || args.easing !== undefined) &&
+  if ((args.durationMs !== undefined || args.moveSteps !== undefined || args.easing !== undefined || args.trajectory !== undefined) &&
       !["move", "click", "doubleclick", "scroll", "sequence"].includes(action)) throw new Error("Motion options require a pointer action");
   let baseline: ReturnType<typeof frame> | undefined;
   // Validate the requested crop before sending any input, then resample geometry
@@ -412,6 +416,9 @@ export async function perform(
         ...(operation === "copy" && { clipboardChanged: result.clipboardChanged === true }) }, result);
     }
     const direct = requireNative || (preferNative && f.nativeInsert === true);
+    if (requireNative && d.windowsSessionId && f.nativeInsert === false) {
+      throw new Error("Windows native insertion and verifyText require a supported multiline editor. No text sent. For single-line fields use auto without verifyText and inspect the result.");
+    }
     if (direct && !d.nativeText) throw new Error("Native insertion or verification is unavailable for this request");
     const parts = !text ? [{ action, chord: key }] : method === "paste" ? [{ action: "clipboard", operation: "paste", text }]
       : direct ? [{ action: "insert", text, verifyText: args.verifyText }] : keys ?? planKeys(text);
@@ -446,10 +453,17 @@ export async function perform(
   const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d, args);
   if (action === "status" || action === "windows") return { data: { ...d, screen } };
   const guard = win ? { guard: win } : {};
-  if (action === "inspect") {
+  if (action === "inspect" || action === "find") {
     if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
     if (!win) throw new Error("Select a visible window ID from windows");
-    return { data: decode(await target.invoke({ action, ...guard, lease: session.lease }, signal)) };
+    const data = decode(await target.invoke({ action: "inspect", ...guard, control: args.control, lease: session.lease }, signal));
+    if (action === "inspect") return { data };
+    if (!Array.isArray(data?.elements)) throw new Error("Invalid control search result");
+    const entries = Object.entries(args.control!);
+    const matches = data.elements.filter((item: Record<string, unknown>) => entries.every(([k, v]) => item[k] === v));
+    const resultsLimited = !!data.resultsLimited || matches.length > 20;
+    const scanIncomplete = data.scanIncomplete ?? !!data.truncated;
+    return { data: { elements: matches.slice(0, 20), truncated: resultsLimited || scanIncomplete, resultsLimited, scanIncomplete } };
   }
   if (action === "window" || action === "browser") {
     if (!win) throw new Error("Select a window first");
@@ -507,7 +521,12 @@ export async function perform(
     if (plan && error instanceof Error) {
       const match = /^Step (\d+):/.exec(error.message);
       const source = match && plan.source[Number(match[1]) - 1];
-      if (source) throw new Error(error.message.replace(match![0], `Step ${source}:`));
+      if (source) {
+        const message = error.message.replace(match![0], `Step ${source}:`);
+        if (message.includes(": preflight failed before any input:")) throw new Error(message);
+        const partial = message.includes("No text sent.") ? "" : " The failed step may have partially executed.";
+        throw new Error(`${message} Completed ${source - 1}/${args.steps!.length} steps before this step.${partial} Observe before continuing; do not replay.`);
+      }
     }
     throw error;
   });

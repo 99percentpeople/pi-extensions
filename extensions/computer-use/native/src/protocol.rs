@@ -16,7 +16,7 @@ pub struct Rect {
     pub height: u16,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Window {
     pub id: String,
     pub title: String,
@@ -28,6 +28,27 @@ pub struct Window {
     pub owner: Option<String>,
     #[serde(flatten)]
     pub bounds: Rect,
+}
+
+// Only for a subsequent step in the same guarded input sequence. Do not
+// weaken equality for preflight, activation, captures, browser or UIA actions.
+#[cfg(any(windows, test))]
+impl Window {
+    pub fn edit_marker_changed(&self, other: &Self) -> bool {
+        let prefix = |s: &str, base: &str| {
+            !base.is_empty() && ["* ", "● "].iter().any(|p| s.strip_prefix(p) == Some(base))
+        };
+        if !prefix(&self.title, &other.title) && !prefix(&other.title, &self.title) {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.pid == 0 || self.owner.is_some() {
+            return false;
+        }
+        let mut expected = self.clone();
+        expected.title.clone_from(&other.title);
+        expected == *other
+    }
 }
 
 // Keep browser-only reads separate from platform input, session and HUD
@@ -61,6 +82,7 @@ pub struct Request {
     pub after: Option<AfterRegion>,
     pub lease: Option<String>,
     pub guard: Option<Window>,
+    pub control: Option<crate::controls::Selector>,
     #[serde(default)]
     pub monitors: Vec<Rect>,
     #[serde(flatten)]
@@ -261,9 +283,19 @@ pub struct Pointer {
     pub modifiers: Vec<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Trajectory {
+    #[default]
+    Straight,
+    Curve,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Motion {
+    #[serde(default)]
+    pub trajectory: Trajectory,
     pub samples: Vec<(u32, f64)>,
     pub end_us: u32,
     pub min_distance: u8,
@@ -338,6 +370,24 @@ pub fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_exact_dirty_marker_transitions_preserve_identity() {
+        let base: Window = serde_json::from_value(serde_json::json!({"id":"42","pid":23,"title":"Demo","x":1,"y":2,"width":640,"height":480})).unwrap();
+        for prefix in ["* ", "● "] {
+            let mut edited = base.clone();
+            edited.title = format!("{prefix}Demo");
+            assert!(base.edit_marker_changed(&edited) && edited.edit_marker_changed(&base));
+            assert!(edited != base);
+            edited.bounds.x += 2;
+            assert!(!base.edit_marker_changed(&edited));
+            edited.bounds = base.bounds;
+            edited.id = "43".into();
+            assert!(!base.edit_marker_changed(&edited));
+        }
+        let mut other = base.clone();
+        other.title = "● Other".into();
+        assert!(!base.edit_marker_changed(&other));
+    }
     #[test]
     fn browser_input_is_always_desktop_bound_and_rejects_arbitrary_commands() {
         let mut message = serde_json::json!({"action":"browser","operation":"click","tab":"abc","port":9222,"element":"dom:0123456789abcdef01234567","remote":true,"lease":"lease","guard":{"id":"123","title":"Test","x":0,"y":0,"width":600,"height":400}});

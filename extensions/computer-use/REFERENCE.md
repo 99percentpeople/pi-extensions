@@ -529,6 +529,22 @@ once. The existing `click` with `count: 2` also performs a double-click.
 {"action":"scroll","x":400,"y":360,"delta":3}
 ```
 
+`trajectory` selects the path independently of speed. Use `"curve"` for
+ordinary smooth travel and `"straight"` (default) for precision. The native
+helper bends the path from the live pointer, reversing or reducing the bend
+near edges. Short moves (under 30 px), cross-monitor moves and paths without
+room for the curve stay straight. A visible bend needs intermediate samples.
+Do not combine an explicit trajectory with `mode:"instant"`.
+
+```json
+{"action":"move","x":720,"y":360,"trajectory":"curve"}
+```
+
+A sequence trajectory applies to free travel, not to movement while a button
+is held. To bend a stroke, set `trajectory:"curve"` on that `drag` or on the
+specific held `move`. Each destination remains an exact vertex; there is no
+automatic corner rounding. An instant step ignores inherited motion options.
+
 `durationMs` (1–5000) controls movement time, not how long a button stays
 down. `moveSteps` (1–240) sets the number of samples including the final
 point, and `easing` selects `linear` or `easeInOut` (default). With only a
@@ -568,7 +584,7 @@ then drag from there towards the right edge of the selected monitor:
 }
 ```
 
-Use a `drag` **step inside `sequence`** for each straight stroke. It jumps to
+Use a `drag` **step inside `sequence`** for each independent stroke. It jumps to
 `x,y`, presses once, moves to `toX,toY` and releases. Motion options apply to
 the stroke, which is smooth even in an instant sequence unless the step itself
 specifies `mode: "instant"`. Endpoint expressions use the start as `cursor`.
@@ -582,7 +598,8 @@ and the time budget are checked before dispatch.
 ],"captureAfter":{"x":100,"y":170,"width":280,"height":80}}
 ```
 
-Use explicit down/move/up steps for a continuous path with bends or holds.
+For a continuous polyline, use one `mousedown`, one `move` per subsequent
+vertex and one `mouseup`. Separate `drag` steps would release between vertices.
 The example jumps to the start, presses once, holds for 350 ms,
 moves through two points and releases once.
 
@@ -828,6 +845,26 @@ field ID across a focus change.
   automatically reactivate it over a dialog. A deliberate switch to another
   observed window can request activation. `focusId` is not a `dom:` or native
   `element` reference; use `browser` or `control` for their listed operations.
+- Windows sequences tolerate the addition or removal of a leading `* ` or `● `
+  edit marker on the same foreground frame after a prior step. The window ID,
+  process, owner, geometry and remaining title must still match. A marker
+  change during keyboard focus checks restarts the pair of stable samples;
+  it does not authorize another window or replay an input. A failed step can
+  have partial effects; inspect the result instead of replaying the batch.
+- In Excel use F2 to enter cell edit mode first. Check the selection before
+  typing: F2 edits existing text rather than replacing it. Multi-packet typing
+  on a recognized Windows Excel grid cell is refused before the first packet.
+  After a plain Enter from a recognized in-cell editor, the next guarded
+  keyboard step in the same window waits for two consistent, enabled grid-cell
+  observations (up to 800 ms of polling). A dialog or timeout stops the batch.
+  This does not guarantee which cell Excel selected; check the result.
+- On Windows, Blender can expose the viewport and its search popup as the
+  same window-level control. In that case keyboard `type` refuses literal
+  input rather than reporting unverified Unicode packets as a successful edit.
+  Confirm the search box visually, use individual `key` steps for short ASCII
+  terms and check before submitting. Shifted letter shortcuts use scan codes
+  when the active keyboard layout maps the whole chord unambiguously. No
+  alternate input method is tried after dispatch.
 - Standalone keyboard input prepares the target **before** the verification
   baseline and event subscription. All parts use that same focus ID; a change
   stops later parts without reactivation. Earlier input may already have
@@ -844,7 +881,7 @@ field ID across a focus change.
 
 ## Cross-platform controls
 
-`inspect` lists a visible window's controls. `find` filters the returned snapshot with case-sensitive equality on `control` fields: `role`, `name`, `automationId`, `enabled`, `selected` or `toggle`. It returns all matching `elements`, not an implicit first match. A truncated result cannot prove absence. Roles are provider-specific; use the observed value, for example `ControlType.Button`, `AXButton` or `Button`.
+`inspect` lists a visible window's controls. `find` searches on the target with case-sensitive equality on `control` fields: `role`, `name`, `automationId`, `enabled`, `selected` or `toggle`. It returns up to 20 matches. `scanIncomplete` means the search could not establish absence or uniqueness; `resultsLimited` means some matches were omitted. Either sets `truncated`. A focused Windows match can be reported without actions even when the scan is incomplete. Roles are provider-specific; use the observed value, for example `ControlType.Button`, `AXButton` or `Button`.
 
 ```json
 {"action":"inspect","window":"123"}
@@ -852,7 +889,7 @@ field ID across a focus change.
 {"action":"control","window":"123","element":"atspi:0123456789abcdef01234567","operation":"toggle"}
 ```
 
-Use the current `element` (`uia:`, `ax:` or `atspi:`) and **only** listed `operations`: `invoke`, `toggle`, `select`, `expand` or `collapse`. Availability depends on the provider. Native actions address the provider directly, even when another window is in front. The window must still be visible (not minimized), with a complete tree and a fresh, enabled control inside it. The app may change focus as a result. There is no coordinate fallback. Reinspect after changes. The shared traversal visits at most 200 nodes to depth 15, omits protected subtrees and does not expose editable values. `controls` on the desktop identifies the provider, not a guarantee every app is accessible. Control event waits are Windows-only.
+Use the current `element` (`uia:`, `ax:` or `atspi:`) and **only** listed `operations`: `invoke`, `toggle`, `select`, `expand` or `collapse`. Availability depends on the provider. Native actions address the provider directly, even when another window is in front. The window must still be visible (not minimized), with a complete tree and a fresh, enabled control inside it. The app may change focus as a result. There is no coordinate fallback. Reinspect after changes. Inspection and event waits visit at most 200 nodes to depth 15. Targeted find and reference revalidation visit at most 1,024 nodes to depth 24. All omit protected subtrees and do not request editable values. `controls` on the desktop identifies the provider, not a guarantee every app is accessible. Control event waits are Windows-only.
 
 ## Windows UI Automation
 
@@ -904,10 +941,16 @@ window/focus waits, `captureAfter` and `verifyChange`.
   enable debugging, or attach to an ordinary non-debug session.
 - All Chromium page operations use `action:"browser"`. Start with
   `{"action":"browser","operation":"tabs"}`, then
-  `{"action":"browser","operation":"dom","tab":"PAGE_ID"}`.
-  This returns up to 300 DOM entries with depth, selected attributes and text.
-  Script bodies, input values and browser-internal shadow trees are omitted.
-  The tree has no viewport mouse coordinates. Use a screenshot for positioning.
+  `{"action":"browser","operation":"find","tab":"PAGE_ID","control":{"role":"searchbox"}}`.
+  A nonempty filter is required. Match `name`, `automationId` or `role`;
+  combine fields to narrow the results. Role accepts tags and semantic roles
+  such as `link`, `textbox` and `searchbox`. Use `role:"text"` for bounded
+  text snippets; `textTruncated` marks a clipped snippet. There is no full-page
+  output. Matching happens on the target before applying the 20-result and
+  8 KiB element-list limits. `resultsLimited` means more matches existed;
+  `scanIncomplete` means part of the document was not searched. Either sets
+  `truncated`. Script bodies, field values and internal shadow trees are omitted.
+  Use a screenshot for viewport positioning.
   The top document's `:focus` match gets `focused: true` when available.
   Confirm desktop focus separately before typing. Visible page content can
   still be sensitive. Only fixed read-only CDP queries are sent. No JavaScript
@@ -915,19 +958,19 @@ window/focus waits, `captureAfter` and `verifyChange`.
 - Set `PI_COMPUTER_CDP_PORT` in Pi's environment to change the default port
   9222. The native worker connects directly to `127.0.0.1` on the **target**
   without using proxies, following redirects or trusting advertised debugger
-  URLs. It returns at most 100 page IDs and titles. `dom` checks the ID against
+  URLs. It returns at most 100 page IDs and titles. `find` checks the ID against
   a fresh list, then sends only `DOM.getDocument` and a `DOM.querySelector`
   for `:focus`. It omits password labels and editable subtrees. Each request
   has an eight-second deadline. The native limits are 2 MiB for the page
-  list, 16 MiB per WebSocket message and 32 levels of visible DOM output.
-- `browser` operations `tabs`, `dom` and `find` require only `browserRead` and
-  work in view-only mode or on a headless target without a display. `find`
-  filters the same redacted DOM snapshot, not the native accessibility tree.
+  list, 16 MiB per WebSocket message and 32,768 visited nodes over 32 levels.
+- `browser` operations `tabs` and `find` require only `browserRead` and
+  work in view-only mode or on a headless target without a display. Browser
+  queries are separate from the native accessibility tree.
   Desktop actions still require an interactive desktop.
 
 ## Foreground browser input
 
-`/computer start +browserInput` enables **only** `click`, `focus` and `type` on supported main-document elements. This also requires `browserRead`, plus `pointer` for click or `keyboard` for type. Select the actual foreground window from `windows` and page ID from `tabs`. `dom` and `find` are still read-only. For `find` use the DOM `id` as `automationId` or match `name` (aria-label, placeholder or simple button/link text). Only returned `dom:` references are accepted. Use `action:"browser"` for those, **not** `control` or `uia`. `window` identifies the foreground desktop window, `tab` identifies a page in that window and `element` identifies a node on the page. These IDs are not interchangeable.
+`/computer start +browserInput` enables **only** `click`, `focus` and `type` on supported main-document elements. This also requires `browserRead`, plus `pointer` for click or `keyboard` for type. Select the actual foreground window from `windows` and page ID from `tabs`. `find` remains read-only. Use the DOM `id` as `automationId` or match `name` (aria-label, placeholder, alt or nested button/link text). Only returned `dom:` references are accepted. Use `action:"browser"` for those, **not** `control` or `uia`. `window` identifies the foreground desktop window, `tab` identifies a page in that window and `element` identifies a node on the page. These IDs are not interchangeable.
 
 ```json
 {"action":"browser","operation":"find","tab":"PAGE_ID","control":{"automationId":"entry"}}

@@ -9,9 +9,13 @@ use std::{
 };
 use tungstenite::handshake::server::{Request, Response};
 
-fn describe(root: Value, focus: u32) -> Result<Value> {
+fn find(root: &Value, focus: u32, filter: Value) -> Result<Value> {
     let data = to_raw_value(&json!({"root":root}))?;
-    dom::document(&data)?.describe(&to_raw_value(&json!({"nodeId":focus})).unwrap())
+    dom::document(&data)?.find(
+        &to_raw_value(&json!({"nodeId":focus}))?,
+        "fixture",
+        &serde_json::from_value(filter)?,
+    )
 }
 
 #[test]
@@ -53,21 +57,21 @@ fn filters_values_and_password_labels_before_walking_text_or_shadow_roots() -> R
                        {"nodeType":11,"nodeName":"#document-fragment","nodeId":44,"shadowRootType":"open",
                         "children":[{"nodeType":3,"nodeName":"#text","nodeId":45,"nodeValue":"  Hello\n 世界 😀 "}]}],
         "contentDocument":{"nodeType":9,"nodeName":"#document","nodeId":46,"documentURL":"https://example.invalid/omitted"}}));
-    let data = describe(
-        json!({"nodeType":9,"nodeName":"#document","nodeId":1,"children":children}),
-        42,
-    )?;
-    assert!(!data.to_string().contains("omitted"));
+    let root = json!({"nodeType":9,"nodeName":"#document","nodeId":1,"children":children});
+    let data = find(&root, 42, json!({"role":"text"}))?;
     assert_eq!(
-        data["nodes"][1],
-        json!({"tag":"input","depth":1,"type":"Password"})
+        data["elements"],
+        json!([{"role":"text","name":"Hello 世界 😀"}])
     );
+    let button = find(&root, 42, json!({"automationId":"send"}))?;
+    assert_eq!(button["elements"][0]["name"], "Send now");
+    assert_eq!(button["elements"][0]["focused"], true);
+    assert!(!button.to_string().contains("omitted"));
     assert_eq!(
-        data["nodes"][4],
-        json!({"tag":"button","id":"send","aria-label":"Send now","depth":1,"focused":true})
+        find(&root, 42, json!({"role":"input"}))?["elements"],
+        json!([])
     );
-    assert_eq!(data["nodes"][6]["text"], "Hello 世界 😀");
-    assert_eq!(data["nodes"][7]["tag"], "#document");
+    assert!(find(&root, 42, json!({})).is_err());
     assert_eq!(data["truncated"], false);
     assert_eq!(clean(&"😀".repeat(90)), "😀".repeat(80));
     Ok(())
@@ -89,16 +93,19 @@ fn browser_refs_are_bound_to_document_tab_and_safe_light_dom() -> Result<()> {
     )?;
     let doc = dom::document(&raw)?;
     let focus = to_raw_value(&json!({"nodeId":2}))?;
-    let (tree, _) = doc.snapshot(&focus, "tab-a", None)?;
-    let reference = tree["nodes"][1]["element"].as_str().unwrap();
+    let tree = doc.find(
+        &focus,
+        "tab-a",
+        &serde_json::from_value(json!({"role":"textbox"}))?,
+    )?;
+    let reference = tree["elements"][0]["element"].as_str().unwrap();
     assert_eq!(reference.len(), 28);
-    assert_eq!(tree["nodes"][1]["operations"], json!(["focus", "type"]));
+    assert_eq!(tree["elements"][0]["operations"], json!(["focus", "type"]));
     assert_eq!(tree.to_string().matches("dom:").count(), 1);
     assert!(!tree.to_string().contains("secret"));
-    assert!(doc.snapshot(&focus, "tab-b", Some(reference))?.1.is_none());
+    assert!(doc.target(&focus, "tab-b", reference)?.is_none());
     assert!(
-        doc.snapshot(&focus, "tab-a", Some(reference))?
-            .1
+        doc.target(&focus, "tab-a", reference)?
             .is_some_and(|el| el.focused && el.editable)
     );
     let changed = to_raw_value(&serde_json::from_str::<Value>(
@@ -106,8 +113,7 @@ fn browser_refs_are_bound_to_document_tab_and_safe_light_dom() -> Result<()> {
     )?)?;
     assert!(
         dom::document(&changed)?
-            .snapshot(&focus, "tab-a", Some(reference))?
-            .1
+            .target(&focus, "tab-a", reference)?
             .is_none()
     );
     Ok(())
@@ -125,20 +131,91 @@ fn truncation_limits_depth_and_rows_but_not_shallow_siblings() -> Result<()> {
         "]}".repeat(256)
     );
     let doc = RawValue::from_string(text)?;
-    let data = dom::document(&doc)?.describe(&to_raw_value(&json!({"nodeId":0})).unwrap())?;
-    assert_eq!(data["nodes"].as_array().unwrap().len(), 33);
-    assert_eq!(data["nodes"][32]["tag"], "button");
+    let data = dom::document(&doc)?.find(
+        &to_raw_value(&json!({"nodeId":0}))?,
+        "fixture",
+        &serde_json::from_value(json!({"role":"button"}))?,
+    )?;
+    assert_eq!(data["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(data["scanIncomplete"], true);
     assert_eq!(data["truncated"], true);
     let node: Value = serde_json::from_str(leaf)?;
-    for n in [299, 300] {
-        let data = describe(
-            json!({"nodeType":9,"nodeName":"#document","nodeId":1,"children":vec![&node;n]}),
+    for n in [20, 21] {
+        let data = find(
+            &json!({"nodeType":9,"nodeName":"#document","nodeId":1,"children":vec![&node;n]}),
             0,
+            json!({"role":"button"}),
         )?;
-        assert_eq!(data["nodes"].as_array().unwrap().len(), 300);
-        assert_eq!(data["truncated"], n == 300);
+        assert_eq!(data["elements"].as_array().unwrap().len(), 20);
+        assert_eq!(data["scanIncomplete"], false);
+        assert_eq!(data["resultsLimited"], n == 21);
     }
-    assert!(describe(json!({"nodeType":9,"nodeName":"#document","nodeId":1,"documentURL":"chrome://settings"}),0).is_err());
+    assert!(find(&json!({"nodeType":9,"nodeName":"#document","nodeId":1,"documentURL":"chrome://settings"}),0,json!({"role":"text"})).is_err());
+    Ok(())
+}
+
+#[test]
+fn clipped_names_and_text_are_not_exact_matches() -> Result<()> {
+    let prefix = "😀".repeat(80);
+    let long = format!("{prefix}!");
+    let root = json!({"nodeType":9,"nodeName":"#document","nodeId":1,"children":[
+        {"nodeId":2,"nodeType":1,"nodeName":"button","children":[
+            {"nodeId":3,"nodeType":1,"nodeName":"span","children":[{"nodeId":4,"nodeName":"#text","nodeType":3,"nodeValue":long}]}]},
+        {"nodeId":5,"nodeType":1,"nodeName":"button","attributes":["aria-label",long]}
+    ]});
+    for role in ["button", "text"] {
+        let rows = find(&root, 0, json!({"role":role}))?;
+        assert_eq!(
+            rows["elements"].as_array().unwrap().len(),
+            if role == "button" { 2 } else { 1 }
+        );
+        for item in rows["elements"].as_array().unwrap() {
+            assert_eq!(item["name"], prefix);
+            assert_eq!(item["textTruncated"], true);
+        }
+        assert_eq!(
+            find(&root, 0, json!({"role":role, "name":prefix}))?["elements"],
+            json!([])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn match_and_revalidate_after_repeated_templates() -> Result<()> {
+    let mut children = vec![
+        json!({"nodeId":3,"nodeType":1,"nodeName":"button","attributes":["aria-label","模".repeat(160)]});
+        350
+    ];
+    children.push(json!({"nodeId":4,"nodeType":1,"backendNodeId":7,"nodeName":"button","attributes":["id","late"],"children":[
+        {"nodeId":5,"nodeType":1,"nodeName":"span","children":[{"nodeId":6,"nodeName":"#text","nodeType":3,"nodeValue":"确定"}]},
+        {"nodeId":7,"nodeType":1,"nodeName":"span","attributes":["hidden",""],"children":[{"nodeId":8,"nodeName":"#text","nodeType":3,"nodeValue":"secret"}]}
+    ]}));
+    children
+        .push(json!({"nodeId":9,"nodeType":1,"nodeName":"input","attributes":["type","search"]}));
+    let root = json!({"nodeType":9,"nodeName":"#document","nodeId":1,"backendNodeId":1,"children":children});
+    let result = find(&root, 0, json!({"name":"确定","automationId":"late"}))?;
+    assert_eq!(result["truncated"], false);
+    let reference = result["elements"][0]["element"].as_str().unwrap();
+    let data = to_raw_value(&json!({"root":root}))?;
+    let focus = to_raw_value(&json!({"nodeId":0}))?;
+    assert_eq!(
+        dom::document(&data)?
+            .target(&focus, "fixture", reference)?
+            .unwrap()
+            .backend,
+        7
+    );
+    for role in ["input", "textbox", "searchbox"] {
+        assert_eq!(
+            find(&root, 0, json!({"role":role}))?["elements"][0]["role"],
+            "searchbox"
+        );
+    }
+    let all = find(&root, 0, json!({"role":"button"}))?;
+    assert_eq!(all["resultsLimited"], true);
+    assert_eq!(all["scanIncomplete"], false);
+    assert!(all["elements"].to_string().len() <= 8192);
     Ok(())
 }
 
@@ -218,7 +295,9 @@ fn browser_only_pi1_uses_fixed_methods_and_never_follows_advertised_urls() -> Re
     });
     let line = |v: Value| format!("{}\n", STANDARD.encode(v.to_string()));
     let tabs = line(json!({"action":"tabs","port":port,"remote":true}));
-    let dom = line(json!({"action":"dom","port":port,"tab":"abc-123"}));
+    let query = line(
+        json!({"action":"browserFind","port":port,"tab":"abc-123","control":{"role":"button"}}),
+    );
     let mut out = Vec::new();
     let dispatch = |req| match req {
         Command::Browser(query) => execute(query, &AtomicBool::new(false)),
@@ -230,7 +309,7 @@ fn browser_only_pi1_uses_fixed_methods_and_never_follows_advertised_urls() -> Re
         json!({"tabs":[{"id":"abc-123","title":"A tab"}]})
     );
     out.clear();
-    protocol::run(dom.repeat(2).as_bytes(), &mut out, true, dispatch)?;
+    protocol::run(query.repeat(2).as_bytes(), &mut out, true, dispatch)?;
     let result = String::from_utf8(out)?;
     assert!(result.contains("\"focused\":true") && result.contains("!Cannot read browser"));
     assert!(!result.contains("hidden"));
@@ -252,8 +331,10 @@ fn invalid_identifiers_ports_and_cancelled_requests_do_not_connect() {
     }
     for value in [
         json!({"action":"tabs","port":0}),
-        json!({"action":"dom","port":65536,"tab":"page"}),
-        json!({"action":"dom","port":123}),
+        json!({"action":"dom","port":9222,"tab":"page"}),
+        json!({"action":"browserFind","port":65536,"tab":"page","control":{"name":"Go"}}),
+        json!({"action":"browserFind","port":123,"tab":"page"}),
+        json!({"action":"browserFind","port":123,"control":{"name":"Go"}}),
         json!({"action":"evaluate","port":123}),
     ] {
         assert!(serde_json::from_value::<Command>(value).is_err());

@@ -6,14 +6,14 @@ Let Pi operate your desktop and show you what changed.
 
 > Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
-- Watch the animated pointer while Pi clicks, drags and types.
+- Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
 - Capture a window or region and compare before-and-after screenshots.
 - Target different windows in one sequence, including owned Windows command panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
 - For AutoCAD on Windows, target the main frame and type one command line at a time. A single-line `type` without `focusId` can follow one verified transition from the drawing view to its command editor. Use a separate Enter and never replay interrupted input.
 - Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front.
 - Type long text or use direct editor insertion with optional target-side verification.
 - For keyboard input, specify `window` to follow focus inside that window. `focusId` is an optional exact lock. Click, key and sequence results include `focusWindow` and `focusId` when stable. A new dialog needs its own target; never reuse the previous field's ID.
-- Use `action:"browser"` for debugging-enabled Chromium: `operation:"tabs"`, then `"dom"` or `"find"` with `tab`. For a `dom:` element, use `browser` (not `control`) with `window`, `tab`, `element` and a listed `click`, `focus` or `type` operation. Foreground browser input and clipboard access are separate opt-ins.
+- Use `action:"browser"` for debugging-enabled Chromium: `operation:"tabs"`, then `"find"` with `tab` and a `control` filter (name, automationId or role). Only matching elements are returned, at most 20 per query; no page dump. For a `dom:` element, use `browser` (not `control`) with `window`, `tab`, `element` and a listed `click`, `focus` or `type` operation. Foreground browser input and clipboard access are separate opt-ins.
 
 ## Quick start
 

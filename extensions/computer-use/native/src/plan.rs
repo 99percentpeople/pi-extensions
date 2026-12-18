@@ -1,4 +1,4 @@
-use crate::protocol::{Action, Chord, Motion, Rect, Request, Step, Window};
+use crate::protocol::{Action, Chord, Motion, Rect, Request, Step, Trajectory, Window};
 use anyhow::{Result, bail, ensure};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,42 @@ impl Motion {
                 .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1)
     }
 
+    // Quadratic Bézier control point relative to the chord midpoint. Keep
+    // all three points on one screen: its convex hull then bounds the path.
+    // Try the opposite side near an edge, otherwise retain straight travel.
+    fn bend(&self, from: (i16, i16), to: (i16, i16), monitors: &[Rect]) -> (f64, f64) {
+        if matches!(self.trajectory, Trajectory::Straight) {
+            return (0.0, 0.0);
+        }
+        let (x, y) = (f64::from(from.0), f64::from(from.1));
+        let (dx, dy) = (f64::from(to.0) - x, f64::from(to.1) - y);
+        let distance = dx.hypot(dy);
+        if distance < 30.0 {
+            return (0.0, 0.0);
+        }
+        // Peak deviation is half the control offset: 8% of travel, at most 64 px.
+        let scale = 0.16_f64.min(128.0 / distance);
+        for m in monitors {
+            let screen = std::slice::from_ref(m);
+            if !contains(screen, from.0, from.1) || !contains(screen, to.0, to.1) {
+                continue;
+            }
+            let inside = |v: f64, start: i16, size: u16| {
+                v >= f64::from(start)
+                    && v <= (f64::from(start) + f64::from(size) - 1.0).min(f64::from(i16::MAX))
+            };
+            for s in [scale, -scale, scale / 2.0, -scale / 2.0] {
+                let offset = (-dy * s, dx * s);
+                if inside(x + dx / 2.0 + offset.0, m.x, m.width)
+                    && inside(y + dy / 2.0 + offset.1, m.y, m.height)
+                {
+                    return offset;
+                }
+            }
+        }
+        (0.0, 0.0)
+    }
+
     // Follow the host's schedule from the live pointer, skipping gaps between
     // displays. Each platform's wait checks for cancellation and a revoked lease.
     pub fn play(
@@ -37,11 +73,13 @@ impl Motion {
         if dx.hypot(dy) < f64::from(self.min_distance) {
             return Ok(());
         }
+        let (bx, by) = self.bend(from, to, monitors);
         let start = Instant::now();
         let at = |us: u32| start + Duration::from_micros(us.into());
         for &(us, t) in &self.samples {
-            let px = (x + dx * t).round() as i16;
-            let py = (y + dy * t).round() as i16;
+            let weight = 2.0 * t * (1.0 - t);
+            let px = (x + dx * t + bx * weight).round() as i16;
+            let py = (y + dy * t + by * weight).round() as i16;
             if contains(monitors, px, py) {
                 frame(at(us), Some((px, py)))?;
             }
@@ -141,7 +179,7 @@ impl Request {
                     if let Some(previous) = seen.insert(&w.id, w) {
                         ensure!(previous == w, "Conflicting window snapshots");
                     } else if let Err(e) = check(w) {
-                        bail!("Step {}: {e}", i + 1);
+                        bail!("Step {}: preflight failed before any input: {e}", i + 1);
                     }
                 }
                 ensure!(
@@ -428,6 +466,7 @@ mod tests {
     #[test]
     fn apply_host_offsets_from_live_pointer_without_crossing_monitor_gaps() {
         let mut motion = Motion {
+            trajectory: Trajectory::Straight,
             samples: vec![(0, 0.25), (15, 0.5), (40, 0.75)],
             end_us: 70,
             min_distance: 8,
@@ -467,6 +506,75 @@ mod tests {
         assert!(!motion.valid());
         motion.samples[1] = (15, 1.1);
         assert!(!motion.valid());
+    }
+
+    #[test]
+    fn curve_preserves_times_and_endpoints_and_bends_inward_at_edges() {
+        let mut wire = json!({"samples":[[0,0.0],[50,0.5],[100,1.0]],"endUs":100,"minDistance":0});
+        let screen = Rect {
+            x: -1000,
+            y: -200,
+            width: 1600,
+            height: 600,
+        };
+        let track = |wire: &serde_json::Value, y| {
+            let path: Motion = serde_json::from_value(wire.clone()).unwrap();
+            let mut frames = vec![];
+            path.play((-900, y), (100, y), &[screen], |at, p| {
+                frames.push((at, p));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(frames.len(), 4);
+            assert_eq!(frames[0].1, Some((-900, y)));
+            assert_eq!(frames[2].1, Some((100, y)));
+            assert_eq!(frames[3].1, None);
+            assert_eq!(frames[1].0 - frames[0].0, Duration::from_micros(50));
+            assert_eq!(frames[3].0 - frames[0].0, Duration::from_micros(100));
+            frames[1].1.unwrap()
+        };
+        assert_eq!(track(&wire, 0), (-400, 0));
+        wire["trajectory"] = "curve".into();
+        assert_eq!(track(&wire, -200), (-400, -136));
+        assert_eq!(track(&wire, 399), (-400, 335));
+        wire["trajectory"] = "straight".into();
+        assert_eq!(track(&wire, 399), (-400, 399));
+        wire["trajectory"] = "invalid".into();
+        assert!(serde_json::from_value::<Motion>(wire).is_err());
+    }
+
+    #[test]
+    fn curve_uses_live_direction_and_falls_back_for_short_or_cross_screen_paths() {
+        let path = Motion {
+            trajectory: Trajectory::Curve,
+            samples: vec![(0, 0.5)],
+            end_us: 100,
+            min_distance: 0,
+        };
+        let left = Rect {
+            x: -500,
+            y: 0,
+            width: 500,
+            height: 500,
+        };
+        let right = Rect { x: 0, ..left };
+        let screens = [left, right];
+        assert_eq!(path.bend((100, 100), (100, 200), &screens), (-16.0, 0.0));
+        assert_eq!(path.bend((100, 100), (101, 101), &screens), (0.0, 0.0));
+        assert_eq!(path.bend((-100, 100), (100, 100), &screens), (0.0, 0.0));
+        assert_eq!(
+            path.bend((0, 0), (400, 0), &[Rect { height: 1, ..right }]),
+            (0.0, 0.0)
+        );
+        let mut calls = 0;
+        assert!(
+            path.play((100, 100), (100, 200), &screens, |_, _| {
+                calls += 1;
+                bail!("cancelled")
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]

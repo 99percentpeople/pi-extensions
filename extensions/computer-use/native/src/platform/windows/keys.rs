@@ -27,8 +27,51 @@ pub enum Keys<'a> {
     Text(&'a str),
 }
 
+// Only explicit modified letters on a confirmed Blender surface use physical
+// scan codes. Keep text, navigation, clipboard shortcuts and other apps on
+// their original path. Never mix representations within a single shortcut.
+pub fn scan_candidate(keys: &[u16]) -> bool {
+    keys.split_last().is_some_and(|(&letter, mods)| {
+        (VK_A..=VK_Z).contains(&letter)
+            && mods.contains(&VK_SHIFT)
+            && mods
+                .iter()
+                .all(|k| matches!(*k, VK_CONTROL | VK_SHIFT | VK_MENU))
+    })
+}
+
+pub fn mapped_scans(keys: &[u16], mut map: impl FnMut(u16) -> Option<u16>) -> Option<Vec<u16>> {
+    if !scan_candidate(keys) {
+        return None;
+    }
+    keys.iter()
+        .map(|&vk| map(vk).filter(|s| (1..=0x7f).contains(s)))
+        .collect()
+}
+
+fn scan_event(scan: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wScan: scan,
+                dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                ..Default::default()
+            },
+        },
+    }
+}
+
 impl Keys<'_> {
-    pub fn send(self, mut dispatch: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
+    pub fn send(self, dispatch: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
+        self.send_with_scans(None, dispatch)
+    }
+
+    pub fn send_with_scans(
+        self,
+        scans: Option<&[u16]>,
+        mut dispatch: impl FnMut(&[INPUT]) -> usize,
+    ) -> Result<()> {
         let mut events = Vec::new();
         match self {
             Self::Text(text) => {
@@ -37,8 +80,14 @@ impl Keys<'_> {
                 }
             }
             Self::Chord(keys) => {
-                events.extend(keys.iter().map(|&k| key(k, 0, false)));
-                events.extend(keys.iter().rev().map(|&k| key(k, 0, true)));
+                if let Some(codes) = scans {
+                    ensure!(codes.len() == keys.len(), "Incomplete shortcut mapping");
+                    events.extend(codes.iter().map(|&s| scan_event(s, false)));
+                    events.extend(codes.iter().rev().map(|&s| scan_event(s, true)));
+                } else {
+                    events.extend(keys.iter().map(|&k| key(k, 0, false)));
+                    events.extend(keys.iter().rev().map(|&k| key(k, 0, true)));
+                }
             }
         }
         let n = dispatch(&events);
@@ -93,6 +142,21 @@ pub fn typing(mut text: &str, delay: u16) -> impl Iterator<Item = (Keys<'_>, u16
         let pause = requested.max(if enter { 50 } else { minimum });
         Some((keys, pause))
     })
+}
+
+/// Excel can replace the focused grid receiver after the first dispatch.
+/// Reject the entire multi-packet edit before yielding even the first packet.
+pub fn guarded_typing(
+    text: &str,
+    delay: u16,
+    excel_cell: impl FnOnce() -> bool,
+) -> Result<impl Iterator<Item = (Keys<'_>, u16)>> {
+    if typing(text, delay).nth(1).is_some() && excel_cell() {
+        bail!(
+            "Excel cell would switch to an editor mid-input. No text sent. Use F2, check the editor and selection, then type; F2 edits existing contents."
+        );
+    }
+    Ok(typing(text, delay))
 }
 
 /// A canvas that opens a command editor in response to typing may transfer
@@ -192,6 +256,16 @@ mod tests {
             units.extend(part);
         }
         assert_eq!(units, text.encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reject_multi_packet_excel_cell_edits_before_yielding_any_input() {
+        for (text, delay) in [("品名", 0), ("AB", 10), ("A\n", 0)] {
+            let err = guarded_typing(text, delay, || true).err().unwrap();
+            assert!(err.to_string().contains("No text sent. Use F2"));
+            assert_eq!(guarded_typing(text, delay, || false).unwrap().count(), 2);
+        }
+        assert_eq!(guarded_typing("品", 0, || true).unwrap().count(), 1);
     }
 
     #[test]
@@ -304,6 +378,68 @@ mod tests {
         let mut batches = typing(text, 0);
         assert!(matches!(batches.next(), Some((Keys::Text(s), 0)) if s == text));
         assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn shifted_shortcuts_use_only_complete_scan_mappings_and_never_replay() {
+        for plain in [
+            &[VK_D][..],
+            &[VK_CONTROL, VK_Z],
+            &[VK_SHIFT, VK_TAB],
+            &[VK_LWIN, VK_SHIFT, VK_D],
+        ] {
+            assert!(mapped_scans(plain, |_| panic!()).is_none());
+        }
+        let duplicate = [VK_SHIFT, VK_D];
+        assert!(mapped_scans(&duplicate, |vk| (vk != VK_D).then_some(0x2a)).is_none());
+        for invalid in [0, 0xe01d] {
+            assert!(mapped_scans(&duplicate, |_| Some(invalid)).is_none());
+        }
+        for (keys, expected) in [
+            (&duplicate[..], &[0x2a, 0x20][..]),
+            (&[VK_CONTROL, VK_SHIFT, VK_Z], &[0x1d, 0x2a, 0x2c]),
+        ] {
+            let codes = mapped_scans(keys, |vk| match vk {
+                VK_SHIFT => Some(0x2a),
+                VK_CONTROL => Some(0x1d),
+                VK_D => Some(0x20),
+                VK_Z => Some(0x2c),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(codes, expected);
+            let mut calls = 0;
+            let result = Keys::Chord(keys).send_with_scans(Some(&codes), |events| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(events.len(), keys.len() * 2);
+                    for (i, &s) in codes.iter().enumerate() {
+                        let down = record(&events[i]);
+                        let up = record(&events[events.len() - 1 - i]);
+                        assert_eq!(
+                            (down.wVk, down.wScan, down.dwFlags),
+                            (0, s, KEYEVENTF_SCANCODE)
+                        );
+                        assert_eq!(
+                            (up.wVk, up.wScan, up.dwFlags),
+                            (0, s, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
+                        );
+                    }
+                    return keys.len() - 1;
+                }
+                assert_eq!(events.len(), keys.len() - 1);
+                for (event, &s) in events.iter().zip(codes[..keys.len() - 1].iter().rev()) {
+                    let k = record(event);
+                    assert_eq!(
+                        (k.wScan, k.dwFlags),
+                        (s, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
+                    );
+                }
+                events.len()
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 2);
+        }
     }
 
     #[test]
