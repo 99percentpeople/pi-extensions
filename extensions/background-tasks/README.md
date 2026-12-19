@@ -276,9 +276,15 @@ Pi displays background tasks below the editor with their status, duration, and
 optional latest pipe output. The collapsed widget shows only the task totals by
 default, or it can show 1, 3, or 5 prioritized task rows. Running tasks are
 selected before the most recently finished tasks while preserving task order.
-Pi's standard tool expansion shortcut (`Ctrl+O` by default) reveals the complete
-task list. Output previews can be disabled or limited to failures, finished
-pipe tasks, or all pipe tasks. Finished PTY tasks stay compact because their
+Pi's tool shortcut (`app.tools.expand`, default `Ctrl+O`) toggles the complete
+task list and tool results together. In fullscreen mode, click the heading,
+a task row or its output preview to toggle just the widget when the list exceeds
+the collapsed limit. Click a `bg_logs` result to toggle only that call.
+The next global toggle resets these local choices. RPC widgets show a
+plain-text count of hidden tasks instead of interactive hints.
+
+Output previews can be disabled or limited to failures, finished pipe tasks,
+or all pipe tasks. Finished PTY tasks stay compact because their
 final screen remains available through attach or explicit logs.
 
 The header uses separate colors for the total, running, and finished counts so

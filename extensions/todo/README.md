@@ -191,6 +191,12 @@ default):
 - expanded: the complete todo list with status glyphs, task names, and resolved
   prerequisites.
 
+In fullscreen mode, click the **Todo** heading or any visible task row to
+expand or collapse the widget when the list exceeds the collapsed limit.
+Clicking a completed `todo` tool result toggles only that call. Pi's next
+global tool toggle resynchronizes the widget and tool rows. Regular mode
+leaves mouse selection to the terminal.
+
 In RPC mode, the extension sends a plain-text widget compatible with clients
 such as FrostPi. It shows the same collapsed task window and reports how many
 additional tasks are hidden because RPC widgets do not expose Pi's

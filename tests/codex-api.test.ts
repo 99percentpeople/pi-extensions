@@ -774,6 +774,12 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
       renderContext(false, { keyHint: undefined }),
     ));
     assert.match(olderPiCollapsed, /expand tools to view/);
+    const unbound = render(tool.renderResult!(
+      longResult, { expanded: false, isPartial: false }, plainTheme,
+      renderContext(false, { keyText: () => "" }),
+    ));
+    assert.match(unbound, /488 chars/);
+    assert.doesNotMatch(unbound, /to expand|\(\)/);
 
     const expanded = render(tool.renderResult!(
       result,
@@ -1336,6 +1342,12 @@ test("codex_search sends official commands and subscription search settings", as
       renderContext(false, { args, keyHint: undefined }),
     ));
     assert.match(olderPiCollapsed, /2 more results \(expand tools to view\)/);
+    const unbound = render(tool.renderResult!(
+      result, { expanded: false, isPartial: false }, plainTheme,
+      renderContext(false, { args, keyText: () => "" }),
+    ));
+    assert.match(unbound, /2 more results/);
+    assert.doesNotMatch(unbound, /to expand|\(\)/);
     assert.doesNotMatch(collapsedResult, /4\. Source 4|wordlim|Completed/);
     assert.match(collapsedResult, /Search result line 10 \[turn0search0\]/, "unrecognized raw text is preserved alongside metadata cards");
     const hintGuardTheme = {

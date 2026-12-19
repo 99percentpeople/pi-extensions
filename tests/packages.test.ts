@@ -271,6 +271,12 @@ test("root dist contains complete minified publish staging packages", async () =
     assert.equal(stage.private, undefined);
     assert.equal(stage.scripts, undefined);
     assert.equal(stage.piBuild, undefined);
+    // Physical Pi dependencies in compiled ESM can shadow the TUI host's
+    // keybinding registry and AssistantMessageComponent class.
+    for (const peer of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]) {
+      assert.equal(stage.dependencies?.[peer], undefined, `${stage.name} must not install ${peer}`);
+      if (runtime.includes(`"${peer}"`)) assert.ok(stage.peerDependencies?.[peer], `${stage.name}: missing peer ${peer}`);
+    }
     for (const packageName of source.piBuild?.bundlePackages ?? []) {
       assert.equal(stage.dependencies?.[packageName], undefined);
       assert.doesNotMatch(
@@ -379,6 +385,7 @@ test("root dist contains complete minified publish staging packages", async () =
   );
   assert.ok((thinkingStage.files as string[]).includes("model-behaviors.json"));
   assert.ok(sharedStageFiles.includes("sectioned-settings-list.d.ts"));
+  assert.ok(sharedStageFiles.includes("expansion.d.ts"));
 });
 
 test("PowerShell bash tool preserves Pi's built-in timeout and output behavior", async () => {

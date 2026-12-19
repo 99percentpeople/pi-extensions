@@ -27,6 +27,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { supportsTaskWakeups } from "../extensions/background-tasks/wakeups.ts";
 import type { IPty } from "node-pty";
@@ -44,6 +45,11 @@ import backgroundTasks, {
 import { createRealpathRequire } from "../extensions/background-tasks/realpath-require.ts";
 
 initTheme("dark", false);
+const previousKeys = getKeybindings();
+test.before(() => setKeybindings(new KeybindingsManager({
+  ...TUI_KEYBINDINGS, "app.tools.expand": { defaultKeys: "ctrl+o" },
+})));
+test.after(() => setKeybindings(previousKeys));
 
 interface RegisteredTool {
   name: string;
@@ -1724,21 +1730,25 @@ test("background task tools return latest pipe summaries while keeping full outp
   assert.equal(rangeResult.content[0].text, "out");
 
   const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  const keyHint = (id: string, description: string) => {
+    assert.equal(id, "app.tools.expand");
+    return `host-key ${description}`;
+  };
   const collapsedCall = bgLogs.renderCall?.(
     { id: logTaskId, stream: "both", tail: 5 },
     plainTheme,
-    { lastComponent: undefined, expanded: false },
+    { lastComponent: undefined, expanded: false, keyHint },
   );
   assert.ok(collapsedCall);
-  assert.match(stripVTControlCharacters(collapsedCall.render(80).join("\n")), /to expand/);
+  assert.match(stripVTControlCharacters(collapsedCall.render(80).join("\n")), /host-key to expand/);
 
   const expandedCall = bgLogs.renderCall?.(
     { id: logTaskId, stream: "both", tail: 5 },
     plainTheme,
-    { lastComponent: collapsedCall, expanded: true },
+    { lastComponent: collapsedCall, expanded: true, keyHint },
   );
   assert.ok(expandedCall);
-  assert.match(stripVTControlCharacters(expandedCall.render(80).join("\n")), /to collapse/);
+  assert.match(stripVTControlCharacters(expandedCall.render(80).join("\n")), /host-key to collapse/);
 
   const collapsed = bgLogs.renderResult?.(
     logsResult,
@@ -1748,6 +1758,11 @@ test("background task tools return latest pipe summaries while keeping full outp
   );
   assert.ok(collapsed);
   assert.deepEqual(collapsed.render(80), []);
+  const error = bgLogs.renderResult?.(
+    { content: [{ type: "text", text: "Cannot read logs" }] },
+    { expanded: false, isPartial: false }, plainTheme, { isError: true },
+  );
+  assert.match(error.render(80).join("\n"), /Cannot read logs/);
 
   const expanded = bgLogs.renderResult?.(
     logsResult,
@@ -2025,7 +2040,7 @@ test("background task widget renders live state without re-registering every tic
   assert.ok(widgetFactory);
   const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
   let renderRequests = 0;
-  const component = widgetFactory({ requestRender: () => { renderRequests += 1; } }, plainTheme);
+  const component = widgetFactory({ mode: "fullscreen", requestRender: () => { renderRequests += 1; } }, plainTheme);
   const collapsedLines = component.render(200).map((line: string) =>
     stripVTControlCharacters(line).trimEnd()
   );
@@ -2196,7 +2211,7 @@ test("background task widget hides entries until expanded and preserves task ord
   const widgetFactory = widgets.get("bg-tasks-widget");
   assert.ok(widgetFactory);
   const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
-  const component = widgetFactory({ requestRender: () => {} }, plainTheme);
+  const component = widgetFactory({ mode: "fullscreen", requestRender: () => {} }, plainTheme);
   const collapsed = component.render(200).join("\n");
   assert.match(collapsed, /5 background tasks · 2 running · 3 finished.*to expand/);
   for (const name of ["finished-one", "finished-two", "finished-three", "running-four", "running-five"]) {
@@ -2264,12 +2279,21 @@ test("background task settings control collapsed rows and running output preview
     fg: (_color: string, text: string) => text,
     bold: (text: string) => text,
   };
-  const component = widgetFactory({ requestRender: () => {} }, plainTheme);
+  const component = widgetFactory({ mode: "fullscreen", requestRender: () => {} }, plainTheme);
   const collapsed = component.render(200).join("\n");
   assert.match(collapsed, /2 background tasks · 2 running.*to expand/);
   assert.match(collapsed, /settings-second/);
   assert.match(collapsed, /\[stderr\] second output/);
   assert.doesNotMatch(collapsed, /settings-first|first output/);
+  assert.doesNotMatch(collapsed, /click/);
+  const click = { type: "click", button: "left", y: 1, height: 3 };
+  assert.ok(component.handleMouse(click).handled, "clicking a visible task expands the panel");
+  const opened = component.render(200);
+  assert.match(opened[1], /settings-first/);
+  assert.doesNotMatch(opened[0], /click|to collapse/);
+  assert.equal(widgetCtx.ui.getToolsExpanded(), false);
+  assert.ok(component.handleMouse({ ...click, y: 4, height: opened.length }).handled, "output previews belong to the task");
+  assert.doesNotMatch(component.render(200).join("\n"), /settings-first/);
 
   setToolsExpanded(true);
   const expanded = component.render(200).join("\n");
@@ -2371,7 +2395,7 @@ test("background task widget uses serializable lines in RPC mode", async () => {
 
     const widgetLines = widgets.get("bg-tasks-widget");
     assert.ok(Array.isArray(widgetLines));
-    assert.match(widgetLines[0], /^1 background task · 1 running.*to expand$/);
+    assert.equal(widgetLines[0], "1 background task · 1 running · 1 more");
     assert.doesNotMatch(widgetLines[0], /0 finished/);
     assert.equal(widgetLines.length, 1);
     assert.deepEqual(widgetUpdates.at(-1)?.options, { placement: "belowEditor" });
@@ -2389,7 +2413,7 @@ test("background task widget uses serializable lines in RPC mode", async () => {
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(widgets.has("bg-tasks-widget"), true);
   const finishedWidget = widgets.get("bg-tasks-widget");
-  assert.match(finishedWidget[0], /^1 background task · 1 finished.*to collapse$/);
+  assert.equal(finishedWidget[0], "1 background task · 1 finished");
   assert.doesNotMatch(finishedWidget[0], /0 running/);
   assert.match(finishedWidget[1], /^└─ × rpc-build \([a-z0-9]+\) failed \d+s exit=2$/);
   assert.equal(finishedWidget[2], "   └─ [stderr] RPC FINAL ERROR");

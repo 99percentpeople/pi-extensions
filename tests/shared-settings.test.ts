@@ -3,12 +3,18 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, isFocusable, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  CURSOR_MARKER, getKeybindings, isFocusable, KeybindingsManager, setKeybindings,
+  TUI_KEYBINDINGS, visibleWidth, type TUI,
+} from "@earendil-works/pi-tui";
+import {
+  expandableTaskWidget,
   readSettingsNamespace,
   registerExtensionSettings,
   SHARED_SETTINGS_COMMAND,
+  toolExpansionHint,
   writeSettingsNamespace,
 } from "../packages/shared-settings/index.ts";
 import {
@@ -48,6 +54,48 @@ function fakePi(): FakePiResult {
     },
   };
 }
+
+test("task panels show only configured keys and accept fullscreen clicks across visible rows", () => {
+  initTheme("dark", false);
+  const previous = getKeybindings();
+  const bindings = new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } }, {
+    "app.tools.expand": "f6",
+  });
+  setKeybindings(bindings);
+  try {
+    let global = false;
+    const create = (mode: TUI["mode"]) => expandableTaskWidget({ mode } as TUI, {
+      getToolsExpanded: () => global,
+      canExpand: () => true,
+      render: (_width, expanded, hint) => [expanded ? "open" : "closed", stripVTControlCharacters(hint)],
+      dispose() {},
+    });
+    const regular = create("regular");
+    const fullscreen = create("fullscreen");
+    const click = { type: "click", button: "left", x: 1, y: 0, screenX: 1, screenY: 0, width: 80, height: 2,
+      ctrl: false, shift: false, alt: false } as const;
+    assert.deepEqual(regular.render(80), ["closed", "f6 to expand"]);
+    assert.equal(regular.handleMouse?.(click), undefined);
+    assert.deepEqual(fullscreen.render(80), ["closed", "f6 to expand"]);
+    assert.equal(fullscreen.handleMouse?.({ ...click, y: -1 }), undefined);
+    assert.equal(fullscreen.handleMouse?.({ ...click, y: 2 }), undefined);
+    assert.ok(fullscreen.handleMouse?.({ ...click, y: 1 })?.handled);
+    assert.deepEqual(fullscreen.render(80), ["open", ""], "the global key would not collapse this panel");
+    global = true;
+    assert.deepEqual(fullscreen.render(80), ["open", "f6 to collapse"]);
+    bindings.setUserBindings({ "app.tools.expand": [] });
+    assert.deepEqual(regular.render(80), ["open", ""]);
+    assert.deepEqual(fullscreen.render(80), ["open", ""]);
+    assert.ok(fullscreen.handleMouse?.(click)?.handled, "the heading still works without a shortcut");
+    assert.deepEqual(fullscreen.render(80), ["closed", ""]);
+    fullscreen.dispose();
+    assert.equal(fullscreen.handleMouse?.(click), undefined);
+    assert.equal(toolExpansionHint({ keyText: () => "", keyHint: () => assert.fail("unbound key") }), "");
+    assert.equal(toolExpansionHint({}), "expand tools to view");
+  } finally {
+    setKeybindings(previous);
+  }
+});
 
 test("all installed extensions share one /99settings command registration", async () => {
   const runtime = fakePi();

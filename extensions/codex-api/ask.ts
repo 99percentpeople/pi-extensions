@@ -14,6 +14,7 @@ import {
   type TextContent,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { toolExpansionHint } from "@99percentpeople/pi-shared-settings";
 import { Type } from "typebox";
 import { stringEnum } from "./schema.ts";
 import {
@@ -542,9 +543,8 @@ export function registerCodexAskTool(
         ? ` with ${details.provider === "openai" ? "openai/" : ""}${details.model}`
         : "";
       const length = details.outputChars === undefined ? "" : ` · ${details.outputChars.toLocaleString("en-US")} chars`;
-      const expandHint = preview.truncated
-        ? theme.fg("muted", " (") + (context.keyHint?.("app.tools.expand", "to expand") ?? "expand tools to view") + theme.fg("muted", ")")
-        : "";
+      const hint = preview.truncated ? toolExpansionHint(context) : "";
+      const expandHint = hint ? theme.fg("muted", " (") + hint + theme.fg("muted", ")") : "";
       const summary = theme.fg("success", `Codex answered${model}`)
         + theme.fg("muted", length)
         + expandHint;

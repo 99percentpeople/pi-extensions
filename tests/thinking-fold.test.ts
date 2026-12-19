@@ -199,10 +199,25 @@ test("model behavior rules support layered regex matching and deterministic prio
   );
 });
 
-test("empty thinking_start still creates a timed Item before summary text arrives", () => {
-  const source = assistant("", "openai-responses");
-  const display = createThinkingDisplayMessage(source, options, false, 80, 1, streamingDisplay());
-  assert.equal(thinkingText(display), "Thinking 2.5s");
+test("empty thinking_start shows a timer without an empty click target until the first delta", () => {
+  const source = assistant("", "openai-responses", "");
+  const patch = installThinkingFoldPatch(options);
+  try {
+    patch.beginMessage(source, 1_000);
+    patch.tick(3_450);
+    const component = new AssistantMessageComponent(undefined, true);
+    component.updateContent(source, true);
+    assert.deepEqual(renderAssistantLines(component), ["", "Thinking 2.5s"]);
+    component.setHideThinkingBlock(false);
+    assert.deepEqual(renderAssistantLines(component), []);
+    component.setHideThinkingBlock(true);
+    component.updateContent(assistant("Summary", "openai-responses", ""), true);
+    assert.deepEqual(renderAssistantLines(component), ["", "Thinking 2.5s  (ctrl+t to expand)"]);
+    component.updateContent(source, false);
+    assert.deepEqual(renderAssistantLines(component), []);
+  } finally {
+    patch.dispose();
+  }
 });
 
 test("instant summaries receive a minimum cursor visibility window", () => {
@@ -218,6 +233,107 @@ test("actual output events end thinking even when provider thinking_end is late"
   assert.equal(endsThinkingPhase("text_delta"), true);
   assert.equal(endsThinkingPhase("toolcall_start"), true);
   assert.equal(endsThinkingPhase("thinking_end"), true);
+});
+
+test("streamed summaries resume the live tail after empty and completed items without reopening earlier runs", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-thinking-stream-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const handlers = new Map<string, Array<(event: any, ctx: ExtensionContext) => unknown>>();
+  const pi = {
+    registerCommand() {},
+    on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) {
+      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+    },
+  } as unknown as ExtensionAPI;
+  let cursor: string | undefined;
+  const ctx = {
+    mode: "tui", hasUI: true, model: { reasoning: true },
+    sessionManager: { getEntries: () => [] },
+    ui: {
+      theme: { italic: String, fg: (_color: string, value: string) => value },
+      setWorkingMessage(message?: string) { cursor = message; },
+      setHiddenThinkingLabel() {},
+      setWidget() {},
+    },
+  } as unknown as ExtensionContext;
+  const emit = async (name: string, event = {}) => {
+    for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
+  };
+  const component = new AssistantMessageComponent(undefined, true);
+  const message = assistant("", "openai-codex-responses");
+  message.content = [];
+  const frame = () => renderAssistantLines(component).join("\n");
+  const update = async (type: string, contentIndex = message.content.length - 1) => {
+    const partial = structuredClone(message);
+    await emit("message_update", { message: partial, assistantMessageEvent: { type, contentIndex, partial } });
+    component.updateContent(partial, true);
+    assert.deepEqual(partial, message);
+  };
+  process.env.PI_CODING_AGENT_DIR = directory;
+  try {
+    saveThinkingFoldConfig({ ...DEFAULT_THINKING_FOLD_CONFIG, streamingBehavior: "preview" });
+    thinkingFoldExtension(pi);
+    await emit("session_start");
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000 });
+    await emit("message_start", { message });
+    message.content.push({ type: "thinking", thinking: "" });
+    await update("thinking_start");
+    t.mock.timers.tick(300);
+    await update("thinking_end");
+    message.content.push({ type: "thinking", thinking: "" });
+    await update("thinking_start");
+    assert.match(frame(), /Thinking 0\.3s/);
+    message.content[1] = { type: "thinking", thinking: "First summary", thinkingSignature: "fixture" };
+    await update("thinking_delta");
+    assert.match(frame(), /First summary/);
+    t.mock.timers.tick(200);
+    await update("thinking_end");
+    assert.equal(cursor, "First summary", "brief summary stays on the working row");
+    message.content.push({ type: "thinking", thinking: "" });
+    await update("thinking_start");
+    message.content[2] = { type: "thinking", thinking: "Second summary\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6" };
+    await update("thinking_delta");
+    t.mock.timers.tick(1_000);
+    assert.equal(cursor, "Second summary", "the old hold timer cannot replace the new headline");
+    assert.match(frame(), /Thinking 1\.5s.*\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6$/);
+    assert.doesNotMatch(frame(), /row 1|First summary/);
+
+    // Text separates native runs. A late event from the previous one must
+    // not reopen it, stop the new timer or include answer time in either.
+    message.content.push({ type: "text", text: "Between" });
+    await update("text_start");
+    assert.match(frame(), /Thought for 1\.5s.*\n\nBetween$/);
+    t.mock.timers.tick(2_000);
+    message.content.push({ type: "thinking", thinking: "" });
+    await update("thinking_start");
+    assert.match(frame(), /Between\nThinking 0\.0s/);
+    message.content[4] = { type: "thinking", thinking: "Last summary" };
+    await update("thinking_delta");
+    await update("thinking_end", 2);
+    // A 1s interval can fire at 999ms on the wall clock. Don't skip the
+    // whole frame just because the two clocks round differently.
+    const now = Date.now;
+    const skew = t.mock.method(Date, "now", () => now() - 1);
+    t.mock.timers.tick(1_000);
+    skew.mock.restore();
+    assert.match(frame(), /Thought for 1\.5s.*\n\nBetween\nThinking 1\.0s\nLast summary$/);
+    assert.doesNotMatch(frame(), /row 6/);
+    message.content.push({ type: "toolCall", id: "test", name: "test", arguments: {} });
+    await update("toolcall_start");
+    t.mock.timers.tick(2_000);
+    await update("thinking_end", 4);
+    await emit("message_end", { message });
+    component.updateContent(message, false);
+    assert.match(frame(), /Thought for 1\.5s.*\n\nBetween\nThought for 1\.0s/);
+    assert.doesNotMatch(frame(), /Last summary/);
+    component.setHideThinkingBlock(false);
+    assert.match(frame(), /First summary[\s\S]*row 1[\s\S]*Last summary/);
+  } finally {
+    await emit("session_shutdown");
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("trace and summary models without visible reasoning use the normal responding row", async () => {
@@ -239,7 +355,10 @@ test("trace and summary models without visible reasoning use the normal respondi
     mode: "tui",
     hasUI: true,
     model: { reasoning: true },
+    sessionManager: { getEntries: () => [] },
     ui: {
+      setWidget() {},
+      setHiddenThinkingLabel() {},
       setWorkingMessage: (message?: string) => workingMessages.push(message),
       setStatus: (key: string, value?: string) => statuses.push([key, value]),
     },
@@ -250,6 +369,7 @@ test("trace and summary models without visible reasoning use the normal respondi
 
   thinkingFoldExtension(pi);
   try {
+    await emit("session_start", {});
     for (const api of ["openai-completions", "openai-responses"] as const) {
       const message: AssistantMessage = {
         ...assistant("", api),
@@ -275,11 +395,11 @@ test("trace and summary models without visible reasoning use the normal respondi
   );
 });
 
-test("Ctrl+T redraws completed messages while idle and releases the render bridge on shutdown", async () => {
+test("Pi owns thinking visibility, including restored messages, remapped keys and shutdown", async () => {
   const previousKeys = getKeybindings();
   setKeybindings(new KeybindingsManager({
     "app.thinking.toggle": { defaultKeys: "ctrl+t" },
-  }));
+  }, { "app.thinking.toggle": "ctrl+g" }));
   const handlers = new Map<string, Array<(event: any, ctx: ExtensionContext) => unknown>>();
   const pi = {
     registerCommand() {},
@@ -287,18 +407,12 @@ test("Ctrl+T redraws completed messages while idle and releases the render bridg
       handlers.set(name, [...(handlers.get(name) ?? []), handler]);
     },
   } as unknown as ExtensionAPI;
-  let input: ((data: string) => { consume?: boolean } | undefined) | undefined;
   let bridge: (Component & { dispose?(): void }) | undefined;
-  let component: AssistantMessageComponent | undefined;
-  let frame = "";
-  let renders = 0;
-  const tui = {
-    requestRender() {
-      renders++;
-      if (component) frame = renderAssistantLines(component).join("\n");
-    },
-  } as unknown as TUI;
+  const labels: (string | undefined)[] = [];
+  const tui = { mode: "fullscreen", requestRender() {} } as TUI;
   const source = assistant("first reasoning line\nlast reasoning line");
+  const component = new AssistantMessageComponent(source, true);
+  const frame = () => renderAssistantLines(component).join("\n");
   const ctx = {
     mode: "tui", hasUI: true,
     sessionManager: {
@@ -311,51 +425,54 @@ test("Ctrl+T redraws completed messages while idle and releases the render bridg
         bridge = factory?.(tui);
         if (factory) assert.equal(options?.placement, "belowEditor");
       },
-      onTerminalInput(handler: typeof input) {
-        input = handler;
-        return () => { input = undefined; };
+      theme: { italic: String, fg: (_color: string, value: string) => value },
+      setHiddenThinkingLabel(label?: string) {
+        labels.push(label);
+        component.setHiddenThinkingLabel(label ?? "Thinking...");
       },
+      onTerminalInput() { assert.fail("Pi must own keyboard dispatch"); },
     },
   } as unknown as ExtensionContext;
   const emit = async (name: string, event = {}) => {
     for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
   };
+  const original = AssistantMessageComponent.prototype.updateContent;
   thinkingFoldExtension(pi);
   try {
+    assert.equal(AssistantMessageComponent.prototype.updateContent, original);
     await emit("session_start");
     assert.deepEqual(bridge?.render(80), [], "render bridge must not add visible rows");
-    component = new AssistantMessageComponent(source);
-    tui.requestRender();
-    assert.match(frame, /Thought for 1\.0s/);
-    assert.doesNotMatch(frame, /first reasoning line/);
-    const before = renders;
-    assert.equal(input?.("x"), undefined);
-    assert.equal(renders, before);
-    assert.deepEqual(input?.("\x14"), { consume: true });
-    assert.equal(renders, before + 1);
-    assert.match(frame, /first reasoning line/);
-    assert.deepEqual(input?.("\x14"), { consume: true });
-    assert.equal(renders, before + 2);
-    assert.doesNotMatch(frame, /first reasoning line/);
+    assert.match(labels[0]!, /ctrl\+g to expand/);
+    assert.match(frame(), /Thought for 1\.0s  \(ctrl\+g to expand\)/);
+    assert.doesNotMatch(frame(), /first reasoning line|ctrl\+t|click/);
+    getKeybindings().setUserBindings({ "app.thinking.toggle": [] });
+    assert.match(frame(), /Thought for 1\.0s\n/);
+    assert.doesNotMatch(frame(), /ctrl\+|click|to expand/);
+    getKeybindings().setUserBindings({ "app.thinking.toggle": "f7" });
+    assert.match(frame(), /\(f7 to expand\)/);
+    component.setHideThinkingBlock(false);
+    assert.match(frame(), /first reasoning line/);
+    component.setHideThinkingBlock(true);
+    assert.doesNotMatch(frame(), /first reasoning line/);
     // Also cover an actually completed turn without any streaming/loader timer.
     await emit("message_start", { message: source });
     await emit("message_update", {
       message: source,
-      assistantMessageEvent: { type: "thinking_end" },
+      assistantMessageEvent: { type: "thinking_end", contentIndex: 0 },
     });
     await emit("message_end", { message: source });
     await emit("agent_end");
-    const idleRenders = renders;
-    input?.("\x14");
-    assert.equal(renders, idleRenders + 1);
-    assert.match(frame, /first reasoning line/);
-    input?.("\x14");
-    assert.doesNotMatch(frame, /first reasoning line/);
+    component.setHideThinkingBlock(false);
+    assert.match(frame(), /first reasoning line/);
+    component.setHideThinkingBlock(true);
+    assert.doesNotMatch(frame(), /first reasoning line/);
   } finally {
     await emit("session_shutdown");
     setKeybindings(previousKeys);
   }
-  assert.equal(input, undefined);
+  assert.equal(labels.at(-1), undefined);
+  assert.equal(AssistantMessageComponent.prototype.updateContent, original);
+  assert.match(frame(), /Thinking\.\.\./);
   assert.equal(bridge, undefined);
 });
 
@@ -443,7 +560,7 @@ test("markdown is rendered before the trace preview is folded", () => {
       const source = assistant(trace, "openai-completions", "", 10_000 + index);
       patch.beginMessage(source, 1_000);
       patch.tick(3_450);
-      const component = new AssistantMessageComponent(source);
+      const component = new AssistantMessageComponent(source, true);
       const actual = renderAssistantLines(component).slice(1);
       const fullMarkdown = renderThinkingLines(trace.trim());
       assert.deepEqual(actual, [
@@ -488,7 +605,7 @@ test("the folded preview height stays pinned while markdown streams", () => {
   try {
     patch.beginMessage(first, 1_000);
     patch.tick(3_450);
-    const component = new AssistantMessageComponent(first);
+    const component = new AssistantMessageComponent(first, true);
     let previousHeight = 0;
     for (let end = 1; end <= trace.length; end++) {
       component.updateContent(
@@ -520,7 +637,7 @@ test("rendered markdown overflow controls the hint and expansion", () => {
   try {
     patch.beginMessage(source, 1_000);
     patch.tick(3_450);
-    const component = new AssistantMessageComponent(source);
+    const component = new AssistantMessageComponent(source, true);
     const folded = renderAssistantLines(component).slice(1);
     assert.deepEqual(folded, [
       "Thinking 2.5s  (ctrl+t to expand)",
@@ -536,7 +653,7 @@ test("rendered markdown overflow controls the hint and expansion", () => {
       "native invalidation must rebuild from source rather than marker text",
     );
 
-    patch.setExpanded(true);
+    component.setHideThinkingBlock(false);
     const expanded = renderAssistantLines(component).slice(1);
     assert.deepEqual(expanded, nativeTable);
   } finally {
@@ -680,17 +797,16 @@ test("component patch times, folds, preserves expansion across turns, and restor
 
   try {
     patch.beginMessage(source, 1_000);
-    const component = new AssistantMessageComponent(source);
+    const component = new AssistantMessageComponent(source, true);
     patch.tick(3_400);
     const streaming = stripVTControlCharacters(component.render(80).join("\n"));
     assert.match(streaming, /Thinking 2\.4s/);
     assert.doesNotMatch(streaming, /step 1(?:\n|$)/);
     assert.match(streaming, /step 8/);
 
-    patch.setExpanded(true);
+    component.setHideThinkingBlock(false);
     patch.completeMessage(source, 4_700);
     patch.completeMessage(source, 14_700); // Late provider thinking_end must not include answer output.
-    assert.equal(patch.expanded, true, "an explicit expansion survives completion");
     const expanded = stripVTControlCharacters(component.render(80).join("\n"));
     assert.match(expanded, /step 1/);
     assert.match(expanded, /step 8/);
@@ -699,10 +815,10 @@ test("component patch times, folds, preserves expansion across turns, and restor
     patch.beginMessage(nextSource, 5_000);
     const nextComponent = new AssistantMessageComponent(nextSource);
     patch.completeMessage(nextSource, 6_000);
-    assert.equal(patch.expanded, true, "Ctrl+T expansion persists into the next turn");
+    assert.doesNotMatch(renderAssistantLines(nextComponent).join("\n"), /Thought for/);
     assert.match(stripVTControlCharacters(nextComponent.render(80).join("\n")), /next step 1/);
 
-    patch.setExpanded(false);
+    component.setHideThinkingBlock(true);
     const completed = stripVTControlCharacters(component.render(80).join("\n"));
     assert.match(completed, /Thought for 3\.7s/);
     assert.doesNotMatch(completed, /step 8/);
@@ -726,114 +842,115 @@ test("completed preview keeps a truncated tail", () => {
   const patch = installThinkingFoldPatch(disabledOptions);
   try {
     patch.beginMessage(source, 1_000);
-    patch.setExpanded(true);
+    const component = new AssistantMessageComponent(source, true);
     patch.completeMessage(source, 2_000);
-    assert.equal(patch.expanded, true);
+    assert.match(renderAssistantLines(component).join("\n"), /Thought for 1\.0s.*\ntwo\nthree\nfour/);
+    component.setHideThinkingBlock(false);
+    assert.match(renderAssistantLines(component).join("\n"), /one\ntwo\nthree\nfour/);
   } finally {
     patch.dispose();
   }
 });
 
-test("Pi 0.85 mouse-wrapped thinking folds and shares the keyboard expansion state", () => {
-  // Exercise the new layout even when CI installs Pi 0.83.
-  class MouseRegionFixture implements Component {
-    constructor(public child: Component) {}
-    render(width: number) { return this.child.render(width); }
-    invalidate() { this.child.invalidate(); }
-    handleMouse(_event: { type: string; button?: string }): { handled: true } | undefined {
-      throw new Error("native visibility toggle must not fight thinking-fold");
-    }
-  }
-  type Internals = {
-    contentContainer: { children: Component[] };
-    thinkingVisibilityOverrides: Map<number, boolean>;
-  };
-  const prototype = AssistantMessageComponent.prototype;
-  const original = prototype.updateContent;
-  prototype.updateContent = function (message) {
-    original.call(this, message);
-    const children = (this as unknown as Internals).contentContainer.children;
-    for (let index = 0; index < children.length; index++) {
-      const child = children[index];
-      if (child instanceof Markdown &&
-          (child as unknown as { defaultTextStyle?: { italic?: boolean } }).defaultTextStyle?.italic) {
-        children[index] = new MouseRegionFixture(child);
-      }
-    }
-  };
+test("Pi clicks expand only one thinking run; global toggles reset local overrides", () => {
   const patch = installThinkingFoldPatch(options);
-  const source = assistant("one\ntwo\nthree\nfour", "openai-completions", "answer");
+  const source = assistant("first run", "openai-completions", "between");
+  source.content.push({ type: "thinking", thinking: "second run" });
+  const snapshot = structuredClone(source);
+  try {
+    patch.setMessageTiming(source.timestamp, { startedAt: 1_000, completedAt: 3_000 });
+    const component = new AssistantMessageComponent(source, true);
+    const other = new AssistantMessageComponent(source, true);
+    const view = () => renderAssistantLines(component).join("\n");
+    const click = (text: string) => {
+      const lines = renderAssistantLines(component);
+      const y = lines.findIndex(line => line.includes(text));
+      assert.ok(y >= 0);
+      const event = { button: "left", x: 1, y, width: 80, height: lines.length, screenX: 1, screenY: y,
+        shift: false, ctrl: false, alt: false } as const;
+      assert.equal(component.handleMouse({ ...event, type: "drag" }), undefined);
+      assert.ok(component.handleMouse({ ...event, type: "click" })?.handled);
+    };
+    assert.equal(view().match(/Thought for 2\.0s/g)?.length, 2);
+    click("Thought for");
+    component.invalidate();
+    assert.match(view(), /first run[\s\S]*between[\s\S]*Thought for 2\.0s/);
+    assert.doesNotMatch(view(), /second run/);
+    assert.doesNotMatch(renderAssistantLines(other).join("\n"), /first run|second run/);
+    click("first run");
+    assert.doesNotMatch(view(), /first run|second run/);
+    component.setHideThinkingBlock(false);
+    assert.match(view(), /first run[\s\S]*second run/);
+    click("second run");
+    assert.match(view(), /first run[\s\S]*Thought for 2\.0s/);
+    assert.doesNotMatch(view(), /second run|click|to expand/);
+    component.setHideThinkingBlock(true);
+    assert.doesNotMatch(view(), /first run|second run/);
+    assert.deepEqual(source, snapshot);
+  } finally {
+    patch.dispose();
+  }
+});
+
+test("clicking the streaming tail stays expanded through new deltas and completion", () => {
+  const patch = installThinkingFoldPatch(options);
+  const source = assistant("one\ntwo\nthree\nfour", "openai-completions", "");
   try {
     patch.beginMessage(source, 1_000);
-    const component = new AssistantMessageComponent(source, true);
-    const internals = component as unknown as Internals;
-    const overrides = new Map([[0, true]]);
-    internals.thinkingVisibilityOverrides = overrides;
+    const component = new AssistantMessageComponent(undefined, true);
+    component.updateContent(source, true);
+    const lines = renderAssistantLines(component);
+    assert.deepEqual(lines.slice(-3), ["two", "three", "four"]);
+    const y = lines.length - 1;
+    assert.ok(component.handleMouse({ type: "click", button: "left", x: 1, y, width: 80, height: lines.length,
+      screenX: 1, screenY: y, ctrl: false, shift: false, alt: false })?.handled);
+    const next = assistant("one\ntwo\nthree\nfour\nfive", "openai-completions", "");
+    component.updateContent(next, true);
     patch.tick(2_000);
-    assert.equal(internals.thinkingVisibilityOverrides, overrides);
-    const folded = renderAssistantLines(component).join("\n");
-    assert.match(folded, /Thinking 1\.0s/);
-    assert.doesNotMatch(folded, /\bone\b|thinking-fold:/);
-    assert.match(folded, /four/);
-    const click = () => {
-      const region = internals.contentContainer.children.find(
-        (child) => typeof (child as MouseRegionFixture).handleMouse === "function",
-      ) as MouseRegionFixture;
-      assert.ok(region);
-      assert.equal(region.handleMouse({ type: "move" }), undefined);
-      assert.deepEqual(region.handleMouse({ type: "click", button: "left" }), { handled: true });
-    };
-    click();
-    assert.equal(patch.expanded, true);
-    assert.match(renderAssistantLines(component).join("\n"), /one/);
-    click();
-    assert.equal(patch.expanded, false);
-    component.invalidate();
-    assert.equal(renderAssistantLines(component).join("\n"), folded);
-    patch.completeMessage(source, 3_000);
-    assert.match(renderAssistantLines(component).join("\n"), /Thought for 2\.0s/);
-    assert.equal(thinkingText(source), "one\ntwo\nthree\nfour");
+    assert.deepEqual(renderAssistantLines(component), ["", "one", "two", "three", "four", "five"]);
+    patch.completeMessage(next, 3_000);
+    component.updateContent(next, false);
+    assert.equal(renderAssistantLines(component)[1], "one");
+    component.setHideThinkingBlock(true);
+    assert.deepEqual(renderAssistantLines(component), ["", "Thought for 2.0s  (ctrl+t to expand)"]);
   } finally {
     patch.dispose();
-    prototype.updateContent = original;
   }
 });
 
-test("streaming flag survives native updates, timer ticks, toggles, and invalidation", () => {
-  const prototype = AssistantMessageComponent.prototype;
-  const original = prototype.updateContent;
-  const flags: Array<boolean | undefined> = [];
-  prototype.updateContent = function (message, isStreaming?: boolean) {
-    flags.push(isStreaming);
-    (original as (message: AssistantMessage, isStreaming?: boolean) => void).call(this, message, isStreaming);
-  };
-  const patch = installThinkingFoldPatch(options);
+test("timer-only folds never render hidden Markdown or invent a disabled shortcut", () => {
+  const source = assistant("one\ntwo\nthree\nfour", "openai-completions", "");
+  const patch = installThinkingFoldPatch({ ...options, toggleKey: "", streamingBehavior: "collapse" });
+  let calls = 0;
   try {
-    const source = assistant("one\ntwo\nthree\nfour");
-    const component = new AssistantMessageComponent(source);
-    const update = component.updateContent as (message: AssistantMessage, isStreaming?: boolean) => void;
-    update.call(component, source, true);
-    patch.tick();
-    patch.toggle();
-    component.invalidate();
-    assert.deepEqual(flags.slice(-4), [true, true, true, true]);
-    update.call(component, source, false);
-    patch.toggle();
-    component.invalidate();
-    assert.deepEqual(flags.slice(-3), [false, false, false]);
+    patch.beginMessage(source, 1_000);
+    const component = new AssistantMessageComponent(source, true, getMarkdownTheme(), "Thinking...", 1, [
+      markdown => { calls++; return markdown; },
+    ]);
+    patch.tick(3_000);
+    assert.deepEqual(renderAssistantLines(component), ["", "Thinking 2.0s"]);
+    assert.equal(calls, 0);
+    patch.updateOptions({ streamingBehavior: "preview" });
+    assert.deepEqual(renderAssistantLines(component), ["", "Thinking 2.0s", "two", "three", "four"]);
+    assert.equal(calls, 1);
+    patch.tick(4_000);
+    assert.match(renderAssistantLines(component)[1]!, /Thinking 3\.0s/);
+    assert.equal(calls, 1, "ticks should not re-parse unchanged Markdown");
+    component.setHiddenThinkingLabel("");
+    assert.deepEqual(renderAssistantLines(component), [], "an empty native label stays hidden");
   } finally {
     patch.dispose();
-    prototype.updateContent = original;
   }
 });
 
 test("disposing restores native content instead of retaining markers and mouse callbacks", () => {
   const source = assistant("one\ntwo\nthree\nfour");
-  const native = renderAssistantLines(new AssistantMessageComponent(source));
+  const native = renderAssistantLines(new AssistantMessageComponent(source, true));
   const patch = installThinkingFoldPatch(options);
   let component: AssistantMessageComponent;
   try {
-    component = new AssistantMessageComponent(source);
+    patch.beginMessage(source);
+    component = new AssistantMessageComponent(source, true);
     assert.notDeepEqual(renderAssistantLines(component), native);
   } finally {
     patch.dispose();
@@ -858,7 +975,8 @@ test("Pi markdown transformers receive the streaming flag and original thinking 
   const patch = installThinkingFoldPatch(options);
   try {
     const source = assistant("one\ntwo\nthree\nfour");
-    const component = new NativeComponent(undefined, false, getMarkdownTheme(), "Thinking...", 1, [
+    patch.beginMessage(source);
+    const component = new NativeComponent(undefined, true, getMarkdownTheme(), "Thinking...", 1, [
       (markdown, context) => {
         seen.push({ markdown, context });
         return markdown.replace("four", "transformed tail");
@@ -879,6 +997,26 @@ test("Pi markdown transformers receive the streaming flag and original thinking 
     assert.ok(seen.every((item) => item.context.isStreaming === false));
   } finally {
     patch.dispose();
+  }
+});
+
+test("disposing leaves a later extension's update wrapper intact", () => {
+  const prototype = AssistantMessageComponent.prototype;
+  const native = prototype.updateContent;
+  const patch = installThinkingFoldPatch(options);
+  const decorated = prototype.updateContent;
+  const later: typeof native = function (this: AssistantMessageComponent, message, streaming) {
+    decorated.call(this, message, streaming);
+  };
+  try {
+    prototype.updateContent = later;
+    patch.dispose();
+    assert.equal(prototype.updateContent, later);
+    assert.deepEqual(renderAssistantLines(new AssistantMessageComponent(assistant("preview", "openai-responses", ""), true)),
+      ["", "Thinking..."]);
+  } finally {
+    patch.dispose();
+    prototype.updateContent = native;
   }
 });
 

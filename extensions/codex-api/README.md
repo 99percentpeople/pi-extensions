@@ -112,6 +112,10 @@ model. Recorded token usage is not a quota snapshot or evidence of API-key billi
 
 ## Search output
 
+Use Pi's tool shortcut (`app.tools.expand`, default `Ctrl+O`) to toggle all
+results, or click a `codex_search` or `codex_ask` result in fullscreen mode
+to toggle just that call. Hints reflect the configured binding.
+
 `codex_search` keeps each result family readable:
 
 - Web and image searches merge raw results with partial metadata into compact

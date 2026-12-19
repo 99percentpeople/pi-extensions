@@ -4,10 +4,16 @@ Fold long, streaming reasoning blocks into a small live preview in Pi's TUI.
 The preview follows the latest terminal-visible lines instead of letting a
 reasoning trace continuously grow upward.
 
-During thinking you see a compact tail preview with a live timer; afterwards
-it collapses to `Thought for 12.3s`. Press `Ctrl+T` anytime to expand the full
-reasoning trace. Behavior is tunable in `/99settings` (fold depth, while/
-after-thinking strategies).
+**If Pi shows full thinking, press `Ctrl+T` once to switch to the folded view.**
+Pi remembers this choice (`hideThinkingBlock`). The extension adds a timer and
+live tail to the folded view, then shows `Thought for 12.3s` on completion.
+Click a block in fullscreen mode to toggle just that block.
+
+For a five-line preview on **Codex** as well as trace models, choose
+`/99settings` → **Thinking Fold** → **While thinking** → **Preview** and leave
+**Fold after lines** at 5.
+**Auto** shows summary headlines on the working row instead of previewing them.
+A preview can only show text the provider has already sent.
 
 ## Demo
 
@@ -72,23 +78,25 @@ Additional behavior:
   that model-aware choice.
 - **After thinking** defaults to `auto`, which hides completed content for both
   summaries and traces. Explicit `collapse`, `preview`, and `full` override it.
-- An empty Pi `thinking_start` still creates the timed Item. If a provider emits
-  its entire summary immediately before `thinking_end`, the cursor keeps that
-  headline visible for at least one second before `Responding…`.
+- An empty `thinking_start` shows a timer until the first visible text arrives.
+  Adjacent thinking items resume the same timer and preview, even after an
+  empty item. Thinking after text or a tool call gets a separate timer and
+  leaves earlier runs in their completed state.
+- If a provider emits its entire summary immediately before `thinking_end`,
+  the cursor keeps that headline visible for at least one second before
+  `Responding…`.
 - Models that expose neither a trace nor a summary transition directly to the
   normal `Responding...` working row without an extra availability warning.
-- `Ctrl+T` (or the configured `app.thinking.toggle` binding) switches between
-  the folded view and complete reasoning blocks. Its expansion hint appears
-  only when content is actually hidden: by a `collapse` strategy, or because a
-  thinking block exceeds the configured fold threshold. The chosen state
-  persists across later turns until `Ctrl+T` is pressed again. Toggling requests
-  an immediate TUI redraw, including after the conversation has finished or a
-  completed session has been restored. On Pi 0.85+,
-  clicking a thinking block in fullscreen mode toggles the same global state.
-- `Ctrl+O` keeps its native Pi behavior and only expands tools and other
-  expandable UI content.
+- Pi's `app.thinking.toggle` (default `Ctrl+T`) switches the whole transcript
+  between the folded and native full views, including restored messages. The
+  extension respects the saved setting and does not intercept keyboard input.
+- In fullscreen mode, click a timer, preview, or expanded thinking block to
+  toggle just that run. The next global toggle resets individual overrides.
+  The shortcut appears only when it can reveal hidden content. Regular
+  terminal mode leaves mouse selection to the terminal.
+- Pi's tool shortcut (default `Ctrl+O`) does not change thinking visibility.
 
-The extension changes display-only message copies. Original assistant messages,
+The extension changes only the TUI presentation. Original assistant messages,
 reasoning signatures, session persistence, and model context are not modified.
 No extra session entries are added. After a reload, old durations are
 reconstructed from Pi's message timestamps and are therefore approximate.
@@ -203,19 +211,14 @@ data declarative and leaves provider/model names out of rendering code.
 
 ## Compatibility
 
-Pi currently exports `AssistantMessageComponent` but does not provide an
-extension hook for replacing normal assistant-message rendering. This package
-therefore installs a guarded compatibility patch around the component's public
-`updateContent()` method. It lets Pi create its native thinking `Markdown`
-component, then wraps that display-only child so `render(width)` is evaluated
-before its output is folded. The patch prevents duplicates across reloads and
-restores the original method during session shutdown.
+Pi handles visibility, keyboard shortcuts, and per-block mouse clicks.
+`ctx.ui.setHiddenThinkingLabel()` provides one static label for the entire
+transcript. For per-message timers and Markdown previews, the extension also
+wraps `AssistantMessageComponent.updateContent()` in TUI sessions. It decorates
+Pi's hidden labels without changing visibility or replacing native click
+behavior. Expanded runs render normally. Preview content uses Pi's own Markdown
+rendering, including transformers and the streaming flag.
 
-The package is tested against Pi 0.83.0 and 0.85.1. It supports both direct
-thinking `Markdown` children and the `MouseRegion` wrappers introduced in 0.85,
-and preserves the native `isStreaming` argument for Markdown transformers.
-Shutdown restores native content and mouse handlers on existing components.
-If the public component API is missing, the extension disables itself and reports
-a warning. If Pi changes only the
-internal child layout, an affected message safely falls back to complete native
-rendering instead of exposing markers or modifying source content.
+The dynamic labels rely on Pi's `MouseRegion` layout, tested with Pi 1.5.0
+and 1.10.0. An unrecognized layout keeps Pi's native output. Session shutdown
+restores the original method and label. RPC and print mode use no patch.

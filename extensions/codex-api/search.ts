@@ -7,6 +7,7 @@ import {
   type ExtensionContext,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
+import { toolExpansionHint } from "@99percentpeople/pi-shared-settings";
 import { Type } from "typebox";
 import { createCodexApiClient, type CodexApiClient } from "./client.ts";
 import type { CodexApiConfig } from "./config.ts";
@@ -717,7 +718,7 @@ export function registerCodexSearchTool(
         display = { ...display, documents: parsed?.kind === "mixed" || parsed?.kind === "document"
           ? parsed.documents : undefined };
       }
-      const expandHint = context.keyHint?.("app.tools.expand", "to expand") ?? "expand tools to view";
+      const expandHint = expanded ? undefined : toolExpansionHint(context);
       const displayLines = formatCodexSearchDisplay(display, expanded, expandHint);
       displayLines.push(...[...new Set(hints)]
         .map((hint) => ({ role: "warning" as const, text: hint })));

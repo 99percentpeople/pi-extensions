@@ -33,7 +33,7 @@ Run `/reload` in Pi, then `/computer status` to check the target.
 | `/computer start +clipboardRead +clipboardWrite +paste` | Enable clipboard operations, including reading text into the session |
 | `/computer stop` | Stop and block further access until you resume |
 
-Desktop access starts automatically on first use. Press **Esc** on the controlled desktop to stop while the indicator is visible. **Ctrl+O** expands results and screenshots in Pi.
+Desktop access starts automatically on first use. Press **Esc** on the controlled desktop to stop while the indicator is visible. In Pi, click a result in fullscreen mode to expand its details and screenshots, or use the tool shortcut (default **Ctrl+O**) to toggle all results.
 
 Set defaults in `/99settings` → **Computer Use** → **Permissions**. Scope is fixed at session start; stop before changing it. `clipboardRead`, `clipboardWrite`, `paste` and `browserInput` are off by default. Clipboard `read` exposes text to the model and session history. `status` reports formats only. `copy` replaces the target clipboard with the selection, `paste` uses its existing contents, and `clear` removes all formats. These operations do not return the contents. For supplied text, use `type` with `method: "paste"`, standalone or in a sequence. This needs only `+paste` with keyboard enabled. Feature switches apply to this tool, not other tools or applications.
 

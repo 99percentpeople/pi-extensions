@@ -1,9 +1,5 @@
-import {
-  keyHint,
-  keyText,
-  type ExtensionContext,
-  type Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { expandableTaskWidget } from "@99percentpeople/pi-shared-settings";
 import { truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import {
   DEFAULT_BACKGROUND_TASKS_CONFIG,
@@ -142,7 +138,7 @@ function shouldShowOutputPreview(
   return task.status === "failed";
 }
 
-function renderWidgetLines(theme?: Theme, width = MAX_DISPLAY_LOG_CHARS, expanded = false): string[] {
+function renderWidgetLines(theme?: Theme, width = MAX_DISPLAY_LOG_CHARS, expanded = false, hint = ""): string[] {
   const visible = getVisibleTasks();
   const displayed = expanded
     ? visible
@@ -197,12 +193,7 @@ function renderWidgetLines(theme?: Theme, width = MAX_DISPLAY_LOG_CHARS, expande
     }
   }
 
-  const hintDescription = expanded ? "to collapse" : "to expand";
-  const hint = visible.length > backgroundTasksConfig.collapsedTaskLimit
-    ? theme
-      ? theme.fg("muted", " · ") + keyHint("app.tools.expand", hintDescription)
-      : ` · ${keyText("app.tools.expand")} ${hintDescription}`
-    : "";
+  const hiddenCount = visible.length - displayed.length;
   const title = `${visible.length} background task${visible.length === 1 ? "" : "s"}`;
   const statusParts = [
     ...(runningCount > 0 ? [{ color: "warning" as const, text: `${runningCount} running` }] : []),
@@ -214,8 +205,8 @@ function renderWidgetLines(theme?: Theme, width = MAX_DISPLAY_LOG_CHARS, expande
   const header = theme
     ? theme.fg("accent", theme.bold(title)) +
       statusParts.map(({ color, text }) => theme.fg("muted", " · ") + theme.fg(color, text)).join("") +
-      hint
-    : [title, ...statusParts.map(({ text }) => text)].join(" · ") + hint;
+      (hint ? theme.fg("muted", " · ") + hint : "")
+    : [title, ...statusParts.map(({ text }) => text)].join(" · ") + (hiddenCount ? ` · ${hiddenCount} more` : "");
   const rendered = [header, ...lines];
   return rendered.map((line) => truncateToWidth(line, width, "…"));
 }
@@ -244,17 +235,14 @@ export function updateWidget(): void {
         WIDGET_KEY,
         (tui, theme) => {
           widgetTui = tui;
-          return {
-            render: (width: number) => renderWidgetLines(
-              theme,
-              width,
-              uiCtx?.ui.getToolsExpanded() ?? false,
-            ),
-            invalidate: () => {},
+          return expandableTaskWidget(tui, {
+            getToolsExpanded: () => uiCtx?.ui.getToolsExpanded() ?? false,
+            canExpand: () => tasks.size > backgroundTasksConfig.collapsedTaskLimit,
+            render: (width, expanded, hint) => renderWidgetLines(theme, width, expanded, hint),
             dispose: () => {
               if (widgetTui === tui) widgetTui = null;
             },
-          };
+          });
         },
         { placement: "belowEditor" },
       );

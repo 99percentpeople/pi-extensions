@@ -12,8 +12,9 @@ import { after, before, test } from "node:test";
 import { PNG } from "pngjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { initTheme, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
+import { initTheme, ToolExecutionComponent, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import xterm from "@xterm/headless";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
 import { unixCache } from "../extensions/computer-use/binary.ts";
@@ -1545,12 +1546,61 @@ test("automatic probe failures still warn and TUI folds screenshots without losi
   assert.equal(msg.content.length, 2);
   assert.equal(msg.content[1].data, result.details.screenshot);
   assert.equal(result.content.length, 1);
-  const render = (expanded: boolean) => h.tool.renderResult(result, { expanded }, { fg: (_: string, s: string) => s },
-    { keyHint: () => "ctrl+o", showImages: false }).render(100).join("\n");
-  assert.match(render(false), /80×60.*ctrl\+o/);
+  const render = (expanded: boolean, key = "f6") => h.tool.renderResult(result, { expanded }, { fg: (_: string, s: string) => s },
+    { keyText: () => key, keyHint: () => `${key} to expand`, showImages: false }).render(100).join("\n");
+  assert.match(render(false), /80×60.*f6 to expand/);
+  assert.doesNotMatch(render(false, ""), /to expand|\(\)/);
   assert.doesNotMatch(render(false), /mapping/);
   assert.match(render(true), /mapping/);
   assert.ok(!render(true).includes(result.details.screenshot));
+});
+
+test("truncated computer rows keep Pi's background through the ellipsis and right padding", async t => {
+  initTheme("dark", false);
+  const h = harness();
+  t.after(h.shutdown);
+  const args = { action: "sequence", steps: Array(13).fill({ action: "click" }) };
+  const row = new ToolExecutionComponent("computer", "test", args, {}, h.tool, { requestRender() {} } as TUI, h.ctx.cwd);
+  const terminal = new xterm.Terminal({ cols: 80, rows: 8, allowProposedApi: true });
+  t.after(() => terminal.dispose());
+  for (const isError of [true, false]) {
+    const text = isError ? "Step 3: Window changed. Check the target before retrying."
+      : JSON.stringify({ window: { title: "窗口".repeat(12) } });
+    row.updateResult({ isError, content: [{ type: "text", text }] });
+    for (const width of [5, 15, 37]) {
+      const lines = row.render(width);
+      assert.ok(lines.every(line => visibleWidth(line) <= width));
+      assert.equal(lines.filter(line => line.includes("...")).length, width === 37 ? 1 : 2);
+      await new Promise<void>(resolve => terminal.write("\x1b[2J\x1b[H" + lines.join("\r\n"), resolve));
+      // The left margin is painted by Pi's Box, independently of the renderer.
+      for (const [y, line] of lines.entries()) {
+        if (!line.includes("...")) continue;
+        const cells = terminal.buffer.active.getLine(y)!;
+        const margin = cells.getCell(0)!;
+        assert.ok(!margin.isBgDefault());
+        for (let x = 1; x < width; x++) {
+          assert.equal(cells.getCell(x)!.getBgColor(), margin.getBgColor(), `width ${width}, row ${y}, column ${x}`);
+        }
+      }
+    }
+  }
+});
+
+test("collapsed validation errors keep the reason, not the arguments or a partial shortcut", t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const text = 'Validation failed for tool "computer":\n  - set: unknown field\n\nReceived arguments:\n{"set":"example"}';
+  const render = (expanded: boolean, message = text) => h.tool.renderResult({ content: [{ type: "text", text: message }] }, { expanded },
+    { fg: (_: string, s: string) => s }, { isError: true, keyHint: () => "f6 to expand" });
+  const summary = render(false);
+  const reason = "Validation failed: set: unknown field";
+  assert.deepEqual(summary.render(80), [reason + "  f6 to expand"]);
+  assert.deepEqual(summary.render(43), [reason]);
+  assert.deepEqual(summary.render(15), ["Validation f..."]);
+  assert.deepEqual(summary.render(80), [reason + "  f6 to expand"]);
+  assert.equal(render(true).render(80).map((line: string) => line.trimEnd()).join("\n"), text);
+  const wide = render(false, "中文😀".repeat(12));
+  for (let width = 1; width <= 80; width++) assert.ok(visibleWidth(wide.render(width)[0]) <= width);
 });
 
 test("collapsed sequence keeps both ends on resize, counts only omitted steps and hides literal text", t => {

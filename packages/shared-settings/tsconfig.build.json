@@ -8,5 +8,5 @@
     "rootDir": ".",
     "outDir": "../../dist/shared-settings"
   },
-  "include": ["index.ts", "sectioned-settings-list.ts"]
+  "include": ["index.ts", "sectioned-settings-list.ts", "expansion.ts"]
 }

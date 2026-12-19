@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import type { Args } from "./computer.ts";
@@ -5,6 +6,12 @@ import { chord } from "./keyboard.ts";
 
 const arrow = " → ";
 export const stepCount = (count: number) => `${count} step${count === 1 ? "" : "s"}`;
+
+// Pi inserts full ANSI resets around the ellipsis even for plain input.
+// Remove them before styling so the enclosing tool box keeps its background.
+export function truncatePlain(text: string, width: number): string {
+  return stripVTControlCharacters(truncateToWidth(text, width));
+}
 
 // Show the original gesture, not its expanded wire steps. Arguments may
 // still be streaming; never render literal text, coordinates or focus IDs.
@@ -21,7 +28,8 @@ function label(step: NonNullable<Args["steps"]>[number]) {
 }
 
 export function sequenceCall(steps: NonNullable<Args["steps"]>, suffix: string, theme: Theme, expanded: boolean): Component {
-  const prefix = theme.fg("toolTitle", theme.bold("computer")) + " " + theme.fg("accent", "sequence ");
+  const title = theme.fg("toolTitle", theme.bold("computer")) + " ";
+  const prefix = title + theme.fg("accent", "sequence ");
   const labels = steps.map(label);
   const full = labels.join(arrow);
   if (expanded) return new Text(prefix + theme.fg("accent", full + suffix), 0, 0);
@@ -57,6 +65,7 @@ export function sequenceCall(steps: NonNullable<Args["steps"]>, suffix: string, 
   return {
     invalidate() {},
     render(width) {
+      if (width <= visibleWidth(title)) return [theme.fg("toolTitle", theme.bold(truncatePlain("computer", width)))];
       const available = width - visibleWidth(prefix);
       let preview = fit(available - visibleWidth(suffix));
       let tail = suffix;
@@ -64,8 +73,8 @@ export function sequenceCall(steps: NonNullable<Args["steps"]>, suffix: string, 
         preview = fit(available);
         if (preview !== total || visibleWidth(total + suffix) > available) tail = "";
       }
-      const title = available < visibleWidth(preview) ? theme.fg("toolTitle", theme.bold("computer")) + " " : prefix;
-      return [truncateToWidth(title + theme.fg("accent", preview + tail), width)];
+      const heading = available < visibleWidth(preview) ? title : prefix;
+      return [heading + theme.fg("accent", truncatePlain(preview + tail, width - visibleWidth(heading)))];
     },
   };
 }

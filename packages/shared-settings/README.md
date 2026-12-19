@@ -14,7 +14,9 @@ It provides:
   nested option submenus that restore the parent selection, with stable layout
   height while navigating;
 - type-to-search filtering in the main menu and every submenu, using Pi's input
-  component and fuzzy matching.
+  component and fuzzy matching;
+- tool hints formatted by Pi's render context and shared task widgets that
+  follow global tool expansion while supporting independent fullscreen clicks.
 
 This package is installed automatically as a dependency. It is not a Pi
 extension and does not declare its own `pi.extensions` entry.

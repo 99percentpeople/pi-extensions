@@ -60,8 +60,8 @@ test app with a **Preview** checkbox, try:
 > checkbox state. If the control is missing or ambiguous, stop and tell me.
 
 **Stop at any time** with `/computer stop`, or press **Esc** on the controlled
-desktop when the indicator is visible. Use **Ctrl+O** in Pi to expand a result
-and see the screenshot or full tool response.
+desktop when the indicator is visible. In Pi's fullscreen mode, click a tool
+result to see the screenshot or full response. Click again to collapse it.
 
 For remote use, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote)
 0.8.0 or newer on the Pi host with `pi install npm:@99percentpeople/pi-ssh-remote`.
@@ -92,8 +92,8 @@ full JSON or screenshot. `sequence` shows the ordered operations, keeping the
 first and last steps as space permits. In `click → 3 steps → paste → key`, the
 count is the **omitted middle** only. The outcome counts all completed steps.
 Literal input text is not shown in the step preview.
-Toggle tool output (default **Ctrl+O**) to expand or
-collapse. Expanded images respect Pi's image setting and terminal capabilities.
+Pi's `app.tools.expand` shortcut (default **Ctrl+O**) toggles all results.
+Expanded images respect Pi's image setting and terminal capabilities.
 This display choice does not remove images from the model's recent context or
 from session history. Non-TUI clients still receive standard image blocks.
 

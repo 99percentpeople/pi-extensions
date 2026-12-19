@@ -1,10 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import {
-  keyHint,
-  type ExtensionAPI,
-  type ExtensionContext,
-  type Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { expandableTaskWidget, toolExpansionHint } from "@99percentpeople/pi-shared-settings";
 import { Text, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
@@ -274,10 +270,8 @@ function resolveDraftTodoTasks(
   return toDisplayTasks(drafts);
 }
 
-function renderExpandHint(expanded: boolean, theme: Theme): string {
-  return theme.fg("dim", "  (")
-    + keyHint("app.tools.expand", expanded ? "to collapse" : "to expand")
-    + theme.fg("dim", ")");
+function renderExpandHint(hint: string, theme: Theme): string {
+  return hint ? theme.fg("dim", "  (") + hint + theme.fg("dim", ")") : "";
 }
 
 function renderTodoWidgetForRpc(
@@ -307,6 +301,7 @@ function renderTodoWidget(
   state: TodoState,
   width: number,
   expanded: boolean,
+  hint: string,
   collapsedTaskLimit: number,
   showDependencyNumbers: boolean,
   theme: Theme,
@@ -318,15 +313,13 @@ function renderTodoWidget(
   const displayed = expanded
     ? displayTasks
     : getCollapsedTodoTasks(displayTasks, collapsedTaskLimit);
-  const canExpand = tasks.length > collapsedTaskLimit;
-  const hint = canExpand ? renderExpandHint(expanded, theme) : "";
   const lines = [
     theme.fg(
       "accent",
       theme.bold(`Todo ${completed}/${tasks.length} completed`),
     ) +
       theme.fg("dim", ` rev ${state.revision}`) +
-      hint,
+      renderExpandHint(hint, theme),
   ];
 
   lines.push(...displayed.map((task) =>
@@ -402,21 +395,16 @@ export default function todoExtension(
         WIDGET_KEY,
         (tui: TUI, theme: Theme) => {
           widgetTui = tui;
-          return {
-            render: (width: number) =>
-              renderTodoWidget(
-                state,
-                width,
-                uiContext?.ui.getToolsExpanded() ?? false,
-                config.collapsedTaskLimit,
-                config.showDependencyNumbers,
-                theme,
-              ),
-            invalidate: () => {},
+          return expandableTaskWidget(tui, {
+            getToolsExpanded: () => uiContext?.ui.getToolsExpanded() ?? false,
+            canExpand: () => state.tasks.length > config.collapsedTaskLimit,
+            render: (width, expanded, hint) => renderTodoWidget(
+              state, width, expanded, hint, config.collapsedTaskLimit, config.showDependencyNumbers, theme,
+            ),
             dispose: () => {
               if (widgetTui === tui) widgetTui = undefined;
             },
-          };
+          });
         },
         { placement: "aboveEditor" },
       );
@@ -487,7 +475,7 @@ export default function todoExtension(
       const displayed = context.expanded
         ? tasks
         : getCollapsedTodoTasks(tasks, config.collapsedTaskLimit);
-      const hint = canExpand ? renderExpandHint(context.expanded, theme) : "";
+      const hint = canExpand ? renderExpandHint(toolExpansionHint(context, context.expanded), theme) : "";
       const summary = hasTaskList
         ? theme.fg("accent", `${count} task${count === 1 ? "" : "s"}`)
         : "";

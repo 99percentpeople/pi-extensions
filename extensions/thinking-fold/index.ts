@@ -1,12 +1,11 @@
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { registerExtensionSettings } from "@99percentpeople/pi-shared-settings";
 import {
-  VERSION,
   keyText,
+  VERSION,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { getKeybindings } from "@earendil-works/pi-tui";
 import {
   configToRenderOptions,
   loadThinkingFoldConfig,
@@ -79,25 +78,16 @@ function lineValues(current: number): string[] {
 export default function (pi: ExtensionAPI) {
   let config = loadThinkingFoldConfig();
   let patch: ThinkingFoldPatchHandle | undefined;
-  let removeInputListener: (() => void) | undefined;
   let requestRender: (() => void) | undefined;
   let itemTimer: ReturnType<typeof setInterval> | undefined;
   let summaryHoldTimer: ReturnType<typeof setTimeout> | undefined;
   let thinkingStartedAt: number | undefined;
-  let lastItemTimerSecond = -1;
   let lastWorkingMessage: string | undefined;
   let summaryFirstVisibleAt: number | undefined;
   let holdingSummaryCursor = false;
   let currentAssistant: AssistantMessage | undefined;
-  let sawThinkingInCurrentMessage = false;
+  let thinkingIndex: number | undefined;
   let thinkingCompleted = false;
-  let patchError: string | undefined;
-
-  try {
-    patch = installThinkingFoldPatch(configToRenderOptions(config));
-  } catch (error) {
-    patchError = error instanceof Error ? error.message : String(error);
-  }
 
   const stopItemTimer = () => {
     if (itemTimer) clearInterval(itemTimer);
@@ -114,7 +104,11 @@ export default function (pi: ExtensionAPI) {
     ) {
       return;
     }
-    const label = createThinkingCursorLabel(currentAssistant, patch.options.mode);
+    const item = thinkingIndex === undefined ? undefined : currentAssistant.content[thinkingIndex];
+    const label = item?.type === "thinking" && !item.thinking.trim()
+      ? DEFAULT_THINKING_CURSOR_LABEL
+      : createThinkingCursorLabel(currentAssistant, patch.options.mode);
+    if (label !== DEFAULT_THINKING_CURSOR_LABEL) summaryFirstVisibleAt ??= now;
     if (label === lastWorkingMessage) return;
     lastWorkingMessage = label;
     ctx.ui.setWorkingMessage(label);
@@ -122,18 +116,13 @@ export default function (pi: ExtensionAPI) {
 
   const refreshItemTimer = (now = Date.now()) => {
     if (!patch || thinkingStartedAt === undefined || thinkingCompleted) return;
-    const elapsedSecond = Math.floor(Math.max(0, now - thinkingStartedAt) / 1000);
-    if (elapsedSecond === lastItemTimerSecond) return;
-    lastItemTimerSecond = elapsedSecond;
     patch.tick(now);
     requestRender?.();
   };
 
-  const startItemTimer = (ctx: ExtensionContext) => {
-    if (!patch || itemTimer || ctx.mode !== "tui") return;
-    const now = Date.now();
+  const startItemTimer = (now: number) => {
+    if (itemTimer) return;
     refreshItemTimer(now);
-    renderThinkingCursor(ctx, now);
     itemTimer = setInterval(() => refreshItemTimer(), ITEM_TIMER_INTERVAL_MS);
   };
 
@@ -162,7 +151,7 @@ export default function (pi: ExtensionAPI) {
         "error",
       );
     }
-    if (sawThinkingInCurrentMessage) {
+    if (thinkingIndex !== undefined) {
       lastWorkingMessage = undefined;
       renderThinkingCursor(ctx);
     }
@@ -214,17 +203,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    if (patchError) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(`thinking-fold disabled on Pi ${VERSION}: ${patchError}`, "warning");
-      }
-      return;
-    }
-    if (!patch || ctx.mode !== "tui") return;
-
-    // Terminal input consumed by an extension does not schedule a TUI render.
-    // Capture Pi's live TUI through a zero-row widget factory without replacing
-    // another extension's editor/footer or adding visible UI.
+    if (ctx.mode !== "tui" || patch) return;
+    // Pi handles app.thinking.toggle and per-run clicks. Only the live timer
+    // and changes to preview settings need a redraw request from us.
     ctx.ui.setWidget(RENDER_BRIDGE_WIDGET, (tui) => {
       requestRender = () => tui.requestRender();
       return {
@@ -234,29 +215,35 @@ export default function (pi: ExtensionAPI) {
       };
     }, { placement: "belowEditor" });
 
-    const toggleKey = keyText("app.thinking.toggle") || "ctrl+t";
-    patch.updateOptions({ ...configToRenderOptions(config), toggleKey });
-    restoreTimings(ctx, patch);
-
-    removeInputListener?.();
-    removeInputListener = ctx.ui.onTerminalInput((data) => {
-      if (!patch || !getKeybindings().matches(data, "app.thinking.toggle")) return;
-
-      patch.toggle();
-      requestRender?.();
-      return { consume: true };
-    });
+    // Pi reloads keybindings after session_start. Only the native fallback
+    // label is static; the timer reads the current binding at render time.
+    const readToggleKey = () => keyText("app.thinking.toggle");
+    const toggleKey = readToggleKey();
+    const hint = toggleKey ? `  (${toggleKey} to expand)` : "";
+    try {
+      patch = installThinkingFoldPatch(configToRenderOptions(config), text => {
+        const theme = ctx.ui.theme;
+        return theme.italic(theme.fg("thinkingText", text));
+      }, readToggleKey);
+      restoreTimings(ctx, patch);
+    } catch (error) {
+      patch?.dispose();
+      patch = undefined;
+      ctx.ui.setWidget(RENDER_BRIDGE_WIDGET, undefined);
+      const reason = error instanceof Error ? error.message : String(error);
+      ctx.ui.notify(`thinking-fold using native labels on Pi ${VERSION}: ${reason}`, "warning");
+    }
+    ctx.ui.setHiddenThinkingLabel?.(`${DEFAULT_THINKING_CURSOR_LABEL}${hint}`);
   });
 
   pi.on("message_start", (event, ctx) => {
     if (event.message.role !== "assistant" || ctx.mode !== "tui" || !patch) return;
     currentAssistant = event.message;
-    sawThinkingInCurrentMessage = false;
+    thinkingIndex = undefined;
     thinkingCompleted = false;
     clearSummaryHold();
     summaryFirstVisibleAt = undefined;
     thinkingStartedAt = Date.now();
-    lastItemTimerSecond = -1;
     lastWorkingMessage = undefined;
     patch.beginMessage(event.message, thinkingStartedAt);
     renderThinkingCursor(ctx, thinkingStartedAt);
@@ -266,21 +253,32 @@ export default function (pi: ExtensionAPI) {
     if (event.message.role !== "assistant" || ctx.mode !== "tui" || !patch) return;
     currentAssistant = event.message;
 
-    const hasThinking = event.message.content.some((block) => block.type === "thinking");
-    if (hasThinking) {
-      sawThinkingInCurrentMessage = true;
+    const update = event.assistantMessageEvent;
+    // A provider may finish an earlier item after a new one has begun.
+    if (thinkingIndex !== undefined && "contentIndex" in update && update.contentIndex < thinkingIndex) return;
+    if (update.type === "thinking_start" || update.type === "thinking_delta" || update.type === "thinking_end") {
+      const index = update.contentIndex;
       const now = Date.now();
-      const cursorLabel = createThinkingCursorLabel(event.message, patch.options.mode);
-      if (cursorLabel !== DEFAULT_THINKING_CURSOR_LABEL) summaryFirstVisibleAt ??= now;
-      startItemTimer(ctx);
-      renderThinkingCursor(ctx, now);
+      if (index !== thinkingIndex) {
+        // thinking_end closes an item, not necessarily the whole reply. Pi
+        // groups adjacent items, but text or a tool starts a separate run.
+        const separateRun = index > 0 && event.message.content[index - 1]?.type !== "thinking";
+        if (separateRun) thinkingStartedAt = now;
+        if (thinkingCompleted || separateRun) {
+          thinkingCompleted = false;
+          patch.beginMessage(event.message, thinkingStartedAt, index);
+        }
+        thinkingIndex = index;
+        clearSummaryHold();
+        summaryFirstVisibleAt = undefined;
+      }
+      if (!thinkingCompleted) {
+        startItemTimer(now);
+        renderThinkingCursor(ctx, now);
+      }
     }
 
-    if (
-      sawThinkingInCurrentMessage &&
-      !thinkingCompleted &&
-      endsThinkingPhase(event.assistantMessageEvent.type)
-    ) {
+    if (thinkingIndex !== undefined && !thinkingCompleted && endsThinkingPhase(update.type)) {
       // OpenAI-compatible providers such as DeepSeek may emit thinking_end only
       // after the entire response stream. Freeze the duration as soon as actual
       // text or a tool call begins, then ignore the provider's late event.
@@ -288,9 +286,8 @@ export default function (pi: ExtensionAPI) {
       patch.completeMessage(event.message, completedAt);
       thinkingCompleted = true;
       stopItemTimer();
-      const cursorLabel = createThinkingCursorLabel(event.message, patch.options.mode);
       const holdMs =
-        cursorLabel !== DEFAULT_THINKING_CURSOR_LABEL && summaryFirstVisibleAt !== undefined
+        lastWorkingMessage !== DEFAULT_THINKING_CURSOR_LABEL && summaryFirstVisibleAt !== undefined
           ? remainingSummaryCursorMs(summaryFirstVisibleAt, completedAt)
           : 0;
       if (holdMs > 0) {
@@ -303,10 +300,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (
-      !sawThinkingInCurrentMessage &&
+      thinkingIndex === undefined &&
       ctx.model?.reasoning &&
-      (event.assistantMessageEvent.type === "text_start" ||
-        event.assistantMessageEvent.type === "text_delta")
+      (update.type === "text_start" || update.type === "text_delta")
     ) {
       showResponding(ctx);
     }
@@ -316,6 +312,7 @@ export default function (pi: ExtensionAPI) {
     clearSummaryHold();
     stopItemTimer();
     thinkingStartedAt = undefined;
+    thinkingIndex = undefined;
     summaryFirstVisibleAt = undefined;
     lastWorkingMessage = undefined;
     if (ctx.mode !== "tui") return;
@@ -324,7 +321,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") return;
-    if (patch && sawThinkingInCurrentMessage && !thinkingCompleted) {
+    if (patch && !thinkingCompleted && event.message.content.some(block => block.type === "thinking")) {
       patch.completeMessage(event.message);
     }
     currentAssistant = undefined;
@@ -332,7 +329,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_end", (_event, ctx) => {
-    if (patch && currentAssistant && sawThinkingInCurrentMessage && !thinkingCompleted) {
+    if (patch && currentAssistant && thinkingIndex !== undefined && !thinkingCompleted) {
       patch.completeMessage(currentAssistant);
     }
     currentAssistant = undefined;
@@ -342,17 +339,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", (_event, ctx) => {
     clearSummaryHold();
     stopItemTimer();
-    removeInputListener?.();
-    removeInputListener = undefined;
-    if (ctx.hasUI) {
-      ctx.ui.setWorkingMessage();
-    }
+    if (ctx.mode !== "tui") return;
     patch?.dispose();
     patch = undefined;
-    if (requestRender) {
-      requestRender();
-      ctx.ui.setWidget(RENDER_BRIDGE_WIDGET, undefined);
-    }
+    ctx.ui.setWorkingMessage();
+    ctx.ui.setHiddenThinkingLabel?.();
+    if (requestRender) ctx.ui.setWidget(RENDER_BRIDGE_WIDGET, undefined);
     requestRender = undefined;
   });
 }

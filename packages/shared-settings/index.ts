@@ -259,3 +259,4 @@ export function registerExtensionSettings(
 }
 
 export const SHARED_SETTINGS_COMMAND = COMMAND_NAME;
+export { expandableTaskWidget, toolExpansionHint } from "./expansion.ts";

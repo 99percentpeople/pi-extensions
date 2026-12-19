@@ -3,6 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import {
+  getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, type Component, type TUI,
+} from "@earendil-works/pi-tui";
 import { createAssistantMessageEventStream, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -11,6 +15,7 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  ToolExecutionComponent,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -37,6 +42,12 @@ import {
   type TodoTaskInput,
   writeTodoSnapshot,
 } from "../extensions/todo/state.ts";
+
+const previousKeys = getKeybindings();
+test.before(() => setKeybindings(new KeybindingsManager({
+  ...TUI_KEYBINDINGS, "app.tools.expand": { defaultKeys: "ctrl+o" },
+})));
+test.after(() => setKeybindings(previousKeys));
 
 const initialPlan: TodoTaskInput[] = [
   {
@@ -565,6 +576,10 @@ test("todo extension renders a collapsible read-only list above the editor", asy
   assert.match(initialDraftText, /✓ Design the database schema/);
   assert.doesNotMatch(initialDraftText, /#1|←/, "independent tasks should remain unnumbered");
 
+  const keyHint = (id: string, description: string) => {
+    assert.equal(id, "app.tools.expand");
+    return `host-key ${description}`;
+  };
   const updatedDraft = tool.renderCall(
     {
       tasks: [
@@ -576,11 +591,11 @@ test("todo extension renders a collapsible read-only list above the editor", asy
       ],
     },
     theme,
-    { lastComponent: initialDraft, expanded: false, argsComplete: false },
+    { lastComponent: initialDraft, expanded: false, argsComplete: false, keyHint },
   );
   assert.strictEqual(updatedDraft, initialDraft, "streamed arguments should update the existing component");
   const updatedDraftText = updatedDraft.render(160).join("\n");
-  assert.match(updatedDraftText, /todo 5 tasks.*to expand/);
+  assert.match(updatedDraftText, /todo 5 tasks.*host-key to expand/);
   assert.match(updatedDraftText, /Initialize the project scaffold #2 ← #1/);
   assert.match(updatedDraftText, /Implement user authentication #3 ← #2/);
   assert.match(updatedDraftText, /Implement the core API #4 ← #3/);
@@ -602,11 +617,11 @@ test("todo extension renders a collapsible read-only list above the editor", asy
       ],
     },
     theme,
-    { lastComponent: updatedDraft, expanded: true, argsComplete: false },
+    { lastComponent: updatedDraft, expanded: true, argsComplete: false, keyHint },
   );
   assert.strictEqual(expandedDraft, updatedDraft);
   const expandedDraftText = expandedDraft.render(160).join("\n");
-  assert.match(expandedDraftText, /to collapse/);
+  assert.match(expandedDraftText, /host-key to collapse/);
   assert.match(expandedDraftText, /Design the database schema #1/);
   assert.match(expandedDraftText, /Verify the completed system #5 ← #3, #4/);
 
@@ -703,7 +718,7 @@ test("todo extension renders a collapsible read-only list above the editor", asy
 
   const widgetFactory = widgets.get("pi-todo-widget") as ((tui: unknown, theme: unknown) => { render(width: number): string[] });
   assert.ok(widgetFactory);
-  const widget = widgetFactory({ requestRender: () => {} }, theme);
+  const widget = widgetFactory({ mode: "fullscreen", requestRender: () => {} }, theme);
   const collapsedText = widget.render(160).join("\n");
   assert.match(collapsedText, /Todo 0\/3 completed rev 1/);
   assert.match(collapsedText, /Inspect the existing extension #1/);
@@ -1057,7 +1072,7 @@ test("todo collapsed item setting controls widget and tool-call previews", async
     | ((tui: unknown, theme: unknown) => { render(width: number): string[] })
     | undefined;
   assert.ok(widgetFactory);
-  const widget = widgetFactory({ requestRender: () => {} }, theme);
+  const widget = widgetFactory({ mode: "fullscreen", requestRender: () => {} }, theme);
   const collapsedWidget = widget.render(160).join("\n");
   assert.match(collapsedWidget, /Implement active work/);
   assert.doesNotMatch(collapsedWidget, /Finished setup|Verify later work/);
@@ -1078,6 +1093,55 @@ test("todo collapsed item setting controls widget and tool-call previews", async
   assert.match(expandedWidget, /Finished setup/);
   assert.match(expandedWidget, /Implement active work/);
   assert.match(expandedWidget, /Verify later work/);
+});
+
+test("native Pi clicks toggle just the selected Todo row or widget; global toggles resync them", async () => {
+  initTheme("dark", false);
+  const h = createHarness([], { ...DEFAULT_TODO_CONFIG, collapsedTaskLimit: 1 });
+  const tool = h.tools.get("todo")!;
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  const args = { tasks: initialPlan };
+  const result = await tool.execute("plan", args, undefined, undefined, h.ctx);
+  const tui = { mode: "fullscreen", requestRender() {} } as TUI;
+  const widgetFactory = h.widgets.get("pi-todo-widget") as (tui: TUI, theme: unknown) => Component;
+  const widget = widgetFactory(tui, {
+    fg: (_: string, text: string) => text, bold: String, strikethrough: String,
+  });
+  assert.ok(widget.handleMouse);
+  const row = new ToolExecutionComponent("todo", "plan", args, {}, tool, tui, "/local/workspace");
+  row.updateResult({ ...result, isError: false });
+  const render = (view: Component) => stripVTControlCharacters(view.render(120).join("\n"));
+  const click = { type: "click", button: "left", x: 3, y: 0, screenX: 3, screenY: 0,
+    width: 120, height: 2, ctrl: false, alt: false, shift: false } as const;
+  assert.doesNotMatch(render(row), /Verify the implementation/);
+  assert.match(render(widget), /ctrl\+o to expand/);
+  assert.doesNotMatch(render(widget), /click/);
+  const y = row.render(120).findIndex(line => line.includes("Inspect the existing extension"));
+  assert.ok(y > 0);
+  assert.ok(row.handleMouse({ ...click, y, screenY: y, height: row.render(120).length })?.handled);
+  assert.match(render(row), /Verify the implementation/);
+  assert.doesNotMatch(render(widget), /Verify the implementation/);
+  for (const event of [{ type: "drag" }, { type: "wheel" }, { button: "right" }, { ctrl: true }, { shift: true }, { alt: true }]) {
+    assert.equal(widget.handleMouse({ ...click, y: 1, ...event }), undefined);
+  }
+  assert.ok(widget.handleMouse({ ...click, y: 1 })?.handled);
+  assert.match(render(widget), /Verify the implementation/);
+  assert.doesNotMatch(render(widget), /click|to collapse/);
+  assert.equal(h.ctx.ui.getToolsExpanded(), false);
+  assert.ok(widget.handleMouse({ ...click, y: 3, height: 4 })?.handled);
+  assert.doesNotMatch(render(widget), /Verify the implementation/);
+  assert.match(render(row), /Verify the implementation/);
+  assert.ok(widget.handleMouse(click)?.handled);
+  h.setToolsExpanded(true);
+  row.setExpanded(true);
+  assert.match(render(widget), /Verify the implementation/);
+  h.setToolsExpanded(false);
+  row.setExpanded(false);
+  assert.doesNotMatch(render(widget) + render(row), /Verify the implementation/);
+  await tool.execute("short", { tasks: [initialPlan[0]] }, undefined, undefined, h.ctx);
+  assert.doesNotMatch(render(widget), /click|to expand/);
+  assert.equal(widget.handleMouse(click), undefined);
+  await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
 test("todo bolds the active label and can hide dependency numbers", async () => {

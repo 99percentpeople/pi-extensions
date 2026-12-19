@@ -308,10 +308,10 @@ approximate live throughput, and a completion summary with average throughput.
 
 ### Thinking Fold
 
-Long reasoning traces render beneath a once-per-second timed header. The live
-view keeps a compact tail, completed thinking defaults to `Thought for xx.xs`,
-and `Ctrl+T` restores the full original reasoning. Display-only patches never
-alter persisted messages or reasoning signatures.
+When Pi hides thinking, long traces show a timed live tail, then collapse to
+`Thought for xx.xs`. Use Pi's thinking shortcut (default `Ctrl+T`) to switch
+all blocks, or click one block in fullscreen mode. Pi remembers the global
+choice. The extension never edits stored messages or reasoning signatures.
 
 [Read the Thinking Fold documentation →](extensions/thinking-fold/README.md)
 
@@ -329,6 +329,10 @@ per-task CRUD calls. It supports:
 
 Completed tasks remain visible for the current response and are removed before
 the next response unless unfinished work still depends on them.
+
+Pi's tool shortcut (default `Ctrl+O`) toggles tool results and the Todo and
+Background Tasks panels together. In fullscreen mode, click a tool row to
+toggle that result, or a panel heading or task row to toggle just that panel.
 
 [Read the Todo documentation →](extensions/todo/README.md)
 
@@ -442,9 +446,12 @@ Shared libraries additionally include declarations; package-specific skills or
 JSON assets are copied beside the runtime entrypoint. Root `dist/` is ignored by
 Git and rebuilt from release tags.
 
-Pi core peers and all npm runtime dependencies remain external. This preserves
-Pi's peer-module identity and lets native or dynamic dependencies use their
-normal package loaders.
+Pi core packages stay external as peers. For local TUI checks, load the source
+entries below, not `dist/<package-name>/index.min.js` inside this checkout.
+Compiled ESM can resolve the workspace's separate Pi dev dependencies instead
+of the running host, losing live widget keybindings and thinking timers. Test
+packaged output outside the workspace with only the declared runtime
+dependencies installed, as in a Pi-managed npm installation.
 
 ### Load source directly
 

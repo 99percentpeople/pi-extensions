@@ -1,12 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, Image, Text, TruncatedText } from "@earendil-works/pi-tui";
+import { Container, Image, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { stripVTControlCharacters } from "node:util";
-import { readSettingsNamespace, registerExtensionSettings, writeSettingsNamespace } from "@99percentpeople/pi-shared-settings";
+import { readSettingsNamespace, registerExtensionSettings, toolExpansionHint, writeSettingsNamespace } from "@99percentpeople/pi-shared-settings";
 import { resolveWorkspaceFiles } from "@99percentpeople/pi-workspace-files";
 import { desktop, isInput, parameters, perform, type Args } from "./computer.ts";
 import { checkBrowserTarget, isBrowserRead } from "./browser.ts";
 import { desktopLost, Takeover } from "./overlay.ts";
-import { sequenceCall, stepCount } from "./sequence-view.ts";
+import { sequenceCall, stepCount, truncatePlain } from "./sequence-view.ts";
 import { authorize, featureDefaults, featureNames, features, withGrants, type Scope } from "./features.ts";
 import { ColdNativeCache } from "./artifacts.ts";
 import { cleanError, resolveTarget as workspaceTarget, type Target } from "./transport.ts";
@@ -29,6 +29,10 @@ function statusSummary(target: string, d: Awaited<ReturnType<typeof desktop>>, s
 }
 
 function resultSummary(raw: string): string {
+  // Pi repeats the tool name and dumps the arguments after validation errors.
+  // Keep the cause visible in the preview and the full diagnostic on expansion.
+  const validation = /^Validation failed for tool "computer":\s*-\s*([\s\S]+?)\r?\n\r?\nReceived arguments:/.exec(raw);
+  if (validation) return `Validation failed: ${cleanError(validation[1])}`;
   try {
     const d = JSON.parse(raw);
     const parts: string[] = [];
@@ -399,13 +403,17 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
       const raw = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
       const color = context.isError ? "error" : "toolOutput";
       if (!expanded) {
-        const hint = context.keyHint("app.tools.expand", "to expand");
-        const summary = new Container();
-        for (const [index, line] of resultSummary(raw).split("\n").entries()) {
-          const suffix = index === 0 && hint ? `  ${hint}` : "";
-          summary.addChild(new TruncatedText(theme.fg(color, line) + suffix, 0, 0));
-        }
-        return summary;
+        const hint = toolExpansionHint(context);
+        const lines = resultSummary(raw).split("\n");
+        const suffix = hint ? `  ${hint}` : "";
+        const widthWithHint = visibleWidth(lines[0] + suffix);
+        return {
+          invalidate() {},
+          render(width) {
+            return lines.map((line, index) => theme.fg(color, truncatePlain(line, width))
+              + (index === 0 && widthWithHint <= width ? suffix : ""));
+          },
+        };
       }
       const row = new Container();
       let text = raw;

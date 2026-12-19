@@ -1,9 +1,6 @@
 import { spawn } from "node:child_process";
-import {
-  keyText,
-  type AgentToolResult,
-  type ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { toolExpansionHint } from "@99percentpeople/pi-shared-settings";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -771,10 +768,8 @@ export function registerBackgroundTaskTools(
       const extra = extras.length
         ? theme.fg("dim", extras.join(" "))
         : "";
-      const toggleHint = theme.fg(
-        "dim",
-        ` (${keyText("app.tools.expand")} ${context.expanded ? "to collapse" : "to expand"})`,
-      );
+      const hint = context.isError ? "" : toolExpansionHint(context, context.expanded);
+      const toggleHint = hint ? theme.fg("dim", "(") + hint + theme.fg("dim", ")") : "";
       text.setText(
         [theme.fg("toolTitle", theme.bold("bg_logs")), name, extra, toggleHint].filter(Boolean).join(" "),
       );
@@ -785,12 +780,15 @@ export function registerBackgroundTaskTools(
       if (isPartial) return new Text(theme.fg("warning", "Reading..."), 0, 0);
       const text =
         (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+      const content = result.content[0]?.type === "text" ? result.content[0].text : "";
+      if (context.isError || (!result.details?.id && content.startsWith("Task not found:"))) {
+        text.setText(theme.fg("error", content));
+        return text;
+      }
       if (!expanded) {
         text.setText("");
         return text;
       }
-      const content =
-        result.content[0]?.type === "text" ? result.content[0].text : "";
       const lines = content.split("\n").map((l) => {
         if (l.startsWith("── ") || l.startsWith("-- "))
           return theme.fg("accent", l) || l;
