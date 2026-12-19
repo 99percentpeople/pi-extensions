@@ -83,9 +83,11 @@ to limit the tool to observation. For a persistent restriction, enable **Read on
 in `/99settings`.
 
 Pi can also open the session explicitly with `{"action":"start"}`. Repeated starts,
-screenshots, UI inspection and input share one session. Successful automatic SSH
-probes are silent. Missing capabilities and failures still warn. The status
-checkmarks describe platform support; read-only mode still blocks input.
+screenshots, UI inspection and input share one session. Automatic SSH checks
+warn only about missing capabilities on a detected desktop. If the check fails,
+`/computer status` or an explicit `computer` request checks again and reports
+any error. Status checkmarks describe platform support; read-only mode still
+blocks input.
 
 In Pi's TUI, collapsed rows show an action and a short outcome rather than the
 full JSON or screenshot. `sequence` shows the ordered operations, keeping the
@@ -1031,10 +1033,10 @@ Use the matching SSH Remote source in this repository. It implements
 rejected to prevent accidental local input. Connect with `/ssh devbox:~/project`
 or a configured channel such as `/ssh paxri/devbox:~/project`. Startup, restore
 and successful connections trigger a non-blocking desktop check if the verified
-bridge is already cached remotely. It checks
-keyboard, focus, mouse and capture capabilities silently on success without reading
-the focused control, sending input or accessing screen pixels.
-It does not certify the target application's permissions.
+bridge is already cached remotely. The check is silent on headless hosts.
+It checks keyboard, focus, mouse and capture capabilities without reading the
+focused control, sending input or accessing screen pixels. It does not certify
+the target application's permissions.
 
 ### Windows: same session only
 

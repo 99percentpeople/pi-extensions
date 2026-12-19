@@ -8,7 +8,6 @@ import { checkBrowserTarget, isBrowserRead } from "./browser.ts";
 import { desktopLost, Takeover } from "./overlay.ts";
 import { sequenceCall, stepCount, truncatePlain } from "./sequence-view.ts";
 import { authorize, featureDefaults, featureNames, features, withGrants, type Scope } from "./features.ts";
-import { ColdNativeCache } from "./artifacts.ts";
 import { cleanError, resolveTarget as workspaceTarget, type Target } from "./transport.ts";
 
 const namespace = "computer-use";
@@ -192,7 +191,7 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
         currentValue: settings.readOnly ? "On" : "Off", values: ["On", "Off"] },
       { id: "visuals", label: "Control indicator", description: "Show a banner, soft edge glow and an animated arrow that follows the shared system pointer.",
         currentValue: settings.visuals ? "On" : "Off", values: ["On", "Off"] },
-      { id: "autoCheck", label: "Check remote desktop", description: "Check after SSH connects. Only warn on failure or missing capabilities. No capture or input.",
+      { id: "autoCheck", label: "Check remote desktop", description: "After SSH connects, warn only if a detected desktop lacks capabilities. No capture or input.",
         currentValue: settings.autoCheck ? "On" : "Off", values: ["On", "Off"] },
       {
         id: "features", label: "Permissions", description: "Choose which features to allow in new sessions.",
@@ -220,24 +219,26 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
     },
   });
 
-  async function check(ctx: ExtensionContext, remoteOnly: boolean) {
+  async function check(ctx: ExtensionContext, source: "automatic" | "command") {
+    const automatic = source === "automatic";
     const signal = generation.signal;
     let label = "";
     try {
-      const target = resolveTarget(pi, ctx.cwd, false, { passive: remoteOnly });
-      if (remoteOnly && !target.remote) return;
+      const target = resolveTarget(pi, ctx.cwd, false, { passive: automatic });
+      if (automatic && !target.remote) return;
       label = target.label;
       const d = await desktop(target, "status", signal);
       const healthy = d.mouse && d.capture && d.keyboard && d.focusAvailable &&
         (!target.windowsEvents || d.uia) && !d.notes.length;
-      if (!signal.aborted && (!remoteOnly || !healthy)) {
+      if (!signal.aborted && (!automatic || !healthy)) {
         const { session, readOnly } = sessionInfo();
         const reason = stopReason ? `\nStopped: ${stopReason}` : "";
         ctx.ui.notify(statusSummary(target.label, d, session, readOnly) + reason, healthy ? "info" : "warning");
       }
     } catch (error) {
-      if (remoteOnly && error instanceof ColdNativeCache) return;
-      if (!signal.aborted) ctx.ui.notify(`Computer${label ? "  " + label : ""}  Unavailable\n${cleanError(error)}`, "warning");
+      // A shell-only SSH session is normal. Explicit requests probe again.
+      if (automatic || signal.aborted) return;
+      ctx.ui.notify(`Computer${label ? "  " + label : ""}  Unavailable\n${cleanError(error)}`, "warning");
     }
   }
 
@@ -245,13 +246,13 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
     void reset("auto");
     session = ctx;
     // If SSH Remote's startup handler ran first, its success event preceded ours.
-    if (settings.autoCheck) void check(ctx, true);
+    if (settings.autoCheck) void check(ctx, "automatic");
   });
   pi.events.on("ssh-remote:environment", (value: unknown) => {
     const e = value as { action?: string; status?: string };
     if (!session || (e?.action !== "connect" && e?.action !== "exit" && e?.action !== "disconnect")) return;
     void reset();
-    if (e.action === "connect" && e.status === "succeeded" && settings.autoCheck) void check(session, true);
+    if (e.action === "connect" && e.status === "succeeded" && settings.autoCheck) void check(session, "automatic");
   });
   pi.on("agent_end", () => { if (!indicator.previewing) return endSession(); });
   pi.on("session_shutdown", async () => {
@@ -269,7 +270,7 @@ export default function computerUse(pi: ExtensionAPI, resolveTarget = workspaceT
         ctx.ui.notify(`${scope ? "Active session" : "New session defaults"}\n${featureNames.map(id => `${id}: ${current[id] ? "on" : "off"}`).join("\n")}`, "info");
         return;
       }
-      if (!mode || mode === "status") return check(ctx, false);
+      if (!mode || mode === "status") return check(ctx, "command");
       if (mode === "preview") {
         return enqueue(async signal => {
           if (active) throw new Error("Control is already active. Use /computer stop before preview.");

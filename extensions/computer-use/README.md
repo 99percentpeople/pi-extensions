@@ -41,4 +41,6 @@ Supports Linux X11 (AT-SPI required for literal text and controls; no Wayland co
 
 Install only the main package. On first explicit use (including `/computer status`), Pi fetches the matching version of `@99percentpeople/pi-computer-use-native` from npm, verifies it and caches the bridge. Automatic SSH checks never download or install anything. The target needs no internet access or extra runtime.
 
+Connecting to a server without a desktop is silent. Run `/computer status` or ask Pi to check the desktop to see why it is unavailable. If a desktop is detected, the automatic check can still flag missing capabilities.
+
 [Platform setup, SSH and examples →](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md)

@@ -1525,17 +1525,35 @@ async function settleProbe(requests: any[], start = 0) {
   await delay(0);
 }
 
-test("automatic probe failures still warn and TUI folds screenshots without losing the model image", async t => {
+test("headless SSH startup and reconnect stay quiet until the user or agent requests desktop access", async t => {
   const h = harness();
   t.after(h.shutdown);
-  const errors: Record<string, string> = { status: "no desktop" };
-  const remote = mockRemote([], errors);
+  const requests: any[] = [];
+  const errors: Record<string, string> = { status: "No DISPLAY. Run in an authenticated X11 desktop session." };
+  const remote = mockRemote(requests, errors);
   registerWorkspaceExec(h.pi, () => remote);
-  const warning = once(h.hooks, "notified", { signal: AbortSignal.timeout(5000) });
   h.start();
-  await warning;
-  assert.equal(h.notices[0], "Computer  devbox  Unavailable\nno desktop");
+  await settleProbe(requests);
+  assert.deepEqual(h.notices, []);
+  h.bus.emit("ssh-remote:environment", { action: "connect", status: "succeeded" });
+  await settleProbe(requests, 1);
+  assert.deepEqual(h.notices, []);
+
+  await h.command("status");
+  assert.deepEqual(h.notices, [`Computer  devbox  Unavailable\n${errors.status}`]);
+  await assert.rejects(h.run({ action: "status" }), /No DISPLAY/);
+  await assert.rejects(h.run({ action: "screenshot" }), /No DISPLAY/);
+  assert.equal(h.notices.length, 1, "tool errors are returned to Pi, not reported twice");
   delete errors.status;
+  assert.equal((await h.run({ action: "status" })).details.session, "idle");
+  assert.deepEqual(requests.map(r => r.action), Array(6).fill("status"));
+});
+
+test("TUI folds screenshots without losing the model image", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const remote = mockRemote([]);
+  registerWorkspaceExec(h.pi, () => remote);
   Object.assign(h.ctx, { mode: "tui" });
   const result = await h.run({ action: "screenshot", x: 12, y: 15, width: 80, height: 60 }, "shot");
   assert.equal(result.content.length, 1);
