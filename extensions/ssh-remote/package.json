@@ -46,7 +46,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "dependencies": {
-    "@99percentpeople/pi-shared-settings": "0.1.4",
+    "@99percentpeople/pi-shared-settings": "0.1.5",
     "@99percentpeople/pi-workspace-files": "0.1.1",
     "ssh2": "1.17.0"
   },

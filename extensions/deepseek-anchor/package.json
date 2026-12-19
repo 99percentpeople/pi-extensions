@@ -42,7 +42,7 @@
   },
   "homepage": "https://github.com/99percentpeople/pi-extensions/tree/master/extensions/deepseek-anchor#readme",
   "dependencies": {
-    "@99percentpeople/pi-shared-settings": "0.1.4"
+    "@99percentpeople/pi-shared-settings": "0.1.5"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
