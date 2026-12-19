@@ -20,6 +20,8 @@ pub struct Input {
     text: Option<String>,
     #[serde(default)]
     verify_text: bool,
+    #[serde(default)]
+    content_roles: Vec<String>,
 }
 
 // This is a closed, audited predicate/action in a fresh isolated world. Never
@@ -30,25 +32,38 @@ const CHECK: &str = r#"function (op, start, expected, bounds) {
  'use strict';
  // Debuggers can expose headless and background pages with the same title.
  // Also bind the OS frame, allowing for decorations and physical-pixel DPI.
- if (navigator.userAgent.includes('HeadlessChrome') || ![1,devicePixelRatio].some(scale =>
+ if (navigator.userAgent.includes('Headless') || ![1,devicePixelRatio].some(scale =>
      [screenX,screenY,outerWidth,outerHeight].every((v,i) => Math.abs(v*scale-bounds[i]) <= [16,48,32,64][i]))) return false;
  if (!this.isConnected || this.ownerDocument !== document || window !== top ||
      !document.hasFocus() || document.visibilityState !== 'visible' ||
-     this.getRootNode() !== document || !(this instanceof HTMLElement) ||
-     this.closest('[hidden],[inert],[contenteditable],[aria-disabled="true"]') ||
-     this.matches(':disabled,[readonly],[download]') || !this.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+     !(this instanceof HTMLElement) || !this.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
  const box=this.getBoundingClientRect(), x=box.x+box.width/2, y=box.y+box.height/2;
- const hit=document.elementFromPoint(x,y);
- if (!hit || !this.contains(hit) || box.width<1 || box.height<1) return false;
+ if (box.width<1 || box.height<1) return false;
+ // A document-level hit only identifies the outermost shadow host. Check
+ // each boundary and the inner node synchronously with the operation.
+ for (let node=this;;) {
+   if (node.closest('[hidden],[inert],[contenteditable]:not([contenteditable="false" i]),[aria-hidden="true" i],[aria-disabled="true" i]') ||
+       node.matches(':disabled,[disabled],[readonly],[download]')) return false;
+   const root=node.getRootNode();
+   if (root!==document && (!(root instanceof ShadowRoot) || root.mode!=='open')) return false;
+   const hit=root.elementFromPoint(x,y);
+   if (!hit || !node.contains(hit)) return false;
+   if (root===document) break;
+   node=root.host;
+ }
  if (op==='click') {
-   if (!this.matches('button,summary,a[href],input[type=button],input[type=checkbox],input[type=radio],input[type=submit]') ||
-       (this.localName==='a' && !['https:','http:','file:'].includes(this.protocol))) return false;
+   const custom=this.matches('div,span') && this.getAttribute('role')?.trim().toLowerCase()==='button' &&
+     !this.parentElement?.closest('a,button,summary,label,[role="button" i]');
+   if (!custom && !this.matches('button,summary,a[href],input[type=button],input[type=checkbox],input[type=radio],input[type=submit]')) return false;
+   if (this.localName==='a' && ['javascript:','data:'].includes(this.protocol)) return false;
    this.click(); return true;
  }
  if (!(this instanceof HTMLTextAreaElement || (this instanceof HTMLInputElement && ['text','search','tel','url'].includes(this.type))) ||
      /password|one-time-code|cc-csc|cc-number/i.test(this.autocomplete)) return false;
- if (op==='focus') {this.focus({preventScroll:true});return document.activeElement===this;}
- if (document.activeElement!==this || this.selectionStart===null) return false;
+ const scope=this.getRootNode();
+ if (op==='focus') {this.focus({preventScroll:true});return scope.activeElement===this;}
+ if (scope.activeElement!==this) return 'unfocused';
+ if (this.selectionStart===null) return false;
  if (op==='verify') return this.selectionStart===start+expected.length && this.value.slice(start,this.selectionStart)===expected;
  // Keep the identity/protection check and edit synchronous. A second CDP
  // Input.insertText command could instead hit a newly focused field.
@@ -73,10 +88,10 @@ pub fn act(
         element,
         text,
         verify_text,
+        content_roles,
     } = input;
     ensure!(
-        valid_id(tab)
-            && element.len() == 28
+        element.len() == 28
             && element.starts_with("dom:")
             && element[4..].bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid browser element"
@@ -92,22 +107,7 @@ pub fn act(
         deadline: Instant::now() + Duration::from_secs(8),
         cancelled,
     };
-    let pages: Vec<Page> =
-        serde_json::from_slice(&browser.list()?).context("Invalid Chromium page list")?;
-    let mut matching = pages
-        .into_iter()
-        .filter(|p| p.kind == "page" && &p.id == tab);
-    let page = matching
-        .next()
-        .context("Unknown tab. Run browser operation tabs again.")?;
-    ensure!(
-        matching.next().is_none()
-            && ["https://", "http://", "file://"]
-                .iter()
-                .any(|prefix| page.url.starts_with(prefix))
-            && !internal(&page.url),
-        "Unsupported or ambiguous page"
-    );
+    let page = browser.page(tab)?;
     let title = clean(&page.title);
     ensure!(
         !title.is_empty() && clean(&w.title).contains(&title),
@@ -128,23 +128,13 @@ pub fn act(
     };
     let doc = call("DOM.getDocument", json!({"depth":-1,"pierce":true}))?;
     let document = dom::document(&doc)?;
-    let focused = call(
-        "DOM.querySelector",
-        json!({"nodeId":document.id,"selector":":focus"}),
-    )?;
     let target = document
-        .target(&focused, tab, element)?
+        .target(tab, element, content_roles)?
         .context("Browser element changed or protected. Run browser find again.")?;
     ensure!(
         target.editable != matches!(operation, Operation::Click),
         "Use a listed browser operation: click for a button or link, focus/type for a text field."
     );
-    if matches!(operation, Operation::Type) {
-        ensure!(
-            target.focused,
-            "Focus the inspected field first with browser operation focus, using the same window, tab and element."
-        );
-    }
     let frame = value(call("Page.getFrameTree", json!({}))?)?;
     let main = &frame["frameTree"]["frame"];
     ensure!(
@@ -189,6 +179,10 @@ pub fn act(
     let accepted = &answer["result"]["value"];
     const DENIED: &str = "Browser element not confirmed. Check foreground page, visibility, protection and focus before retrying.";
     if let Some(text) = text {
+        ensure!(
+            accepted != "unfocused",
+            "Focus the inspected field first with browser operation focus, using the same window, tab and element."
+        );
         let start = accepted.as_u64().context(DENIED)?;
         if *verify_text {
             guard().context("Text sent but foreground changed. Observe before retrying.")?;

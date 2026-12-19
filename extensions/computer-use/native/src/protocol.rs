@@ -38,9 +38,11 @@ impl Window {
         let prefix = |s: &str, base: &str| {
             !base.is_empty() && ["* ", "● "].iter().any(|p| s.strip_prefix(p) == Some(base))
         };
-        if !prefix(&self.title, &other.title) && !prefix(&other.title, &self.title) {
-            return false;
-        }
+        (prefix(&self.title, &other.title) || prefix(&other.title, &self.title))
+            && self.same_frame(other)
+    }
+
+    pub fn same_frame(&self, other: &Self) -> bool {
         #[cfg(windows)]
         if self.pid == 0 || self.owner.is_some() {
             return false;
@@ -71,9 +73,6 @@ pub struct Request {
     #[cfg(windows)]
     #[serde(default, rename = "keyboardOnly")]
     pub keyboard_only: bool,
-    #[cfg(windows)]
-    #[serde(default, rename = "commandHandoff")]
-    pub command_handoff: bool,
     #[cfg(windows)]
     #[serde(rename = "eventWait")]
     pub event_wait: Option<crate::platform::EventWait>,
@@ -225,15 +224,21 @@ pub enum Step {
     Key {
         chord: Chord,
         focus_id: Option<String>,
+        #[cfg(windows)]
+        pin_title: Option<crate::receiver::TitleChange>,
     },
     Paste {
         text: String,
         focus_id: Option<String>,
+        #[cfg(windows)]
+        pin_title: Option<crate::receiver::TitleChange>,
     },
     Type {
         text: String,
         type_delay_ms: Option<u16>,
         focus_id: Option<String>,
+        #[cfg(windows)]
+        pin_title: Option<crate::receiver::TitleChange>,
     },
     Move(Pointer),
     Click(Pointer),
@@ -252,6 +257,9 @@ pub struct Chord {
     pub mac: MacChord,
     #[cfg(windows)]
     pub windows: Vec<u16>,
+    #[cfg(windows)]
+    #[serde(default, rename = "preferScanCodes")]
+    pub prefer_scan_codes: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -453,7 +461,7 @@ mod tests {
             panic!()
         };
         assert!(
-            matches!(&steps[0],Step::Key{chord,focus_id} if chord.windows==[17,65] && focus_id.as_deref()==Some("win:1:2"))
+            matches!(&steps[0],Step::Key{chord,focus_id,..} if chord.windows==[17,65] && focus_id.as_deref()==Some("win:1:2"))
         );
         value["eventWait"] = serde_json::json!({"condition":"controlState","window":"42",
             "control":{"automationId":"box","toggle":"Off"},"timeoutMs":500,"intervalMs":1000});

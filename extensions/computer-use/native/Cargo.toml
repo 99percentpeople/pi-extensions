@@ -1,6 +1,6 @@
 [package]
 name = "pi-computer"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -13,6 +13,7 @@ png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 httparse = "1"
+url = "2.5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 

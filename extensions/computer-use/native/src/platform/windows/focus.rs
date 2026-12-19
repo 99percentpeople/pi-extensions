@@ -144,7 +144,10 @@ pub struct Focus {
 impl Focus {
     pub(super) fn snapshot(&self) -> Value {
         let mut result = json!(self);
-        result["nativeInsert"] = super::editor::available(self).into();
+        let native = super::editor::available(self);
+        let writable = self.writable(native);
+        result["textInput"] = writable.into();
+        result["nativeInsert"] = (writable && native).into();
         result
     }
     // Explicit focus observation only. The IME belongs to the foreground
@@ -184,9 +187,9 @@ impl Focus {
             "unknown"
         }
     }
-    fn matches(&self, guard: &Window, transition: Transition) -> bool {
+    fn matches(&self, guard: &Window, transition: Transition<'_>) -> bool {
         transition.accepts_frame(guard, &self.window, true)
-            || (transition != Transition::ExcelCommit
+            || (!matches!(transition, Transition::Pinned(_))
                 && super::owned_panel(guard, &self.window)
                 && self.element.as_ref().is_some_and(|e| {
                     e["role"] == "ControlType.Edit"
@@ -194,6 +197,33 @@ impl Focus {
                         && e["password"] == false
                         && e["pid"] == guard.pid
                 }))
+    }
+    // A UIA tab query can block. Recheck the receiver after the query and
+    // before allowing the first keystroke under a changed title.
+    pub(super) fn recheck_document(&self) -> Result<()> {
+        let current = read_details(false)?;
+        ensure!(
+            current.window == self.window
+                && current.handles == self.handles
+                && current.focus_id == self.focus_id
+                && current.element == self.element
+                && !current.protected(),
+            "Selected tab or editor changed. Observe again."
+        );
+        Ok(())
+    }
+    pub(super) fn accepts_text(&self) -> bool {
+        self.writable(super::editor::available(self))
+    }
+    pub(super) fn writable(&self, native: bool) -> bool {
+        !self.protected()
+            && self.element.as_ref().is_some_and(|e| {
+                crate::receiver::text_receiver(
+                    e["role"].as_str().unwrap_or_default(),
+                    native,
+                    e["writable"].as_bool(),
+                )
+            })
     }
     pub(super) fn protected(&self) -> bool {
         self.element
@@ -208,14 +238,31 @@ pub fn handles() -> Result<(HWND, HWND)> {
         ..Default::default()
     };
     ensure!(
-        unsafe { GetGUIThreadInfo(0, &mut gui) } != 0
-            && !gui.hwndActive.is_null()
-            && !gui.hwndFocus.is_null()
-            && unsafe { GetForegroundWindow() } == gui.hwndActive
+        unsafe { GetGUIThreadInfo(0, &mut gui) } != 0,
+        "Windows did not return foreground thread information. Check windows."
+    );
+    ensure!(
+        !gui.hwndActive.is_null() && !gui.hwndFocus.is_null(),
+        "No active window or keyboard focus. Check windows and any open menu or dialog."
+    );
+    ensure!(
+        unsafe { GetForegroundWindow() } == gui.hwndActive
             && unsafe { GetAncestor(gui.hwndFocus, GA_ROOT) } == gui.hwndActive,
-        "No stable foreground keyboard target"
+        "Foreground window and keyboard focus disagree. Check focus and windows again."
     );
     Ok((gui.hwndActive, gui.hwndFocus))
+}
+
+// Standalone input has already settled during preparation. Recheck its
+// exact frame and caller-supplied focus pin at dispatch, without waiting again.
+pub(super) fn prepared(guard: &Window) -> Result<Focus> {
+    let target = read_details(false)?;
+    ensure!(
+        target.matches(guard, Transition::Initial)
+            && unsafe { super::IsWindowEnabled(target.handles.0) } != 0,
+        "Focus changed. Check the target window again."
+    );
+    Ok(target)
 }
 
 impl super::Desktop {
@@ -223,7 +270,7 @@ impl super::Desktop {
         &self,
         guard: Option<&Window>,
         allowed: bool,
-        transition: Transition,
+        transition: Transition<'_>,
     ) -> Result<Focus> {
         let Some(w) = guard else {
             return read();
@@ -235,9 +282,7 @@ impl super::Desktop {
         // Ctrl+L is still changing the UIA receiver. Pin the settled field for
         // this step only. Never follow another window or resend the shortcut.
         let hwnd = w.id.parse::<isize>()? as HWND;
-        let committing = transition == Transition::ExcelCommit;
-        crate::receiver::settle_with_budget(
-            committing,
+        crate::receiver::settle(
             || {
                 self.live()?;
                 // The edit marker can flip between *any* two observations.
@@ -251,14 +296,10 @@ impl super::Desktop {
                 );
                 Ok(())
             },
-            || read_details(false).ok().filter(|f| {
-                f.matches(w, transition) && transition.accepts_field(f.element.as_ref(), w.pid)
-            }),
+            || read_details(false).ok().filter(|f| f.matches(w, transition)),
             |a, b| a.window == b.window && a.focus_id == b.focus_id && a.handles == b.handles && a.element == b.element,
         )?
-        .context(if committing {
-            "Excel grid focus did not settle after Enter. Check the active cell or dialog before continuing."
-        } else if allowed {
+        .context(if allowed {
             "Focus changed or did not settle in the requested window. Check focus or select the new dialog."
         } else {
             "Focus changed. Automatic activation is disabled for this step. Check focus or select the new dialog."
@@ -290,7 +331,11 @@ pub fn read() -> Result<Focus> {
 
 fn read_details(metadata: bool) -> Result<Focus> {
     let pair = handles()?;
-    let window = describe(pair.0).context("Cannot identify foreground window")?;
+    ensure!(
+        unsafe { IsIconic(pair.0) } == 0,
+        "Foreground window is minimized. Check windows before continuing."
+    );
+    let window = super::describe_window(pair.0)?;
     // Include the process and direct owner so a reparented palette cannot
     // reuse the preparation token on the actual dispatch or a later part.
     let mut focus_id = format!(
@@ -323,6 +368,13 @@ fn read_details(metadata: bool) -> Result<Focus> {
                 "role": role(e.CurrentControlType().map(|id| id.0).unwrap_or(0)),
                 "enabled": e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
             });
+            // Query only the provider's read-only flag, never Value or text.
+            if !password
+                && info["enabled"] == true
+                && let Ok(Some(read_only)) = super::uia::boolean(&e, UIA_ValueIsReadOnlyPropertyId)
+            {
+                info["writable"] = (!read_only).into();
+            }
             if !metadata {
                 return Some(info);
             }

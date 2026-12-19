@@ -1,6 +1,5 @@
 mod bitmap;
 mod clipboard;
-mod command;
 mod editor;
 mod events;
 mod focus;
@@ -131,18 +130,12 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
                 }
                 Action::Clipboard { op } => clipboard::run(&desktop, op)?,
                 Action::Browser(input) => {
-                    let w = req.guard.as_ref().context("Select a Chromium window")?;
+                    let w = req.guard.as_ref().context("Select a window")?;
                     crate::browser::act(input, w, cancelled, || {
                         desktop.live()?;
-                        let hwnd = unsafe { GetForegroundWindow() };
-                        let mut class = [0; 128];
                         ensure!(
-                            describe(hwnd).as_ref() == Some(w)
-                                && unsafe {
-                                    GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32)
-                                } > 0
-                                && wide(&class).starts_with("Chrome_WidgetWin_"),
-                            "Select a foreground Chromium window"
+                            describe(unsafe { GetForegroundWindow() }).as_ref() == Some(w),
+                            "Select the foreground window"
                         );
                         Ok(())
                     })?
@@ -155,8 +148,8 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
                     crate::protocol::check_text(text, false)?;
                     let target = focus::read()?;
                     ensure!(
-                        target.focus_id == *focus_id && !target.protected(),
-                        "Focus changed or protected field"
+                        target.focus_id == *focus_id && target.accepts_text(),
+                        "Focus changed or no verified text field. No text sent."
                     );
                     ensure!(
                         editor::insert(&desktop, &target, text, *verify_text)?,
@@ -363,19 +356,27 @@ fn process(h: HWND) -> Option<u32> {
     (unsafe { GetWindowThreadProcessId(h, &mut pid) } != 0 && pid != 0).then_some(pid)
 }
 fn describe_any(h: HWND) -> Option<Window> {
+    describe_window(h).ok()
+}
+// Focus requests need to distinguish a non-targetable foreground surface
+// from a failed activation. Never expose a title or accept an unknown HWND.
+fn describe_window(h: HWND) -> Result<Window> {
     let mut title = [0; 241];
     let mut bounds = RECT::default();
-    let pid = process(h)?;
+    let pid = process(h)
+        .context("Foreground window is gone or its process is unavailable. Check windows.")?;
     // A floating command line can be its own top-level HWND with no title.
     // Record only a direct, same-process relationship to a visible root;
     // neither sharing a PID nor sharing a distant ancestor is sufficient.
     let owner = unsafe {
-        if IsWindowVisible(h) == 0
-            || GetAncestor(h, GA_ROOT) != h
-            || GetWindowRect(h, &mut bounds) == 0
-        {
-            return None;
-        }
+        ensure!(
+            IsWindowVisible(h) != 0 && GetAncestor(h, GA_ROOT) == h,
+            "Foreground surface is not a visible top-level window. Check windows."
+        );
+        ensure!(
+            GetWindowRect(h, &mut bounds) != 0,
+            "Cannot read foreground window bounds. Check windows."
+        );
         let parent = GetWindow(h, GW_OWNER);
         let owner = (!parent.is_null()
             && parent != h
@@ -384,19 +385,24 @@ fn describe_any(h: HWND) -> Option<Window> {
             && process(parent) == Some(pid))
         .then(|| (parent as isize).to_string());
         SetLastError(0);
-        if GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32) <= 0
-            && (owner.is_none() || GetLastError() != 0)
-        {
-            return None;
+        if GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32) <= 0 {
+            ensure!(
+                GetLastError() == 0,
+                "Cannot read the foreground window title. Check windows."
+            );
+            ensure!(
+                owner.is_some(),
+                "Foreground surface is untitled with no verified owner. Check windows or bring the target forward manually."
+            );
         }
         owner
     };
-    Some(Window {
+    Ok(Window {
         id: (h as isize).to_string(),
         title: wide(&title),
         pid,
         owner,
-        bounds: rect(bounds)?,
+        bounds: rect(bounds).context("Invalid foreground window bounds. Check windows.")?,
     })
 }
 

@@ -109,6 +109,33 @@ export function verified(before: Frame, result: Result, args: Args): Result {
   return { data: { ...data, comparedArea: after.area, area }, png: encodePng(crop) };
 }
 
+// Match the canonical roles returned by windows/focus.rs. A typo must not
+// turn a controlGone wait into a successful absence check.
+const uiaRoles = new Set(("Button Calendar CheckBox ComboBox Edit Hyperlink Image ListItem List Menu MenuBar MenuItem " +
+  "ProgressBar RadioButton ScrollBar Slider Spinner StatusBar Tab TabItem Text ToolBar ToolTip Tree TreeItem " +
+  "Custom Group Thumb DataGrid DataItem Document SplitButton Window Pane Header HeaderItem Table TitleBar " +
+  "Separator SemanticZoom AppBar").split(" "));
+
+export function uiaSelector(control: NonNullable<Args["control"]>) {
+  if (control.role === undefined) return control;
+  if (typeof control.role !== "string") throw new Error("Invalid UIA role");
+  const short = control.role.replace(/^ControlType\./, "");
+  if (!uiaRoles.has(short)) throw new Error("Invalid UIA role. Use the role from inspect, e.g. ControlType.Button or Button.");
+  return { ...control, role: `ControlType.${short}` };
+}
+
+// A provider can expose only the currently realized portion of a collection.
+// Request this evidence for item or unqualified searches. This flag is an
+// internal scan option, not a property to match against a returned control.
+export function uiaQuery(control: NonNullable<Args["control"]>) {
+  const item = !control.role || ["ControlType.ListItem", "ControlType.TreeItem", "ControlType.DataItem"].includes(control.role);
+  return item ? { ...control, checkCollections: true } : control;
+}
+
+export function nativeWaitSpec(wait?: EventWait) {
+  return wait?.control ? { ...wait, control: uiaQuery(wait.control) } : wait;
+}
+
 type ControlCondition = "controlAppeared" | "controlGone" | "controlState";
 function isControl(condition: unknown): condition is ControlCondition {
   return condition === "controlAppeared" || condition === "controlGone" || condition === "controlState";
@@ -119,12 +146,12 @@ function controlWait(condition: ControlCondition, window: string | undefined, co
   const { name, automationId, role, enabled, selected, toggle } = control;
   if (Object.keys(control).some(k => !["name", "automationId", "role", "enabled", "selected", "toggle"].includes(k)) ||
       [name, automationId].some(s => s !== undefined && (typeof s !== "string" || !s.trim() || s.length > 160)) ||
-      (role !== undefined && !/^ControlType\.[A-Za-z]+$/.test(role)) ||
+      (role !== undefined && typeof role !== "string") ||
       [enabled, selected].some(b => b !== undefined && typeof b !== "boolean") ||
       (toggle !== undefined && !["On", "Off", "Indeterminate"].includes(toggle))) throw new Error("Invalid UIA control selector");
   const state = enabled !== undefined || selected !== undefined || toggle !== undefined;
   if (state !== (condition === "controlState")) throw new Error("Only controlState requires enabled, selected or toggle");
-  return { condition, window, control, timeoutMs, intervalMs };
+  return { condition, window, control: uiaSelector(control), timeoutMs, intervalMs };
 }
 
 export interface EventWait {

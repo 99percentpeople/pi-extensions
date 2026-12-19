@@ -18,7 +18,7 @@ import xterm from "@xterm/headless";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
 import { unixCache } from "../extensions/computer-use/binary.ts";
-import { schedule } from "../extensions/computer-use/sequence.ts";
+import { planSequence, schedule } from "../extensions/computer-use/sequence.ts";
 import type { ResolveArtifact } from "../extensions/computer-use/artifacts.ts";
 import { windowsArchitecture, windowsCache } from "../extensions/computer-use/windows-cache.ts";
 import { perform, type Args } from "../extensions/computer-use/computer.ts";
@@ -35,13 +35,22 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
   const root = await mkdtemp(join(tmpdir(), "computer-cdp-"));
   const profile = join(root, "profile");
   // Keep this isolated fixture independent of file:// privileges and networking.
-  const fixture = `<!doctype html><meta charset="utf-8"><title>Pi CDP fixture</title>
+  const longText = "长文😀".repeat(800);
+  const fixture = `<!doctype html><meta charset="utf-8"><title>Loading</title>
+    <base href="https://example.invalid/catalog/">
     <input aria-label="omitted-name" value="omitted-value" type="password">
     <input id="entry" autofocus value="omitted-value">
     <textarea>omitted-initial</textarea><p contenteditable>omitted-editable</p>
     <button aria-label="Example action">Read only 中文 😀</button>
     ${"<div><span></span></div>".repeat(300)}<button id="late"><span>Nested action</span></button>
-    <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>`;
+    <div id="shadow"></div><script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<b>Shadow text</b>'</script>
+    <article><h2>First</h2><custom-card role="custom-panel"><a href="../post?id=7&amp;code=CN#view?tab=intro"><span>More</span></a></custom-card>
+      <div contenteditable role="searchbox" aria-label="Search here">omitted-editable</div>
+      <span aria-hidden="true">omitted-hidden</span><p contenteditable="false">Visible</p></article>
+    <div role="article"><a role="menuitem" href="other?access_token=fixture#page=2">More</a></div>
+    <section id="long">${longText}</section>
+    <section id="list">${Array.from({ length: 225 }, (_, i) => `<a href="item/${i}?description=${"x".repeat(80)}">Item ${i}</a>`).join("")}</section>
+    <script>document.title='Pi CDP fixture'</script>`;
   const source = `data:text/html;charset=utf-8,${encodeURIComponent(fixture)}`;
   const chrome = spawn(process.env.PI_TEST_CHROMIUM || "chromium", ["--headless=new", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-address=127.0.0.1",
@@ -88,7 +97,9 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
   assert.doesNotMatch(JSON.stringify(reference), /omitted-|data:text|attachShadow/);
   assert.match(JSON.stringify(reference), /Read only 中文 😀/);
   assert.match(JSON.stringify(reference), /Shadow text/);
-  assert.equal(reference.truncated, false);
+  assert.equal(reference.elements.length, 50, JSON.stringify(reference));
+  assert.equal(reference.resultsLimited, true);
+  assert.equal(reference.scanIncomplete, false);
   let uploads = 0;
   for (const mode of ["local", "serve", "once"]) {
     const launches: string[] = [];
@@ -103,15 +114,68 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
     }, true);
     const read = (args: Args) => perform(target, args, t.signal);
     try {
-      const list = (await read({ action: "browser", operation: "tabs" })).data as { tabs: { id: string; title: string }[] };
-      assert.deepEqual(list.tabs.find(p => p.id === tab), { id: tab, title: "Pi CDP fixture" });
+      const { tabs } = (await read({ action: "browser", operation: "tabs" })).data as { tabs: { id: string; title: string }[] };
+      assert.deepEqual(tabs.find(p => p.id === tab), { id: tab, title: "Pi CDP fixture" });
       await assert.rejects(read({ action: "browser", operation: "find", control, tab: "../invalid" }), /Unknown tab ID/);
       await assert.rejects(read({ action: "browser", operation: "find", control, tab: "missing" }), /Unknown tab ID/);
       if (mode !== "local") await assert.rejects(read({ action: "status" }), /No DISPLAY/);
       const result = await read({ action: "browser", operation: "find", tab, control });
-      assert.deepEqual(result.data, reference);
+      assert.deepEqual(result.data, { ...reference, nextOffset: 50 });
+      const find = async (role: string, options: Partial<Args> = {}) =>
+        (await read({ action: "browser", operation: "find", tab, control: { role }, ...options })).data as any;
+      const contents = async (element: string, limit?: number, offset?: number) =>
+        (await read({ action: "browser", operation: "read", tab, element, limit, offset })).data as any;
+      const articles = (await find("article")).elements;
+      assert.deepEqual(articles.map((row: any) => row.text), ["First More Visible", "More"]);
+      assert.deepEqual(articles[0].operations, ["read"]);
+      const element = articles[0].element;
+      const article = await contents(element);
+      assert.equal(article.text, articles[0].text);
+      assert.equal(article.links.length, 1);
+      assert.equal(article.links[0].href, "https://example.invalid/post?id=7&code=CN#view?tab=intro");
+      assert.doesNotMatch(JSON.stringify(article), /omitted-/);
       if (mode === "serve") assert.deepEqual(launches, ["serve"]);
-      if (mode === "once") assert.deepEqual(launches, Array(5).fill("once"));
+      if (mode === "once") assert.deepEqual(launches, Array(7).fill("once"));
+      if (mode !== "local") continue;
+      assert.deepEqual((await find("link", { element })).elements, article.links);
+      assert.deepEqual((await find("custom-card", { element })).elements, (await find("CUSTOM-panel", { element })).elements);
+      assert.equal((await find("custom-panel")).elements[0].text, "More");
+      const field = (await find("textbox", { element })).elements[0];
+      assert.deepEqual(field, { name: "Search here", "aria-label": "Search here", role: "searchbox", tag: "div" });
+      const second = await contents(articles[1].element);
+      assert.equal(second.links[0].href, "https://example.invalid/catalog/other?access_token=fixture#page=2");
+      assert.equal(second.links[0].hrefRedacted, undefined);
+      await assert.rejects(contents(article.links[0].element), /Container unavailable/);
+      await assert.rejects(find("link", { element: "dom:" + "0".repeat(24) }), /Container unavailable/);
+
+      const [long, list] = (await find("section")).elements;
+      assert.equal(long.textTruncated, true);
+      assert.equal(Array.from(long.text).length, 512);
+      const first = await contents(long.element, 1);
+      const rest = await contents(long.element, 2, first.nextOffset);
+      assert.equal(rest.continued, true);
+      assert.equal(first.text + rest.text, longText);
+      assert.equal(rest.nextOffset, undefined);
+      const page = await find("text", { element: list.element, limit: 200 });
+      assert.equal(page.elements.length, 200);
+      assert.equal(page.nextOffset, 200);
+      const last = await find("text", { element: list.element, offset: page.nextOffset });
+      assert.equal(last.elements.length, 25);
+      assert.equal(last.nextOffset, undefined);
+      assert.equal(last.elements.at(-1).name, "Item 224");
+      let offset = 0;
+      do {
+        const links = await find("link", { element: list.element, limit: 200, offset });
+        assert.ok(links.elements.length > 0 && links.elements.length < 200);
+        assert.ok(Buffer.byteLength(JSON.stringify(links.elements)) <= 32 * 1024);
+        for (const link of links.elements) {
+          assert.equal(link.name, `Item ${offset}`);
+          assert.equal(new URL(link.href).pathname, `/catalog/item/${offset++}`);
+        }
+        if (!links.resultsLimited) break;
+        assert.equal(links.nextOffset, offset);
+      } while (offset <= 225);
+      assert.equal(offset, 225);
     } finally { await target.close?.(); }
   }
   assert.equal(uploads, 1);
@@ -325,10 +389,22 @@ test("live isolated X11: Chromium input is bound to the foreground page and refu
     <input type=password id=secret aria-label=secret value=secret>
     <textarea id=entry aria-label=Editor oninput="document.querySelector('output').innerText='Edited '+this.value.length"></textarea>
     <button id=activate onclick="this.outerHTML='<p>Clicked once</p>'">Go</button><output></output>
-    <div style="position:relative"><button id=covered>Behind</button><div style="position:absolute;inset:0"></div></div>`);
+    <div style="position:relative"><button id=covered>Behind</button><div style="position:absolute;inset:0"></div></div>
+    <div role="button" onclick="this.outerHTML='<p>Custom action completed</p>'"><span>Custom action</span></div>
+    <div role="button" aria-disabled="true" id="disabled">Inactive</div>
+    <div role="searchbox" contenteditable="true" aria-label="secret">secret</div>
+    <div id="outer"></div><div style="position:relative"><div id="masked"></div><div style="position:absolute;inset:0"></div></div>
+    <script>
+      const outer = document.querySelector('#outer').attachShadow({mode:'open'});
+      outer.innerHTML = '<div></div>';
+      const inner = outer.firstChild.attachShadow({mode:'open'});
+      inner.innerHTML = '<input id="inner-field"><input type="password" id="inner-secret"><button id="inner-action">Nested action</button>';
+      inner.querySelector('button').onclick = () => document.querySelector('output').textContent = 'Nested length ' + inner.querySelector('input').value.length;
+      document.querySelector('#masked').attachShadow({mode:'open'}).innerHTML = '<button id="masked-action">Under overlay</button>';
+    </script>`);
   await writeFile(second, `<!doctype html><title>${title}</title><button id=second>Second</button>`);
   const flags = ["--user-data-dir=" + dir, "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-    "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-port=0", "--window-size=800,700"];
+    "--disable-dev-shm-usage", "--disable-gpu", "--remote-debugging-port=0", "--window-size=800,700", "--class=PiFixture"];
   const browser = spawn("chromium", [...flags, pathToFileURL(page).href], { stdio: "ignore" });
   const target = createTarget(undefined, true);
   const hud = new Takeover();
@@ -375,9 +451,27 @@ test("live isolated X11: Chromium input is bound to the foreground page and refu
   await run(click);
   assert.match(await dom(), /Clicked once/);
   await assert.rejects(run(click), /changed or protected/);
+  const custom = await run({ action: "browser", operation: "find", tab, control: { role: "button", name: "Custom action" } });
+  assert.deepEqual(custom.elements[0].operations, ["click"]);
+  assert.equal(await find("disabled"), undefined);
+  await run({ ...click, element: custom.elements[0].element });
+  assert.match(await dom(), /Custom action completed/);
+  await assert.rejects(run({ ...click, element: custom.elements[0].element }), /changed or protected/);
+  assert.equal(await find("inner-secret"), undefined);
+  await assert.rejects(run({ ...click, element: await find("masked-action") }), /not confirmed/);
+  const inner = { ...action, element: await find("inner-field") };
+  await assert.rejects(run({ ...inner, operation: "type", text: "no" }), /Focus the inspected field/);
+  await run({ ...inner, operation: "focus" });
+  assert.equal((await run({ ...inner, operation: "type", text: "test", verifyText: true })).verified, true);
+  await run({ ...click, element: await find("inner-action") });
+  assert.match(await dom(), /Nested length 4/);
   execFileSync("chromium", [...flags, pathToFileURL(second).href], { stdio: "ignore", timeout: 4000 });
   await until(async () => (await run({ action: "browser", operation: "tabs" })).tabs.filter((p: any) => p.title === title).length === 2);
   await assert.rejects(run({ ...action, operation: "focus" }), /not confirmed|foreground/);
+  // An internal new tab is a page too. No navigation to a file should be needed.
+  const before = new Set((await run({ action: "browser", operation: "tabs" })).tabs.map((p: any) => p.id));
+  await run({ action: "key", key: "Ctrl+T", window });
+  await until(async () => (await run({ action: "browser", operation: "tabs" })).tabs.some((p: any) => !before.has(p.id)));
 });
 
 test("live isolated X11: capture, drag, focus, keyboard and Chromium DOM", {
@@ -700,8 +794,9 @@ test("keyboard input separates literal text from single whitelisted chords", () 
     assert.throws(() => literal(text), /1–1024/);
   }
   assert.deepEqual(chord("Control + Shift + a"), {
-    windows: [17, 16, 65], mac: { code: 0, modifiers: ["ctrl", "shift"] }, x11: "ctrl+shift+a",
+    windows: [17, 16, 65], preferScanCodes: true, mac: { code: 0, modifiers: ["ctrl", "shift"] }, x11: "ctrl+shift+a",
   });
+  for (const key of ["Shift+Escape", "Ctrl+V", "Shift+Tab", "Win+Shift+D", "a"]) assert.equal(chord(key).preferScanCodes, undefined);
   assert.equal(chord("Cmd+Left").mac.code, 123);
   assert.equal(chord("Option+F12").x11, "alt+F12");
   assert.deepEqual(chord("Delete").windows, [46]);
@@ -860,9 +955,12 @@ test("disabled features cover nested steps, crops, control waits and browser dep
   assert.throws(() => authorize({ action: "browser", operation: "type" }, browser), /keyboard/);
 });
 
-test("browser groups all page operations, separates view-only reads and guides wrong-provider calls before dispatch", async t => {
+test("optional browser operations separate view-only reads and validate DOM references before dispatch", async t => {
   const h = harness();
   t.after(h.shutdown);
+  const guidance = h.tool.promptGuidelines.join(" ");
+  assert.match(guidance, /Choose desktop input, native controls or optional browser operations/);
+  assert.doesNotMatch(guidance, /every page operation|internal tabs .*filtered/i);
   const requests: any[] = [];
   const remote = mockRemote(requests);
   registerWorkspaceExec(h.pi, () => remote);
@@ -892,14 +990,80 @@ test("browser groups all page operations, separates view-only reads and guides w
     assert.equal(result.details.operation, operation);
     assert.equal(result.details.readOnly, true);
     assert.equal(requests.at(-1).action, operation === "tabs" ? "tabs" : "browserFind");
-    if (operation === "find") assert.deepEqual(requests.at(-1).control, { name: "Go" });
+    if (operation === "find") assert.deepEqual(requests.at(-1).control, { name: "Go", contentRoles: ["button", "link"], limit: 50, offset: 0, previewChars: 512 });
     assert.equal(requests.at(-1).tab, query.tab);
   }
   await assert.rejects(run({ ...click, operation: "find" }), /Unexpected browser field/);
   await assert.rejects(run({ action: "browser", operation: "find", tab: "page", control: { enabled: true } }), /state filters are native only/);
   await assert.rejects(run({ action: "browser", operation: "find", tab: "page" }), /control filter/);
   await assert.rejects(run(click), /view-only/);
-  assert.deepEqual(requests.filter(r => !["overlay", "status"].includes(r.action)).map(r => r.action), ["tabs", "browserFind"]);
+  await run({ action: "browser", operation: "find", tab: "page", control: { role: "textbox" } });
+  assert.equal(requests.at(-1).control.roleAlias, "searchbox");
+  assert.deepEqual(requests.filter(r => !["overlay", "status"].includes(r.action)).map(r => r.action), ["tabs", "browserFind", "browserFind"]);
+});
+
+test("browser find pages and scoped reads are read-only, bounded and never broaden an invalid query", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const requests: any[] = [];
+  const remote = mockRemote(requests);
+  registerWorkspaceExec(h.pi, () => remote);
+  const check = (args: object) => validateToolArguments(h.tool, { name: "computer", id: "fixture", arguments: args });
+  const find = { action: "browser", operation: "find", tab: "page", control: { role: "article" } } as const;
+  const element = "dom:" + "c".repeat(24);
+  const read = { action: "browser", operation: "read", tab: "page", element } as const;
+  const view = featureDefaults({ controls: false, browserInput: false, pointer: false, keyboard: false });
+  authorize(read, view);
+  assert.throws(() => authorize(read, featureDefaults({ browserRead: false })), /browserRead/);
+  await h.command("view");
+  for (const args of [{ ...find, limit: 201 }, { ...find, offset: -1 }, { ...read, limit: 0 },
+    { ...find, control: { role: "link", limit: 201 } }, { ...find, control: { selector: "*" } }]) {
+    assert.throws(() => check(args));
+  }
+  await h.run(check({ ...find, control: { role: "article", limit: 75, offset: 35 } }));
+  assert.equal(requests.at(-1).control.limit, 75);
+  assert.equal(requests.at(-1).control.offset, 35);
+  await h.run(check({ ...find, control: { role: "Vendor-Panel" }, offset: 35000 }));
+  assert.equal(requests.at(-1).control.role, "vendor-panel");
+  assert.equal(requests.at(-1).control.offset, 35000);
+  await h.run(check({ ...find, element, control: { role: "link" }, limit: 125 }));
+  assert.equal(requests.at(-1).control.within, element);
+  assert.equal(requests.at(-1).control.limit, 125);
+  const result = await h.run(check({ ...read, limit: 200, offset: 12 }));
+  assert.equal(result.details.readOnly, true);
+  assert.deepEqual(requests.at(-1).control, { within: element, limit: 200, offset: 12, role: "text", roleAlias: "link", chunkText: true, contentRoles: ["button", "link"] });
+  const n = requests.length;
+  await assert.rejects(h.run({ ...read, element: undefined }), /dom: container/);
+  await assert.rejects(h.run({ ...read, element: "uia:" + "b".repeat(24) }), /dom: container/);
+  await assert.rejects(h.run({ ...read, text: "no" }), /Unexpected browser field/);
+  await assert.rejects(h.run({ ...find, control: { role: "link", limit: 1.5 } }), /Browser limit/);
+  await assert.rejects(h.run({ ...find, control: { limit: 40 } }), /control filter/);
+  await assert.rejects(h.run({ ...find, limit: 20, control: { role: "link", limit: 75 } }), /once/);
+  await assert.rejects(h.run({ action: "find", window: "123", control: { role: "Button", limit: 50 } }), /browser find or read/);
+  assert.equal(requests.length, n);
+});
+
+test("browser results keep pages above 20, continue after a short byte-limited page and join text fragments", async t => {
+  let elements: any[] = Array.from({ length: 75 }, (_, i) => ({ role: "article", text: `Sample ${i}` }));
+  const target: Target = { label: "fixture", remote: false, async invoke(req: any) {
+    assert.equal(req.action, "browserFind");
+    return Buffer.from(JSON.stringify({ elements, resultsLimited: true, scanIncomplete: false }));
+  } };
+  const find = { action: "browser", operation: "find", tab: "page", control: { role: "article" }, limit: 100, offset: 35 } as const;
+  const page = (await perform(target, find, t.signal)).data as any;
+  assert.equal(page.elements.length, 75);
+  assert.equal(page.nextOffset, 110);
+  assert.equal(page.truncated, true);
+  await assert.rejects(perform(target, { ...find, limit: 74 }, t.signal), /Invalid browser/);
+  const link = { role: "link", name: "More", href: "https://example.invalid/article" };
+  elements = [{ role: "text", name: "Hello" }, { role: "text", name: "!", continued: true }, { role: "text", name: "More" }, link];
+  const read = { action: "browser", operation: "read", tab: "page", element: "dom:" + "c".repeat(24) } as const;
+  assert.deepEqual((await perform(target, read, t.signal)).data, { text: "Hello! More", links: [link], nextOffset: 4,
+    resultsLimited: true, scanIncomplete: false, truncated: true });
+  elements = [{ role: "article", text: "x".repeat(32768) }];
+  await assert.rejects(perform(target, find, t.signal), /Invalid browser/);
+  elements = [];
+  await assert.rejects(perform(target, find, t.signal), /Invalid browser/);
 });
 
 test("find and control use exact provider-bound references and never fall back to pointer input", async t => {
@@ -927,6 +1091,34 @@ test("find and control use exact provider-bound references and never fall back t
     await assert.rejects(perform(target, { ...args, element: (provider === "ax" ? "uia:" : "ax:") + "b".repeat(24) }, t.signal), /provider/);
     assert.deepEqual(calls, ["windows", "inspect", "windows", "uia", "windows"]);
   }
+});
+
+test("Windows find normalizes short UIA roles and keeps virtualized misses distinct from absence", async t => {
+  const requests: any[] = [];
+  const item = { name: "Report", role: "ControlType.ListItem", enabled: true };
+  const target: Target = { label: "fixture", remote: false, windowsEvents: true, async invoke(req: any) {
+    requests.push(req);
+    if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, controls: "uia", uia: true }));
+    assert.equal(req.action, "inspect");
+    const visible = req.control.name === item.name;
+    return Buffer.from(JSON.stringify({ elements: visible ? [item] : [], virtualizationPossible: req.control.checkCollections === true,
+      scanIncomplete: false, truncated: false, resultsLimited: false }));
+  } };
+  const find = async (control: NonNullable<Args["control"]>) =>
+    (await perform(target, { action: "find", window: "123", control }, t.signal)).data as any;
+  const query = { name: "Report", role: "ListItem" };
+  const found = await find(query);
+  assert.deepEqual(requests.at(-1).control, { name: "Report", role: "ControlType.ListItem", checkCollections: true });
+  assert.equal(query.role, "ListItem");
+  assert.deepEqual(found.elements, [item]);
+  assert.equal(found.scanIncomplete, false);
+  assert.deepEqual(await find({ ...query, role: item.role }), found);
+  const absent = await find({ name: "Offscreen" });
+  assert.deepEqual(absent, { elements: [], virtualizationPossible: true, scanIncomplete: true, resultsLimited: false, truncated: true });
+  assert.equal((await find({ role: "Button" })).scanIncomplete, false);
+  assert.equal(requests.at(-1).control.checkCollections, undefined);
+  await assert.rejects(find({ role: "listitem" }), /UIA role/);
+  assert.ok(requests.every(r => ["windows", "inspect"].includes(r.action)));
 });
 
 test("/99settings groups Computer Use permissions and updates defaults without changing an active session", async t => {
@@ -1232,26 +1424,55 @@ test("sequence accepts window, screen and monitor expressions through the tool s
   assert.equal(requests.at(-1).guard, undefined, "a monitor-only crop must not acquire a window guard");
 });
 
-test("only an explicitly targeted, unpinned Windows command can follow the canvas into its editor", async t => {
+test("Windows receiver checks use the input plan and observed frame, not an application identity", () => {
+  const frame = { ...desktop.windows![0], pid: 42, title: "Untitled - Workspace" };
+  const second = { ...frame, id: "456", pid: 77, title: "Draft - 文档" };
+  const d = { ...desktop, windowsSessionId: 7, windows: [frame, second] };
+  const key = (key: string) => ({ action: "key" as const, key });
+  const wait = { action: "wait" as const, ms: 80 };
+  const type = { action: "type" as const, text: "sample" };
+  const plan = (steps: Args["steps"], view: Desktop = d, window = frame.id) =>
+    planSequence({ action: "sequence", window, steps }, view, false).steps.map((s: any) => s.pinTitle);
+  for (const edit of [type, { ...type, method: "paste" as const }, key("Control+V")]) {
+    const result = plan([key("Ctrl+A"), wait, edit, wait, key("Ctrl+A"), key("Ctrl+C")]);
+    assert.deepEqual(result[2], { prefix: "*", suffix: " - Workspace" });
+    assert.equal(result.filter(Boolean).length, 1);
+    assert.deepEqual(plan([edit, key("Home")], d, second.id)[0], { prefix: "*", suffix: " - 文档" });
+    assert.ok(!plan([edit, { ...key("Home"), window: second.id }]).some(Boolean));
+    assert.ok(!plan([edit, { action: "click", x: 5, y: 150 }, key("Home")]).some(Boolean));
+    assert.ok(!plan([edit, key("Home")], { ...d, windowsSessionId: undefined }).some(Boolean));
+    assert.ok(!plan([edit, key("Home")], { ...d, windows: [{ ...frame, owner: second.id }] }).some(Boolean));
+  }
+  assert.ok(!plan([key("Return"), wait, key("Home")]).some(Boolean));
+  // Plain Enter gets the same timing budget as any other key.
+  assert.doesNotThrow(() => plan(Array.from({ length: 100 }, () => key("Enter"))));
+  assert.ok(!plan([key("Shift+Enter"), key("Home")]).some(Boolean));
+  assert.ok(!plan([key("F7"), key("End")]).some(Boolean));
+  assert.throws(() => plan([{ ...type, pinTitle: { prefix: "*", suffix: "!" } } as any]), /Unexpected type field/);
+});
+
+test("literal input stays pinned across all parts and refuses an unverified text receiver", async t => {
   const frame = { ...desktop.windows![0], pid: 42 };
-  const view = { ...desktop, windowsSessionId: 7, windows: [frame], focused: { window: frame, focusId: "canvas" } };
+  const view = { ...desktop, windowsSessionId: 7, windows: [frame], focused: { window: frame, focusId: "field", textInput: true } };
   const requests: any[] = [];
   const target: Target = { label: "fixture", remote: false, windowsEvents: true, async invoke(req: any) {
     if (req.action !== "type") return Buffer.from(JSON.stringify(view));
     requests.push(req);
-    return Buffer.from(JSON.stringify({ sent: true, handoff: { window: "999", focusId: "command" } }));
+    return Buffer.from(JSON.stringify({ sent: true, handoff: { window: "999", focusId: "different" } }));
   } };
-  const type = (args: Partial<Args>) => perform(target, { action: "type", text: "LINE", ...args }, t.signal);
-  const { data } = await type({ window: frame.id });
-  assert.deepEqual(data, { sent: true, window: "999", focusId: "command" });
-  assert.deepEqual(requests[0].guard, frame);
-  assert.equal(requests[0].commandHandoff, true);
-  assert.equal(requests[0].focusId, "canvas");
-  for (const args of [{}, { window: frame.id, focusId: "canvas" }, { window: frame.id, text: "a".repeat(1025) }]) {
-    assert.equal((await type(args)).data.focusId, "canvas");
+  const type = (args: Partial<Args>) => perform(target, { action: "type", text: "abc", ...args }, t.signal);
+  for (const args of [{}, { window: frame.id }, { window: frame.id, focusId: "field" }, { window: frame.id, text: "a".repeat(1025) }]) {
+    const { data } = await type(args);
+    assert.equal(data.focusId, "field");
+    assert.equal(data.window, frame.id);
   }
+  view.focused.textInput = false;
+  await assert.rejects(type({ window: frame.id }), /No text sent/);
+  await assert.rejects(type({ method: "paste" }), /No text sent/);
   assert.equal(requests.length, 5);
-  assert.ok(requests.slice(1).every(r => !r.commandHandoff));
+  assert.ok(requests.every(r => r.focusId === "field" && !("commandHandoff" in r)));
+  assert.deepEqual(requests.map(r => r.guard), [undefined, frame, frame, frame, undefined]);
+  assert.ok(requests.every(r => !r.autoActivate));
 });
 
 test("Windows keyboard preparation pins the actual owned receiver and cannot grant itself activation", async t => {
@@ -1675,6 +1896,14 @@ test("status shows two compact rows, keeps warnings and full details, and never 
   assert.deepEqual(render(), ["Computer  devbox  Stopped  ctrl+o", "2560×1440  Capture ✓  Mouse ✓  Keyboard ✓"]);
   result.content[0].text = JSON.stringify({ completed: 3, area: { width: 64, height: 32 } });
   assert.deepEqual(render(), ["3 steps sent  64×32  ctrl+o"]);
+  result.content[0].text = JSON.stringify({ elements: [], truncated: true, scanIncomplete: true, virtualizationPossible: true });
+  assert.deepEqual(render(), ["0 elements  list may be virtualized  ctrl+o"]);
+  result.content[0].text = JSON.stringify({ elements: [], truncated: true, scanIncomplete: true });
+  assert.deepEqual(render(), ["0 elements  scan incomplete  ctrl+o"]);
+  result.content[0].text = JSON.stringify({ elements: Array(20).fill({}), truncated: true, resultsLimited: true });
+  assert.deepEqual(render(), ["20+ elements  ctrl+o"]);
+  result.content[0].text = JSON.stringify({ action: "browser", operation: "read", text: "Hello", links: [{}, {}], nextOffset: 60 });
+  assert.deepEqual(render(), ["5 chars  2 links  next offset 60  ctrl+o"]);
 });
 
 test("automatic SSH checks surface degraded capabilities without opening a session", async t => {
@@ -2021,13 +2250,18 @@ test("Windows UIA dispatch guards the element and window, validates selectors an
   await assert.rejects(perform({ ...target, windowsEvents: false }, wait, t.signal), /require Windows/);
   assert.equal(requests.length, 0);
   assert.equal((await run({ action: "inspect", window: "123" })).elements[0].element, element);
-  const result = await run(action);
+  const result = await run({ ...action, waitFor: { ...action.waitFor, control: { ...control, role: "CheckBox" } } });
+  assert.deepEqual(requests.at(-1).eventWait.control, control);
   assert.equal(result.waitFor.control.toggle, "On");
   assert.equal(requests.at(-1).guard.id, "123");
   assert.equal(requests.at(-1).lease, "lease");
   assert.equal(requests.at(-1).eventWait.window, "123");
   assert.equal(requests.at(-1).element, element);
-  assert.equal((await run(wait)).control, null);
+  assert.equal((await run({ ...wait, control: { ...wait.control, role: "Button" } })).control, null);
+  assert.equal(requests.at(-1).eventWait.control.role, "ControlType.Button");
+  await run(wait);
+  assert.equal(requests.at(-1).eventWait.control.checkCollections, true);
+  await assert.rejects(run({ ...wait, control: { ...wait.control, role: "Buton" } }), /UIA role/);
   assert.equal((await run({ ...wait, condition: "controlState", control: { name: "Preview", selected: false } })).source, "uia");
   assert.equal(requests.at(-1).eventWait.control.selected, false);
   capable = false;
@@ -2139,7 +2373,7 @@ test("straight drags preserve step numbers, preflight the endpoint and count the
   assert.equal(steps[1].x, 100);
   assert.equal(steps[1].motion.endUs, 160_000);
   assert.equal(steps[2].button, "right");
-  errors.sequence = "Step 1: Excel cell would switch to an editor mid-input. No text sent. Use F2.";
+  errors.sequence = "Step 1: Cannot confirm a writable text field. No text sent.";
   await assert.rejects(h.run({ action: "sequence", steps: [{ action: "type", text: "品名" }, { action: "key", key: "Enter" }] }), (e: Error) => {
     assert.match(e.message, /No text sent.*Completed 0\/2/);
     assert.doesNotMatch(e.message, /partially executed/);
@@ -3303,7 +3537,7 @@ $frame.Add_ContentRendered({ $panel.Owner = $frame; $panel.Show() })
     const prepared = JSON.parse((await target.invoke({ action: "prepareKeyboard", guard, autoActivate: false }, t.signal)).toString());
     assert.equal(prepared.focused.focusId, f.focusId);
   }
-  const found = await run({ action: "find", window: frame.id, control: { name: "Behind" } });
+  const found = await run({ action: "find", window: frame.id, control: { name: "Behind", role: "CheckBox" } });
   const result = await run({ action: "control", window: frame.id, operation: "toggle", element: found.elements[0].element,
     waitFor: { event: "controlState", control: { name: "Behind", toggle: "On" } } });
   assert.equal(result.waitFor.matched, true);

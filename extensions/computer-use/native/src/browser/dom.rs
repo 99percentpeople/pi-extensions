@@ -1,15 +1,15 @@
 //! Borrow CDP subtrees. Only bounded, matching descriptions leave the target;
 //! input rechecks the same identities independently of the result budget.
-use super::{clean, internal};
+use super::{clean, links, normalized};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
-const MAX_DEPTH: usize = 32;
+const MAX_DEPTH: usize = 64;
 const MAX_VISITS: usize = 32768;
-const MAX_RESULTS: usize = 20;
-const MAX_BYTES: usize = 8192;
+const MAX_RESULTS: usize = 200;
+const MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -17,6 +17,17 @@ pub struct Filter {
     name: Option<String>,
     automation_id: Option<String>,
     role: Option<String>,
+    role_alias: Option<String>,
+    within: Option<String>,
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    preview_chars: usize,
+    #[serde(default)]
+    chunk_text: bool,
+    #[serde(default)]
+    content_roles: Vec<String>,
 }
 impl Filter {
     pub(super) fn validate(&self) -> Result<()> {
@@ -24,9 +35,22 @@ impl Filter {
             self.name.is_some() || self.automation_id.is_some() || self.role.is_some(),
             "Missing browser filter"
         );
-        for s in [&self.name, &self.automation_id, &self.role]
-            .into_iter()
-            .flatten()
+        ensure!(
+            self.limit.is_none_or(|v| (1..=MAX_RESULTS).contains(&v)) && self.preview_chars <= 1024,
+            "Invalid browser page size"
+        );
+        ensure!(
+            !self.chunk_text || (self.within.is_some() && self.role.as_deref() == Some("text")),
+            "Text fragments require a container"
+        );
+        for s in [
+            &self.name,
+            &self.automation_id,
+            &self.role,
+            &self.role_alias,
+        ]
+        .into_iter()
+        .flatten()
         {
             ensure!(
                 !s.trim().is_empty() && s.encode_utf16().count() <= 160,
@@ -35,16 +59,24 @@ impl Filter {
         }
         Ok(())
     }
+    // Roles are not an allowlist. A tag remains searchable even when an
+    // explicit ARIA role overrides its implicit semantics.
+    fn matches_role(&self, tag: &str, role: &str) -> bool {
+        let matches = |v: &str| {
+            tag.eq_ignore_ascii_case(v)
+                || role
+                    .split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case(v))
+                || (v.eq_ignore_ascii_case("link") && matches!(tag, "a" | "area"))
+        };
+        (!self.chunk_text && self.role.as_deref().is_none_or(matches))
+            || self.role_alias.as_deref().is_some_and(matches)
+    }
     fn matches(&self, row: &Value) -> bool {
         self.automation_id
             .as_ref()
             .is_none_or(|v| row["automationId"] == *v)
             && self.name.as_ref().is_none_or(|v| row["name"] == *v)
-            && self.role.as_ref().is_none_or(|v| {
-                row["role"] == *v
-                    || row["tag"] == *v
-                    || v == "textbox" && row["role"] == "searchbox"
-            })
     }
 }
 
@@ -82,31 +114,63 @@ enum Search<'a> {
 impl Document<'_> {
     pub fn find(&self, focused: &RawValue, tab: &str, filter: &Filter) -> Result<Value> {
         filter.validate()?;
-        let tree = self.scan(focused, tab, Search::Find(filter))?;
+        let Id { node_id, .. } =
+            serde_json::from_str(focused.get()).context("Invalid focus reply")?;
+        let tree = self.scan(node_id, tab, Search::Find(filter), &filter.content_roles)?;
         Ok(
             json!({"elements":tree.rows,"truncated":tree.incomplete || tree.limited,
             "scanIncomplete":tree.incomplete,"resultsLimited":tree.limited}),
         )
     }
-    pub fn target(&self, focused: &RawValue, tab: &str, reference: &str) -> Result<Option<Target>> {
-        Ok(self.scan(focused, tab, Search::Target(reference))?.target)
+    pub fn target(
+        &self,
+        tab: &str,
+        reference: &str,
+        content_roles: &[String],
+    ) -> Result<Option<Target>> {
+        Ok(self
+            .scan(0, tab, Search::Target(reference), content_roles)?
+            .target)
     }
-    fn scan<'a>(&self, focused: &RawValue, tab: &'a str, search: Search<'a>) -> Result<Tree<'a>> {
-        let Id { node_id, .. } =
-            serde_json::from_str(focused.get()).context("Invalid focus reply")?;
+    fn scan<'a>(
+        &self,
+        focused: u32,
+        tab: &'a str,
+        search: Search<'a>,
+        content_roles: &'a [String],
+    ) -> Result<Tree<'a>> {
+        ensure!(
+            content_roles.len() <= 8
+                && content_roles
+                    .iter()
+                    .all(|role| (1..=32).contains(&role.len())
+                        && role.bytes().all(|b| b.is_ascii_lowercase())),
+            "Invalid content roles"
+        );
+        let scoped = matches!(search, Search::Find(f) if f.within.is_some());
         let mut tree = Tree {
             doc: self.backend,
+            base: None,
+            inside: !scoped,
+            found: false,
+            previews: Vec::new(),
+            skipped: 0,
             tab,
             search,
+            content_roles,
             target: None,
-            focused: node_id,
+            focused,
             rows: Vec::new(),
             incomplete: false,
             limited: false,
             visited: 0,
             bytes: 2,
         };
-        tree.visit(self.root, 0, true, false)?;
+        tree.visit(self.root, 0, Scope::Main, false)?;
+        ensure!(
+            !scoped || tree.found,
+            "Container unavailable or changed. Run browser find again."
+        );
         Ok(tree)
     }
 }
@@ -121,6 +185,8 @@ struct Node<'a> {
     node_name: String,
     #[serde(default)]
     local_name: String,
+    #[serde(rename = "baseURL")]
+    base_url: Option<String>,
     #[serde(rename = "documentURL")]
     document_url: Option<String>,
     shadow_root_type: Option<String>,
@@ -138,15 +204,31 @@ struct Node<'a> {
 fn string(v: &RawValue) -> Result<String> {
     serde_json::from_str(v.get()).context("Invalid DOM string")
 }
+fn dom_id(parts: &impl serde::Serialize) -> Result<String> {
+    let digest = Sha256::digest(serde_json::to_vec(parts)?);
+    Ok(format!("dom:{:.24}", format!("{digest:x}")))
+}
 pub(super) struct Target {
     pub backend: u32,
     pub editable: bool,
-    pub focused: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Main,
+    ShadowRoot,
+    ReadOnly,
 }
 struct Tree<'a> {
     doc: u32,
+    base: Option<url::Url>,
+    inside: bool,
+    found: bool,
+    previews: Vec<String>,
+    skipped: usize,
     tab: &'a str,
     search: Search<'a>,
+    content_roles: &'a [String],
     target: Option<Target>,
     focused: u32,
     rows: Vec<Value>,
@@ -159,33 +241,81 @@ impl Tree<'_> {
     fn emit(&mut self, mut row: Value, name_clipped: bool) -> Result<()> {
         // A clipped label is useful for display, never an exact name match.
         if let Search::Find(filter) = self.search
+            && self.inside
+            && !self.limited
             && !(name_clipped && filter.name.is_some())
             && filter.matches(&row)
         {
+            if self.skipped < filter.offset {
+                self.skipped += 1;
+                return Ok(());
+            }
             if name_clipped {
                 row["textTruncated"] = true.into();
             }
-            self.bytes += 1 + serde_json::to_vec(&row)?.len();
-            if self.rows.len() == MAX_RESULTS || self.bytes > MAX_BYTES {
-                self.limited = true;
-            } else {
+            // Stop at the first omitted match, never skip a large row and
+            // emit a later one. Offsets count matches, not visited DOM nodes.
+            self.bytes += usize::from(!self.rows.is_empty()) + serde_json::to_vec(&row)?.len();
+            self.limited = self.rows.len() == filter.limit.unwrap_or(50) || self.bytes > MAX_BYTES;
+            if !self.limited {
                 self.rows.push(row);
             }
         }
         Ok(())
     }
-    // Only propagate text to a clickable ancestor through already classified
-    // light-DOM children. Never concatenate an editor, frame or shadow tree.
+    // Previews and reads consume the same filtered text nodes as role:text.
+    // Keep preview text separate from action labels and their identity hashes.
+    fn text(&mut self, raw: &str, requested: bool) -> Result<()> {
+        let Search::Find(filter) = self.search else {
+            return Ok(());
+        };
+        for preview in &mut self.previews {
+            let remaining = (filter.preview_chars + 1).saturating_sub(preview.chars().count());
+            if remaining != 0 && !raw.trim().is_empty() {
+                let separator = (!preview.is_empty()).then_some(' ');
+                preview.extend(separator.into_iter().chain(normalized(raw)).take(remaining));
+            }
+        }
+        if !requested {
+            return Ok(());
+        }
+        if filter.chunk_text {
+            let mut chars = normalized(raw);
+            let mut continued = false;
+            while !self.limited {
+                let part: String = chars.by_ref().take(1024).collect();
+                if part.is_empty() {
+                    break;
+                }
+                self.emit(
+                    json!({"role":"text", "name":part, "continued":continued}),
+                    false,
+                )?;
+                continued = true;
+            }
+        } else {
+            let (text, clipped) = super::clean_label(raw);
+            if !text.is_empty() {
+                self.emit(json!({"role":"text","name":text}), clipped)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Only propagate names through already classified light-DOM children.
     fn visit(
         &mut self,
         data: &RawValue,
         depth: usize,
-        main: bool,
+        scope: Scope,
         naming: bool,
     ) -> Result<(String, bool)> {
         let empty = (String::new(), false);
+        if self.limited || (self.found && !self.inside) {
+            return Ok(empty);
+        }
         if depth >= MAX_DEPTH || self.visited >= MAX_VISITS {
-            self.incomplete = true;
+            self.incomplete |= self.inside;
             return Ok((String::new(), true));
         }
         self.visited += 1;
@@ -206,32 +336,42 @@ impl Tree<'_> {
         {
             return Ok(empty);
         }
-        if node.document_url.as_deref().is_some_and(internal) {
-            ensure!(depth > 0, "Page changed. Run browser operation tabs again.");
-            return Ok(empty);
+        if node.node_type == 9 {
+            self.base = node
+                .base_url
+                .or(node.document_url)
+                .filter(|s| s.len() <= 16384)
+                .and_then(|s| url::Url::parse(&s).ok());
         }
         if node.node_type == 3 {
-            let requested =
-                matches!(self.search, Search::Find(f) if f.role.as_deref() == Some("text"));
-            if !naming && !requested {
+            let requested = self.inside
+                && matches!(self.search, Search::Find(f) if f.role.as_ref().is_some_and(|role| role.eq_ignore_ascii_case("text")));
+            if !naming && !requested && self.previews.is_empty() {
                 return Ok(empty);
             }
             let raw = string(node.node_value.context("Missing DOM text")?)?;
-            let (text, truncated) = super::clean_label(&raw);
-            if requested && !text.is_empty() {
-                self.emit(json!({"role":"text","name":text}), truncated)?;
-            }
-            return Ok((text, truncated));
+            self.text(&raw, requested)?;
+            return Ok(if naming {
+                super::clean_label(&raw)
+            } else {
+                empty
+            });
         }
         let (pairs, remainder) = node.attributes.as_chunks::<2>();
         ensure!(remainder.is_empty(), "Invalid DOM attributes");
         let mut disabled = false;
+        let mut editable = false;
+        let mut aria_role = String::new();
+        let mut href = None;
         let mut kind = String::new();
         let mut attrs = Vec::new();
         for &[key, value] in pairs {
             let key = string(key)?.to_ascii_lowercase();
             match key.as_str() {
-                "contenteditable" | "hidden" | "inert" => return Ok(empty),
+                "hidden" | "inert" => return Ok(empty),
+                // A declared role or label is searchable, but never walk
+                // editable content or derive an action from that metadata.
+                "contenteditable" => editable = !string(value)?.eq_ignore_ascii_case("false"),
                 "aria-hidden" if string(value)?.eq_ignore_ascii_case("true") => {
                     return Ok(empty);
                 }
@@ -260,53 +400,134 @@ impl Tree<'_> {
                         return Ok(empty);
                     }
                 }
-                "id" | "role" | "aria-label" | "placeholder" | "alt" => attrs.push((key, value)),
+                "role" => aria_role = string(value)?.trim().to_ascii_lowercase(),
+                "href" => href = Some(value),
+                "id" | "aria-label" | "placeholder" | "alt" => attrs.push((key, value)),
                 _ => (),
             }
         }
+        // Descend into author shadow trees without crossing an iframe, a
+        // disabled host or a closed root. Recheck each live host at dispatch.
+        let main = !disabled
+            && !editable
+            && match scope {
+                Scope::Main => true,
+                Scope::ShadowRoot => {
+                    node.node_type == 11 && node.shadow_root_type.as_deref() == Some("open")
+                }
+                Scope::ReadOnly => false,
+            };
         let editor = tag == "textarea"
             || tag == "input" && matches!(kind.as_str(), "" | "text" | "search" | "tel" | "url");
         let clickable = matches!(tag, "button" | "a" | "summary")
             || tag == "input"
                 && matches!(kind.as_str(), "button" | "checkbox" | "radio" | "submit");
+        // Pointer activation is independent of the keyboard tab order.
+        let names_from_text = clickable || self.content_roles.contains(&aria_role);
+        let custom_button = matches!(tag, "div" | "span") && aria_role == "button" && !naming;
+        let actionable = editor || clickable || custom_button;
+        let role = match tag {
+            _ if !aria_role.is_empty() => &aria_role,
+            "input" if kind == "search" => "searchbox",
+            "input" | "textarea" if editor => "textbox",
+            "input" if matches!(kind.as_str(), "checkbox" | "radio") => &kind,
+            "input" if clickable => "button",
+            "a" | "area" => "link",
+            _ => tag,
+        };
+        let wanted = self.inside
+            && node.node_type == 1
+            && match self.search {
+                Search::Find(f) => f.matches_role(tag, role),
+                Search::Target(_) => actionable,
+            };
+        let descend = !editable && !matches!(tag, "input" | "textarea");
+        let bind = main && self.doc != 0 && node.backend_node_id != 0;
+        // A read handle is not an input handle. Revalidate it before
+        // collecting descendants, so a missing scope never widens the query.
+        let container = descend
+            && node.node_type == 1
+            && !names_from_text
+            && !matches!(tag, "html" | "body" | "area")
+            && (!node.children.is_empty() || !node.shadow_roots.is_empty());
+        let preview =
+            container && wanted && matches!(self.search, Search::Find(f) if f.preview_chars > 0);
+        let mut reference = None;
+        if bind && container && (!self.inside || preview) {
+            reference = Some(dom_id(&(
+                "read",
+                self.tab,
+                self.doc,
+                node.backend_node_id,
+                depth,
+                tag,
+                role,
+                &attrs,
+            ))?);
+        }
+        let enter = !self.inside && matches!(self.search, Search::Find(f) if reference == f.within);
+        if enter {
+            self.found = true;
+            self.inside = true;
+        }
+        if preview {
+            self.previews.push(String::new());
+        }
         let mut label = String::new();
         let mut clipped_label = false;
-        if !matches!(tag, "input" | "textarea") {
+        if descend {
             for child in node.children {
+                if self.limited || (self.found && !self.inside) {
+                    break;
+                }
                 if self.visited >= MAX_VISITS {
-                    self.incomplete = true;
+                    self.incomplete |= self.inside;
                     clipped_label = true;
                     break;
                 }
-                let (part, clipped) =
-                    self.visit(child, depth + 1, main && !disabled, naming || clickable)?;
+                let (part, clipped) = self.visit(
+                    child,
+                    depth + 1,
+                    if main { Scope::Main } else { Scope::ReadOnly },
+                    naming || names_from_text,
+                )?;
                 clipped_label |= clipped;
-                if (naming || clickable) && !part.is_empty() && label.len() < 640 {
+                if (naming || names_from_text) && !part.is_empty() && label.len() < 640 {
                     if !label.is_empty() {
                         label.push(' ');
                     }
                     label.push_str(&part);
                 }
             }
-            for child in node.shadow_roots.into_iter().chain(node.content_document) {
+            for child in node.shadow_roots {
                 if self.visited >= MAX_VISITS {
-                    self.incomplete = true;
+                    self.incomplete |= self.inside;
                     break;
                 }
-                self.visit(child, depth + 1, false, false)?;
+                self.visit(
+                    child,
+                    depth + 1,
+                    if main {
+                        Scope::ShadowRoot
+                    } else {
+                        Scope::ReadOnly
+                    },
+                    false,
+                )?;
+            }
+            if let Some(frame) = node.content_document {
+                let base = self.base.take();
+                self.visit(frame, depth + 1, Scope::ReadOnly, false)?;
+                self.base = base;
             }
         }
-        if node.node_type != 1 || (!editor && !clickable && attrs.is_empty()) {
+        if enter {
+            self.inside = false;
+        }
+        let body = if preview { self.previews.pop() } else { None };
+        if !wanted || self.limited {
             return Ok((label, clipped_label));
         }
-        let role = match tag {
-            "input" if kind == "search" => "searchbox",
-            "input" | "textarea" if editor => "textbox",
-            "input" if matches!(kind.as_str(), "checkbox" | "radio") => &kind,
-            "input" if clickable => "button",
-            "a" => "link",
-            _ => tag,
-        };
         let mut row = json!({"tag":clean(tag),"role":clean(role)});
         if !kind.is_empty() {
             row["type"] = clean(&kind).into();
@@ -335,15 +556,40 @@ impl Tree<'_> {
         {
             row["name"] = row[key].clone();
             name_clipped = clipped_attrs.contains(&key);
-        } else if clickable && !label.is_empty() {
+        } else if names_from_text && !label.is_empty() {
             let (name, clipped) = super::clean_label(&label);
             row["name"] = name.into();
             name_clipped = clipped || clipped_label;
         }
-        let focused = self.focused != 0 && node.node_id == self.focused;
-        if main && !disabled && self.doc != 0 && node.backend_node_id != 0 && (editor || clickable)
+        if let Some(text) = body
+            && let Search::Find(filter) = self.search
         {
-            let digest = Sha256::digest(serde_json::to_vec(&(
+            if text.chars().count() > filter.preview_chars || clipped_label {
+                row["textTruncated"] = true.into();
+            }
+            row["text"] = text
+                .chars()
+                .take(filter.preview_chars)
+                .collect::<String>()
+                .into();
+            if let Some(id) = reference {
+                row["element"] = id.into();
+                row["operations"] = json!(["read"]);
+            }
+        }
+        let destination = match href {
+            Some(value)
+                if !editable
+                    && (matches!(tag, "a" | "area")
+                        || role.split_ascii_whitespace().any(|r| r == "link")) =>
+            {
+                links::describe(&mut row, self.base.as_ref(), &string(value)?)
+            }
+            _ => None,
+        };
+        let focused = self.focused != 0 && node.node_id == self.focused;
+        if bind && actionable {
+            let reference = dom_id(&(
                 self.tab,
                 self.doc,
                 node.backend_node_id,
@@ -351,14 +597,13 @@ impl Tree<'_> {
                 &row,
                 &label,
                 name_clipped,
-            ))?);
-            let reference = format!("dom:{:.24}", format!("{digest:x}"));
+                destination,
+            ))?;
             if matches!(self.search, Search::Target(wanted) if wanted == reference) {
                 ensure!(self.target.is_none(), "Ambiguous browser element");
                 self.target = Some(Target {
                     backend: node.backend_node_id,
                     editable: editor,
-                    focused,
                 });
             }
             row["operations"] = if editor {

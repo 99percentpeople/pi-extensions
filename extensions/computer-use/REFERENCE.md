@@ -23,7 +23,7 @@ the short mark and show you the result without drawing again.
 | [Precise input](#pointer-actions-and-sequences) | Draw paths, hold Shift while dragging, or combine up to 128 steps in one request. Check [keyboard focus](#keyboard-and-focus) before typing multiline text or sending shortcuts. |
 | [Visual verification](#verify-changes-and-wait-for-conditions) | Compare up to 16 regions, return only the changed area, or wait for a window to settle before capturing it. |
 | [Windows and controls](#window-management) | Arrange windows and operate controls with Windows UIA, macOS AX or Linux AT-SPI. |
-| [Chromium](#read-only-browser-inspection) | Read a debugging-enabled tab without scripts. Separately opt in to [foreground element actions](#foreground-browser-input). |
+| [Browser](#read-only-browser-inspection) | Optionally query a CDP tab without scripts. Separately opt in to [foreground element actions](#foreground-browser-input). |
 | [Remote desktops](#ssh-remote) | Keep Pi on your machine. Desktop actions follow the active remote workspace without installing Pi or a persistent control service on the target. |
 
 ## Quick start
@@ -213,7 +213,7 @@ Esc shortcut. Use `/computer stop` to exit in that case.
 The native bridge supports x64 and ARM64 on Linux X11, Windows and macOS 14+.
 An SSH target needs no Rust, Python, Swift, Node.js, npm or internet access.
 The same executable provides desktop operations, the independent indicator
-and [read-only Chromium inspection](#read-only-browser-inspection).
+and [read-only browser inspection](#read-only-browser-inspection).
 
 ### On-demand npm delivery
 
@@ -710,24 +710,11 @@ default window, or the selected/primary monitor if there is no default.
 All target IDs must already be visible when the batch starts. Split the
 batch to discover a new popup or reobserve a moved or retitled window.
 
-**AutoCAD on Windows:** If typing on the canvas opens a command editor,
-target the observed **main frame**, not a guessed panel. For example, to
-enter a command name without submitting it:
-
-```json
-{"action":"sequence","window":"123","steps":[{"action":"type","text":"LINE"}],"captureAfter":true}
-```
-
-When a single-line `type` starts on a recognized AutoCAD drawing view,
-the helper can follow **one** focus change to a dynamic edit under that view
-or a directly owned, untitled WPF command panel. It checks the frame, process,
-thread, focused UIA Edit, password state, runtime identity and caret before
-sending the remaining characters. It does not click, reactivate or replay
-the prefix during the handoff. This also applies to a single-part standalone
-`type` with a frame target. An explicit `focusId`, a different application,
-a second editor or an unconfirmed target cannot use this exception.
-Check the result before submitting with a separate `key` step for Enter.
-After an interruption, observe the actual command line before proceeding.
+If an action opens an editor, stop at that boundary. Observe its window,
+focus and selection before sending text. The helper does not transfer the
+remaining characters of a `type` to another control, even if it belongs to
+the same process. After an interruption, check what arrived; do not replay
+the batch. Submit separately only after verifying the result.
 
 ## Window management
 
@@ -739,13 +726,13 @@ Choose an ID from `windows`. Visible windows and `minimized` windows are separat
 {"action":"window","window":"123","operation":"resize","width":"monitor.width / 2","height":600}
 ```
 
-On Windows, `activate` checks the exact foreground window. `foreground:true` with `sent:false` means it was already in front. Otherwise the helper requests activation once and observes for up to 600 ms, including when Windows initially reports failure. An unconfirmed request is an error. Check `focus` and `windows`; if Windows blocks activation, bring the target forward manually. The helper never sends Alt, attaches input queues or clicks a page to force activation. A foreground window does not prove that a particular browser tab or field has focus.
+On Windows, `activate` checks the exact foreground window. `foreground:true` with `sent:false` means it was already in front. Otherwise the helper requests activation once and observes for up to 600 ms, including when Windows initially reports failure. An unconfirmed request is an error. Check `focus` and `windows`; if Windows blocks activation, bring the target forward manually. The helper never sends Alt, attaches input queues or clicks a page to force activation. A foreground window does not prove that a particular browser tab or field has focus. `focus` distinguishes missing keyboard focus, inconsistent foreground handles, a minimized window, and an untitled surface with no verified owner. These are observation failures, not permission to force activation.
 
 Other operations: `minimize`, `maximize`, `restore`, `close`. Move requires an on-screen origin; resize takes positive dimensions. X11 requires a cooperating EWMH window manager. macOS uses Accessibility and maps maximize/restore to zoom where the window exposes its current state; some apps hide minimized windows, omit zoom state, or do not allow resizing. Windows respects foreground activation restrictions. Window-management `captureAfter:true` captures a monitor, since the old window may no longer exist.
 
 ## Clipboard
 
-The clipboard belongs to the **target** desktop. Use these actions only when requested. Read and write are independent capabilities and both are blocked in view-only mode. A read returns plain text to the model and history; a write **replaces** the old contents, including non-text formats. The limit is 16,384 UTF-16 units. X11 requires a persistent worker for write: the selection lasts until ownership changes or the worker exits, not across sessions. One-shot X11 transports can read but cannot keep ownership after exit.
+The clipboard belongs to the **target** desktop. Use these actions only when requested. Do not read, replace or clear a personal clipboard for testing or cleanup. Test with synthetic data on an isolated desktop with an empty clipboard and sharing, history and synchronization disabled. Read and write are independent capabilities and both are blocked in view-only mode. A read returns plain text to the model and history; a write **replaces** the old contents, including non-text formats. The limit is 16,384 UTF-16 units. X11 requires a persistent worker for write: the selection lasts until ownership changes or the worker exits, not across sessions. One-shot X11 transports can read but cannot keep ownership after exit.
 
 ```json
 {"action":"clipboard","operation":"status"}
@@ -804,14 +791,14 @@ field ID across a focus change.
   editor: on the keyboard path LF and CRLF send **Enter**, which can submit a
   form, message or command. Use `key` for an actual Enter or Tab keystroke.
 - For long text on Windows, prefer a standalone `type` with `focusId` and
-  no delay. In supported Unicode multiline Edit/RichEdit controls (including
-  common Notepad versions), the helper inserts the whole string at the caret
+  no delay. In supported Unicode multiline Edit/RichEdit controls,
+  the helper inserts the whole string at the caret
   or replaces the current selection in one undoable `EM_REPLACESEL` operation.
   Line breaks are literal, not keypresses. `typeMethod: "replaceSelection"`
   means the final caret position matched the expected UTF-16 advance. This
   catches truncation, not same-length substitutions. By default the helper does not
   read back the document. An uncertain edit is never resent as keystrokes.
-- Other Windows targets (including browsers), positive `typeDelayMs`, and
+- Other supported Windows fields, positive `typeDelayMs`, and
   typing after queued mouse or keyboard input in the same sequence use
   `SendInput`. This prevents an edit overtaking e.g. Ctrl+A. A standalone
   result reports `typeMethod: "sendInput"` on this path. Non-ASCII requests
@@ -862,17 +849,24 @@ field ID across a focus change.
   change during keyboard focus checks restarts the pair of stable samples;
   it does not authorize another window or replay an input. A failed step can
   have partial effects; inspect the result instead of replaying the batch.
-- In Excel use F2 to enter cell edit mode first. Check the selection before
-  typing: F2 edits existing text rather than replacing it. Multi-packet typing
-  on a recognized Windows Excel grid cell is refused before the first packet.
-  After a plain Enter from a recognized in-cell editor, the next guarded
-  keyboard step in the same window waits for two consistent, enabled grid-cell
-  observations (up to 800 ms of polling). A dialog or timeout stops the batch.
-  This does not guarantee which cell Excel selected; check the result.
-- On Windows, Blender can expose the viewport and its search popup as the
-  same window-level control. In that case keyboard `type` refuses literal
-  input rather than reporting unverified Unicode packets as a successful edit.
-  Confirm the search box visually and inspect `imeMode` from `action: "focus"`.
+- A tabbed Windows document can also change its title after a `type` or
+  Ctrl+V. A guarded keyboard continuation can accept one changed title
+  starting with `*` and retaining the original ` - …` suffix. It requires the
+  same foreground frame, process, geometry, native multiline document, UIA
+  editor identity and uniquely selected tab identity. Missing evidence keeps
+  strict title checks. The helper checks tab identity at the edit and on an
+  actual title change, not on every keystroke. Waits preserve the pin; a focus
+  change, pointer input, activation or window switch ends it. No clipboard or
+  editor text is read to predict a title.
+- Enter uses the same focus checks as other keys. If the next step depends on
+  a transition, observe it or use `waitFor` rather than assuming a fixed delay.
+- On Windows, `focus.textInput` indicates whether literal input, including
+  `method:"paste"`, is available. A control that explicitly reports itself
+  writable need not expose a text-reading pattern or a particular role. If
+  that flag is unavailable, a supported native editor or UIA Edit qualifies.
+  Disabled, password and explicitly read-only controls do not. Focus the actual
+  editor and verify the selection.
+  For individual key steps, check `imeMode` from `action:"focus"`.
   This read-only Windows IME hint is `native` (native script or full-width),
   `alphanumeric`, `closed`, or `unknown`. Legacy IME reports can be incomplete;
   the tool never reads composition text or changes the input method. Space
@@ -882,7 +876,8 @@ field ID across a focus change.
   when the active keyboard layout maps the whole chord unambiguously. No
   alternate input method is tried after dispatch.
 - Standalone keyboard input prepares the target **before** the verification
-  baseline and event subscription. All parts use that same focus ID; a change
+  baseline and event subscription. Windows verifies the prepared field again at
+  dispatch without another settling delay. All parts use the same focus ID; a change
   stops later parts without reactivation. Earlier input may already have
   reached the app. In a sequence, activation is part of the observed batch
   and can itself satisfy a focus or foreground event.
@@ -917,6 +912,19 @@ The bridge reports `truncated: true` and withholds action references
 when a traversal hits its limit or cannot determine password protection.
 It will not use an incomplete tree to confirm a wait or operate a control.
 
+Windows `find` and control waits accept the exact UIA short role `Button`
+or its full form `ControlType.Button`; results use the full form. An unknown
+role is an error, not a successful `controlGone` check. Other providers keep
+their own role names.
+
+For unqualified and collection-item searches, `virtualizationPossible:true`
+means the provider may expose only part of a list, tree or grid. An empty
+result then has `scanIncomplete:true`, not `resultsLimited:true` merely
+because items may be offscreen. `controlGone` cannot confirm disappearance
+from such a miss. Visible references are still checked individually. A
+search never scrolls, changes selection or materializes items. If appropriate,
+bring the relevant area into view as a separate action and search again.
+
 For a visible, enabled control use its current `element` and one of its
 `operations`: `invoke` activates the control, `toggle` advances its state,
 `select` uses SelectionItemPattern.Select (which can replace the selection), and `expand` or `collapse` uses ExpandCollapsePattern. `uia` remains a Windows alias for `control`.
@@ -950,36 +958,63 @@ window/focus waits, `captureAfter` and `verifyChange`.
 
 ## Read-only browser inspection
 
-- For Chromium, use a dedicated browser profile already listening for local
-  DevTools connections. For example, start a test instance on Linux with
+Choose desktop input, native controls or browser operations according to the
+observed UI. Browsers do not require a special workflow or a debugging port
+for ordinary desktop input.
+
+- For optional Chrome DevTools Protocol (CDP) operations, use a dedicated
+  profile already listening locally. For example, start a test instance on Linux with
   `chromium --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir="$(mktemp -d)"`.
   Keep the debugging port private. The plugin does not change your browser,
   enable debugging, or attach to an ordinary non-debug session.
-- All Chromium page operations use `action:"browser"`. Start with
-  `{"action":"browser","operation":"tabs"}`, then
-  `{"action":"browser","operation":"find","tab":"PAGE_ID","control":{"role":"searchbox"}}`.
-  A nonempty filter is required. Match `name`, `automationId` or `role`;
-  combine fields to narrow the results. Role accepts tags and semantic roles
-  such as `link`, `textbox` and `searchbox`. Use `role:"text"` for bounded
-  text snippets; `textTruncated` marks a clipped snippet. There is no full-page
-  output. Matching happens on the target before applying the 20-result and
-  8 KiB element-list limits. `resultsLimited` means more matches existed;
-  `scanIncomplete` means part of the document was not searched. Either sets
-  `truncated`. Script bodies, field values and internal shadow trees are omitted.
-  Use a screenshot for viewport positioning.
-  The top document's `:focus` match gets `focused: true` when available.
-  Confirm desktop focus separately before typing. Visible page content can
-  still be sensitive. Only fixed read-only CDP queries are sent. No JavaScript
-  is evaluated in the page.
+- Use `tabs` for the page ID, then `find` with at least one of `control.name`,
+  `automationId` (HTML `id`) or `role`. Combine fields for an exact match.
+  Browser `role` accepts any HTML tag or explicit ARIA role, not just known
+  controls. For example, `article` finds both `<article>` and `<div role="article">`.
+  `textbox` also matches `searchbox`. `text` finds short text snippets.
+  `aria-label` takes precedence over nested button or link text.
+- `find` includes up to 512 characters of container `text`. `textTruncated`
+  marks a clipped preview or label. Use a returned `element` with `read` in
+  its `operations` to read that container's text and links, or pass the same
+  `element` to `find` to search only its descendants. A stale or wrong-tab
+  reference fails rather than widening the search. Reading does not grant input.
+
+```jsonl
+{"action":"browser","operation":"tabs"}
+{"action":"browser","operation":"find","tab":"PAGE_ID","control":{"role":"article"},"limit":100}
+{"action":"browser","operation":"read","tab":"PAGE_ID","element":"dom:0123456789abcdef01234567"}
+{"action":"browser","operation":"find","tab":"PAGE_ID","element":"dom:0123456789abcdef01234567","control":{"role":"link"}}
+```
+
+- `find` and `read` return **50 rows by default**, up to 200 with `limit`.
+  The 32 KiB row budget may fill first. To continue, repeat the same query
+  with `offset` set to the returned `nextOffset`, not the requested limit.
+  `find` also accepts pagination inside `control`. `read` counts text fragments
+  and links together; `continued:true` joins the first fragment to the previous
+  page without a space. Pages reflect the live document, not a frozen snapshot.
+  `resultsLimited` means another match was omitted; `scanIncomplete` means
+  some nodes were not searched. Either sets `truncated`. There is no DOM dump.
+- `find` and `read` resolve `href` against the document's base URL without
+  opening it. Returned URLs retain usernames, passwords, query parameters
+  and fragments. **Secrets in links can reach the model and session history.**
+  `hrefRedacted` indicates the entire address was omitted (no host, inline
+  data, script, file or blob URL, or more than 4096 bytes).
+- All CDP `page` targets, including internal and extension pages, use the same
+  queries. The browser may decline a request. Script bodies, field values,
+  editable contents and user-agent shadow trees are omitted. An editable
+  element's declared role and label can still match. Use a screenshot for
+  viewport positioning. `focused:true` marks the top document's `:focus`,
+  which can be a shadow host. Confirm focus before typing.
 - Set `PI_COMPUTER_CDP_PORT` in Pi's environment to change the default port
   9222. The native worker connects directly to `127.0.0.1` on the **target**
   without using proxies, following redirects or trusting advertised debugger
-  URLs. It returns at most 100 page IDs and titles. `find` checks the ID against
-  a fresh list, then sends only `DOM.getDocument` and a `DOM.querySelector`
-  for `:focus`. It omits password labels and editable subtrees. Each request
-  has an eight-second deadline. The native limits are 2 MiB for the page
-  list, 16 MiB per WebSocket message and 32,768 visited nodes over 32 levels.
-- `browser` operations `tabs` and `find` require only `browserRead` and
+  URLs. It returns at most 100 page IDs and titles. `find` and `read` check the
+  ID against a fresh list, then send only `DOM.getDocument` and a fixed
+  `DOM.querySelector` for `:focus`, never page scripts. Password labels are
+  omitted. Each request has an eight-second deadline. The native limits are
+  2 MiB for the page list, 16 MiB per WebSocket message and 32,768 visited
+  nodes over 64 levels.
+- `browser` operations `tabs`, `find` and `read` require only `browserRead` and
   work in view-only mode or on a headless target without a display. Browser
   queries are separate from the native accessibility tree.
   Desktop actions still require an interactive desktop.
@@ -994,16 +1029,36 @@ window/focus waits, `captureAfter` and `verifyChange`.
 {"action":"browser","tab":"PAGE_ID","window":"123","element":"dom:0123456789abcdef01234567","operation":"type","text":"Hello","verifyText":true}
 ```
 
-Input rechecks the desktop session, foreground Chromium window, page title, frame geometry, document and node identity. Only HTTP(S) or file pages are eligible. Background, hidden, covered, disabled, password, frame and shadow-tree targets are not supported. The target must be in view. `type` requires the exact field to already have focus. The helper uses a fixed function in an isolated Chromium world for live checks, DOM activation, range replacement and optional verification. Text is passed as a data argument, never source code. No user script, arbitrary CDP command, URL, selector or automatic tab activation is exposed. DOM actions are not trusted physical gestures; a site may ignore them. Verify before proceeding. A browser click can still submit forms or navigate.
+An enabled, standalone `div` or `span` with `role="button"` can be clicked
+regardless of its keyboard tab order. Open shadow trees in the main document
+support the same actions. The helper checks the target and each shadow host
+for visibility and occlusion. It checks focus inside the field's actual root
+when typing. Frames, closed roots and browser-managed shadow trees are not
+input targets.
+
+Input checks the desktop session, foreground window, page title, frame geometry,
+document and node identity instead of testing browser brands or page schemes.
+The target must be visible, enabled and unprotected. The helper uses a fixed
+function in an isolated world for live checks, DOM activation, range replacement
+and optional verification. Text is a data argument, never source code. The tool
+exposes no user script, arbitrary CDP command, caller-supplied URL, selector or automatic tab
+activation. A DOM click can submit a form or navigate, but a site may also
+ignore it. Verify the outcome before proceeding.
 
 ## Helper lifecycle
 
-The TypeScript extension on the Pi host handles permissions, session policy,
-coordinates, gesture timing and easing, observation, verification and results.
-It sends a complete plan with timed motion fractions in one request. The Rust
-bridge samples the actual pointer at dispatch, checks local safety conditions
-and executes the plan without per-frame SSH round trips. Sensitive UIA and
-browser content is filtered on the target before crossing the pipe.
+The TypeScript host handles permissions, session policy, coordinates, timing,
+receiver constraints, query aliases, label rules and result interpretation.
+It sends a complete, bounded plan in one request. The Rust bridge exposes
+platform capabilities and executes generic operations. It checks live window,
+field and tab identities, input safety, leases and provider limits locally.
+The bridge omits protected form values before sending results to the host.
+This avoids per-step SSH round trips and keeps safety checks next to dispatch.
+
+Use capabilities, not application names, executable paths, private widget IDs
+or product-specific shortcuts. Neither layer redirects text between fields or
+implements application workflows. The model chooses among enabled operations;
+the helper rechecks the actual target before dispatch.
 
 During a control or view session, desktop observations, input, PNGs and Windows
 UIA operations share one worker. A versioned greeting precedes any request.

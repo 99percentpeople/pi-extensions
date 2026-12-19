@@ -83,21 +83,16 @@ pub enum Keys<'a> {
     Text(&'a str),
 }
 
-// Only explicit modified letters on a confirmed Blender surface use physical
-// scan codes. Keep text, navigation, clipboard shortcuts and other apps on
-// their original path. Never mix representations within a single shortcut.
-pub fn scan_candidate(keys: &[u16]) -> bool {
-    keys.split_last().is_some_and(|(&letter, mods)| {
-        (VK_A..=VK_Z).contains(&letter)
-            && mods.contains(&VK_SHIFT)
-            && mods
-                .iter()
-                .all(|k| matches!(*k, VK_CONTROL | VK_SHIFT | VK_MENU))
-    })
-}
-
+// Only simple non-extended letter chords are eligible for physical mapping.
+// In particular, Esc must keep the lease tag. Never mix representations.
 pub fn mapped_scans(keys: &[u16], mut map: impl FnMut(u16) -> Option<u16>) -> Option<Vec<u16>> {
-    if !scan_candidate(keys) {
+    let (&letter, mods) = keys.split_last()?;
+    if !(VK_A..=VK_Z).contains(&letter)
+        || mods.is_empty()
+        || !mods
+            .iter()
+            .all(|k| matches!(*k, VK_CONTROL | VK_SHIFT | VK_MENU))
+    {
         return None;
     }
     keys.iter()
@@ -205,71 +200,6 @@ pub fn typing(mut text: &str, delay: u16) -> impl Iterator<Item = (Keys<'_>, u16
     })
 }
 
-/// Excel can replace the focused grid receiver after the first dispatch.
-/// Reject the entire multi-packet edit before yielding even the first packet.
-pub fn guarded_typing(
-    text: &str,
-    delay: u16,
-    excel_cell: impl FnOnce() -> bool,
-) -> Result<impl Iterator<Item = (Keys<'_>, u16)>> {
-    if typing(text, delay).nth(1).is_some() && excel_cell() {
-        bail!(
-            "Excel cell would switch to an editor mid-input. No text sent. Use F2, check the editor and selection, then type; F2 edits existing contents."
-        );
-    }
-    Ok(typing(text, delay))
-}
-
-/// A canvas that opens a command editor in response to typing may transfer
-/// *the unsent suffix* once. Never retry a dispatch, even on a focus error.
-pub enum Receiver<T> {
-    Same,
-    Pending,
-    Editor(T),
-}
-
-pub fn send_command<T>(
-    mut target: T,
-    text: &str,
-    delay: u16,
-    mut observe: impl FnMut(&T) -> Result<Receiver<T>>,
-    mut send: impl FnMut(&T, Keys<'_>) -> Result<()>,
-    mut wait: impl FnMut(u16) -> Result<()>,
-) -> Result<Option<T>> {
-    let mut transferred = false;
-    // Never queue the entire ASCII line while the drawing still has focus.
-    for (i, (keys, pause)) in typing(text, delay.max(8)).enumerate() {
-        if i > 0 {
-            let mut ready = false;
-            for _ in 0..=12 {
-                match observe(&target)? {
-                    Receiver::Same => {
-                        ready = true;
-                        break;
-                    }
-                    Receiver::Pending => (),
-                    Receiver::Editor(next) if !transferred => {
-                        target = next;
-                        transferred = true;
-                        // Require another identical, live observation before sending.
-                    }
-                    Receiver::Editor(_) => {
-                        bail!("Command editor changed. Observe before retrying.")
-                    }
-                }
-                wait(15)?;
-            }
-            ensure!(
-                ready,
-                "Command focus did not settle. Observe before retrying."
-            );
-        }
-        send(&target, keys)?;
-        wait(if i == 0 { pause.max(45) } else { pause })?;
-    }
-    Ok(transferred.then_some(target))
-}
-
 #[cfg(test)]
 #[allow(unsafe_code)] // Inspect only the initialized KEYBDINPUT arm.
 mod tests {
@@ -371,16 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn reject_multi_packet_excel_cell_edits_before_yielding_any_input() {
-        for (text, delay) in [("品名", 0), ("AB", 10), ("A\n", 0)] {
-            let err = guarded_typing(text, delay, || true).err().unwrap();
-            assert!(err.to_string().contains("No text sent. Use F2"));
-            assert_eq!(guarded_typing(text, delay, || false).unwrap().count(), 2);
-        }
-        assert_eq!(guarded_typing("品", 0, || true).unwrap().count(), 1);
-    }
-
-    #[test]
     fn mixed_text_keeps_distinct_unicode_packets_and_line_breaks() {
         let sample = format!("长文本输入测试 ABC abc {}", "中文，English１２。".repeat(5));
         assert_eq!(sample.chars().count(), 81);
@@ -402,88 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn command_handoff_sends_each_scalar_once_and_requires_a_stable_editor() {
-        use Receiver::*;
-        let mut observations = [Same, Pending, Editor(2), Same, Same, Same].into_iter();
-        let mut sent = vec![];
-        send_command(
-            1,
-            "LI😀NE",
-            0,
-            |_| Ok(observations.next().unwrap()),
-            |window, keys| {
-                let Keys::Text(text) = keys else { panic!() };
-                sent.push((*window, text.to_owned()));
-                Ok(())
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(
-            sent.iter().map(|(w, _)| *w).collect::<Vec<_>>(),
-            [1, 1, 2, 2, 2]
-        );
-        assert_eq!(
-            sent.into_iter().map(|(_, s)| s).collect::<String>(),
-            "LI😀NE"
-        );
-        assert!(observations.next().is_none());
-    }
-
-    #[test]
-    fn command_never_replays_after_an_unsafe_switch_timeout_or_uncertain_send() {
-        use Receiver::*;
-        for mode in 0..4 {
-            let mut sends = 0;
-            let mut polls = 0;
-            let result = send_command(
-                1,
-                "LINE",
-                12,
-                |_| {
-                    polls += 1;
-                    match mode {
-                        0 => Ok(Pending),
-                        1 => Ok(Editor(polls + 1)),
-                        2 => bail!("foreign or protected"),
-                        _ => Ok(Same),
-                    }
-                },
-                |_, _| {
-                    sends += 1;
-                    ensure!(mode != 3, "partial dispatch");
-                    Ok(())
-                },
-                |_| Ok(()),
-            );
-            assert!(result.is_err());
-            assert_eq!(sends, 1);
-            assert!(polls <= 13);
-        }
-    }
-
-    #[test]
-    fn losing_the_editor_mid_suffix_never_resends_or_redirects_a_packet() {
-        use Receiver::*;
-        let mut seen = [Editor(2), Same, Editor(3)].into_iter();
-        let mut sent = Vec::new();
-        let result = send_command(
-            1,
-            "LINE",
-            0,
-            |_| Ok(seen.next().unwrap()),
-            |window, keys| {
-                let Keys::Text(text) = keys else { panic!() };
-                sent.push((*window, text.to_owned()));
-                Ok(())
-            },
-            |_| Ok(()),
-        );
-        assert!(result.is_err());
-        assert_eq!(sent, [(1, "L".to_owned()), (2, "I".to_owned())]);
-    }
-
-    #[test]
     fn ascii_keeps_fast_path() {
         let text = "Aa1!?_".repeat(95);
         let text = &text[..566];
@@ -496,7 +334,7 @@ mod tests {
     fn shifted_shortcuts_use_only_complete_scan_mappings_and_never_replay() {
         for plain in [
             &[VK_D][..],
-            &[VK_CONTROL, VK_Z],
+            &[VK_CONTROL, VK_ESCAPE],
             &[VK_SHIFT, VK_TAB],
             &[VK_LWIN, VK_SHIFT, VK_D],
         ] {

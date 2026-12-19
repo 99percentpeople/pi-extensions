@@ -142,7 +142,11 @@ for each default-speed sample, then `sendInput` for explicitly paced text.
 It also checks Tab/Shift+Tab focus changes, refusal of a stale pin and a
 window-scoped sequence that follows focus into a second edit control. The
 second control schedules a dirty marker during keyboard preparation, then
-changes the document title to verify that only the marker is tolerated.
+changes the document title to verify that only the marker is tolerated without
+an independently pinned document and selected tab. Portable tests cover guarded
+title changes, loss of either identity, stable receiver sampling, and collection
+searches that cannot establish absence. Use synthetic controls and capabilities,
+not process-name fixtures or program-specific shortcuts.
 Run separately with the desired IME states; the test never changes the IME.
 Portable Rust tests inspect the actual Windows keyboard packets without sending
 anything. The default JS tests check the same input across the PI1 boundary.
@@ -150,6 +154,7 @@ anything. The default JS tests check the same input across the PI1 boundary.
 For clipboard tests use **only a disposable, unlocked Windows VM** with
 clipboard sharing, history and synchronization disabled, no other foreground
 apps and an empty clipboard. These tests replace and clear the real clipboard.
+Never read, overwrite or clear a personal clipboard as setup or cleanup.
 `cargo test --locked --manifest-path extensions/computer-use/native/Cargo.toml native_clipboard_round_trip -- --ignored`
 checks Win32 locks, synthesized text formats and exact RTF restoration without
 sending input. Separately set `PI_TEST_COMPUTER_WIN32_PASTE=1` and use
@@ -158,11 +163,14 @@ Ctrl+V into Edit and RichEdit through both sequence and standalone paths.
 Portable Rust tests simulate version changes, competing owners and rollback.
 
 Rust tests exercise read-only CDP against an isolated loopback fixture. They
-check method and selector allowlists, error redaction, page filtering, limits,
-password omission, editable and shadow trees, and HTTP redirect rejection.
+check fixed methods and selectors, error redaction, URL component preservation,
+click target revalidation, stale container references, result budgets, password
+field omission, editable and shadow trees, and HTTP redirect rejection.
 The separate Linux headless test starts its own temporary Chromium profile on
 an ephemeral port. It exercises the real binary with an empty `PATH`, local
 PI1 and both SSH-style transports, without an X server or Node on the target.
+It tests tag and ARIA queries, scoped reads, relative links, Unicode text
+fragments and all 225 results across both row- and byte-limited pages.
 Set `PI_TEST_CHROMIUM` to use an executable other than `chromium`.
 
 ```sh
@@ -194,8 +202,10 @@ Do not enable these tests on a personal desktop.
 A second GTK fixture overlaps two windows. It checks covered native controls,
 blocked pointer clicks, activation permissions, stale focus and exact text
 in each editor after a multi-window sequence.
-The foreground CDP test uses its own temporary profile and checks a same-title
-background tab, covered and stale elements, exact insertion and redaction.
+The foreground CDP test uses a temporary profile and custom window class. It
+checks a same-title background tab, internal new-tab discovery, covered and
+stale elements, ARIA buttons outside the tab order, nested open shadow roots,
+exact insertion and redaction.
 To test the transparent glow, start `xcompmgr -n` inside the same Xvfb session
 before running the test.
 

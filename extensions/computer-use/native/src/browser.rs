@@ -2,6 +2,7 @@
 //! selector or JavaScript expression. Input is a guarded desktop action only.
 mod dom;
 mod input;
+mod links;
 pub use input::{Input, act};
 #[cfg(test)]
 mod tests;
@@ -29,7 +30,7 @@ pub enum Query {
     Find {
         port: NonZeroU16,
         tab: String,
-        control: dom::Filter,
+        control: Box<dom::Filter>,
     },
 }
 
@@ -51,42 +52,25 @@ struct Page {
 fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-fn internal(url: &str) -> bool {
-    let Some((scheme, _)) = url.trim_start().split_once(':') else {
-        return false;
-    };
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "chrome"
-            | "devtools"
-            | "edge"
-            | "chrome-extension"
-            | "devtools-extension"
-            | "edge-extension"
-            | "chrome-untrusted"
-    )
-}
 fn clean(text: &str) -> String {
     clean_label(text).0
 }
+// Stream normalized text so a large individual node can be paged without
+// building a second copy of the page. Keep label limits in UTF-16 units.
+fn normalized(text: &str) -> impl Iterator<Item = char> {
+    text.split(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}')
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+}
 fn clean_label(text: &str) -> (String, bool) {
     let mut out = String::new();
-    let mut space = false;
     let mut remaining = 160;
-    for ch in text.chars() {
-        if ch.is_whitespace() || ch == '\u{feff}' {
-            space = !out.is_empty();
-            continue;
+    for ch in normalized(text) {
+        if ch.len_utf16() > remaining {
+            return (out.trim_end().to_owned(), true);
         }
-        let cost = ch.len_utf16() + usize::from(space);
-        if cost > remaining {
-            return (out, true);
-        }
-        remaining -= cost;
-        if space {
-            out.push(' ');
-            space = false;
-        }
+        remaining -= ch.len_utf16();
         out.push(ch);
     }
     (out, false)
@@ -97,7 +81,7 @@ pub fn execute(query: Query, cancelled: &AtomicBool) -> Result<Vec<u8>> {
         Query::Tabs { port } => (port, None),
         Query::Find { port, tab, control } => {
             control.validate()?;
-            (port, Some((tab, control)))
+            (port, Some((tab, *control)))
         }
     };
     let browser = Browser {
@@ -127,23 +111,38 @@ struct Reply<'a> {
 }
 
 impl Browser<'_> {
-    fn inspect(&self, query: Option<(String, dom::Filter)>) -> Result<Value> {
-        const UNKNOWN: &str = "Unknown tab ID. Run browser operation tabs again.";
-        ensure!(query.as_ref().is_none_or(|(tab, _)| valid_id(tab)), UNKNOWN);
-        let body = self.list()?;
+    // Discovery, lookup and dispatch agree on page identity. The URL is
+    // used only to confirm that the document has not navigated during input.
+    fn pages(&self) -> Result<impl Iterator<Item = Page> + use<>> {
         let pages: Vec<Page> =
-            serde_json::from_slice(&body).context("Invalid Chromium page list")?;
-        let mut pages = pages
+            serde_json::from_slice(&self.list()?).context("Invalid CDP page list")?;
+        Ok(pages
             .into_iter()
-            .filter(|p| p.kind == "page" && valid_id(&p.id) && !internal(&p.url))
-            .take(100);
+            .filter(|p| p.kind == "page" && valid_id(&p.id)))
+    }
+
+    fn page(&self, tab: &str) -> Result<Page> {
+        const UNKNOWN: &str = "Unknown tab ID. Run browser operation tabs again.";
+        ensure!(valid_id(tab), UNKNOWN);
+        let mut pages = self.pages()?.filter(|p| p.id == tab);
+        let page = pages.next().context(UNKNOWN)?;
+        ensure!(
+            pages.next().is_none(),
+            "Ambiguous page ID. Run browser operation tabs again."
+        );
+        Ok(page)
+    }
+
+    fn inspect(&self, query: Option<(String, dom::Filter)>) -> Result<Value> {
         let Some((tab, control)) = query else {
-            return Ok(
-                json!({"tabs":pages.map(|p| json!({"id":p.id,"title":clean(&p.title)})).collect::<Vec<_>>()}),
-            );
+            let tabs: Vec<_> = self
+                .pages()?
+                .take(100)
+                .map(|p| json!({"id":p.id,"title":clean(&p.title)}))
+                .collect();
+            return Ok(json!({"tabs":tabs}));
         };
-        let page = pages.find(|p| p.id == tab).context(UNKNOWN)?;
-        ensure!(!pages.any(|p| p.id == tab), UNKNOWN);
+        let page = self.page(&tab)?;
         // Rebuild the path on the same loopback endpoint. Ignore advertised
         // webSocketDebuggerUrl and any HTTP redirects, even on an SSH target.
         let mut socket = self.socket(&page.id)?;

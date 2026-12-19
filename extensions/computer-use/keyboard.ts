@@ -43,6 +43,9 @@ export function chord(value: string | undefined) {
   }
   return {
     windows: [...parts.map(p => modifiers.get(p)![0]), key[0]],
+    // No application detection. A shifted letter is eligible only when the
+    // live target layout can round-trip the entire shortcut before dispatch.
+    ...(parts.includes("shift") && !parts.includes("meta") && key[0] >= 65 && key[0] <= 90 && { preferScanCodes: true }),
     mac: { code: key[1], modifiers: parts },
     x11: [...parts.map(p => modifiers.get(p)![1]), key[2]].join("+"),
   };

@@ -325,24 +325,10 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
             }
             Action::Clipboard { op } => clipboard::run(&d, op)?,
             Action::Browser(input) => {
-                let w = req.guard.as_ref().context("Select a Chromium window")?;
+                let w = req.guard.as_ref().context("Select a window")?;
                 crate::browser::act(input, w, cancelled, || {
                     d.live()?;
-                    let (pid, _) = windows()?
-                        .into_iter()
-                        .find(|(_, v)| v == w)
-                        .context("Window changed")?;
-                    let id=objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid).and_then(|app|app.bundleIdentifier()).context("Missing application ID")?;
-                    ensure!(
-                        matches!(
-                            id.to_string().as_str(),
-                            "com.google.Chrome"
-                                | "org.chromium.Chromium"
-                                | "com.microsoft.edgemac"
-                                | "com.brave.Browser"
-                        ) && focus::read()?.window == *w,
-                        "Select a foreground Chromium window"
-                    );
+                    ensure!(focus::read()?.window == *w, "Select the foreground window");
                     Ok(())
                 })?
             }

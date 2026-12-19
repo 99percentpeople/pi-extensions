@@ -137,9 +137,13 @@ struct Fixture {
     unknown: bool,
     reads: Cell<usize>,
     stopped: bool,
+    virtualized: bool,
 }
 impl Provider for Fixture {
     type Node = usize;
+    fn virtualization_possible(&self) -> bool {
+        self.virtualized
+    }
     fn live(&self) -> Result<()> {
         ensure!(!self.stopped, "stopped");
         Ok(())
@@ -203,6 +207,59 @@ fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans(
     let result = Tree::inspect(&f, &0, Some(&query)).unwrap();
     assert!(result.scan_incomplete && !result.results_limited);
     assert!(result.elements[0].element.is_none());
+}
+
+#[test]
+fn virtualized_misses_never_confirm_absence_or_disable_visible_references() {
+    let mut f = Fixture {
+        virtualized: true,
+        ..Fixture::default()
+    };
+    let query: Selector = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
+    let missed = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert!(missed.elements.is_empty() && !missed.results_limited);
+    assert!(
+        !missed.scan_incomplete,
+        "the provider walk itself completed"
+    );
+    assert_eq!(
+        serde_json::to_value(missed).unwrap()["virtualizationPossible"],
+        true
+    );
+    assert!(
+        Tree::read(&f, &0, Some(&query), None)
+            .unwrap()
+            .condition(&query, true)
+            .is_err()
+    );
+    assert!(
+        !Tree::read(&f, &0, Some(&query), None)
+            .unwrap()
+            .condition(&query, false)
+            .unwrap()
+            .0
+    );
+    f.last = 250;
+    let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert!(!found.truncated);
+    let id = found.elements[0].element.as_deref().unwrap();
+    assert_eq!(
+        Tree::read(&f, &0, None, Some(id))
+            .unwrap()
+            .target()
+            .unwrap(),
+        250
+    );
+    f.virtualized = false;
+    f.last = 0;
+    let empty = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert!(!empty.truncated);
+    assert!(
+        serde_json::to_value(empty)
+            .unwrap()
+            .get("virtualizationPossible")
+            .is_none()
+    );
 }
 
 #[test]

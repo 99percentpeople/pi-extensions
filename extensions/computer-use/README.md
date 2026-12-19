@@ -8,12 +8,13 @@ Let Pi operate your desktop and show you what changed.
 
 - Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
 - Capture a window or region and compare before-and-after screenshots.
-- Target different windows in one sequence, including owned Windows command panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
-- For AutoCAD on Windows, target the main frame and type one command line at a time. A single-line `type` without `focusId` can follow one verified transition from the drawing view to its command editor. Use a separate Enter and never replay interrupted input.
-- Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front.
+- Target different windows in one sequence, including owned Windows panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
+- Focus the editor before typing. One `type` targets one field and never transfers remaining characters to another receiver. If focus changes, inspect what arrived before continuing.
+- Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. A search marked `scanIncomplete` cannot establish that an item is missing.
 - Type long text or use direct editor insertion with optional target-side verification.
 - For keyboard input, specify `window` to follow focus inside that window. `focusId` is an optional exact lock. Click, key and sequence results include `focusWindow` and `focusId` when stable. A new dialog needs its own target; never reuse the previous field's ID.
-- Use `action:"browser"` for debugging-enabled Chromium: `operation:"tabs"`, then `"find"` with `tab` and a `control` filter (name, automationId or role). Only matching elements are returned, at most 20 per query; no page dump. For a `dom:` element, use `browser` (not `control`) with `window`, `tab`, `element` and a listed `click`, `focus` or `type` operation. Foreground browser input and clipboard access are separate opt-ins.
+- Pi can choose desktop input, native controls or optional browser operations. With a local CDP debugging port, `action:"browser"` can [find any HTML tag or ARIA role](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#read-only-browser-inspection), including on internal pages. `find` returns container previews and link addresses. Use `read` on a container for its text and links, or search inside it. Returned URLs include credentials, query parameters and fragments, which can reach the model and session history. Results are paged (default 50, up to 200, 32 KiB per page); pass `nextOffset` as `offset` to continue. No whole-page DOM dump.
+- Browser input and clipboard access are separate opt-ins. For browser input use a `dom:` reference, the foreground `window`, `tab` and a listed `click`, `focus` or `type` operation.
 
 ## Quick start
 

@@ -1,12 +1,11 @@
 use super::{
-    Desktop, Point, check_window, command, cursor, cursor_json, editor, focus, layout,
-    lease::timestamp,
+    Desktop, Point, check_window, cursor, cursor_json, editor, focus, layout, lease::timestamp, uia,
 };
 use crate::{
     plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
-    receiver::Transition,
-    windows_keys::{Keys, guarded_typing, key, mapped_scans, scan_candidate, send_command},
+    receiver::{DocumentPin, Transition},
+    windows_keys::{Keys, key, mapped_scans, typing},
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -94,10 +93,7 @@ fn check_modifiers() -> Result<()> {
     }
     Ok(())
 }
-fn blender_scans(target: &focus::Focus, keys: &[u16]) -> Option<Vec<u16>> {
-    if !scan_candidate(keys) || !command::blender_surface(target) {
-        return None;
-    }
+fn layout_scans(target: &focus::Focus, keys: &[u16]) -> Option<Vec<u16>> {
     let thread = unsafe { GetWindowThreadProcessId(target.handles.1, std::ptr::null_mut()) };
     if thread == 0 {
         return None;
@@ -143,11 +139,7 @@ impl Desktop {
         keys.send(dispatch)
     }
     fn type_keys(&self, target: &focus::Focus, text: &str, delay: u16) -> Result<()> {
-        ensure!(
-            !command::blender_surface(target),
-            "Blender exposes only the window, not a verified text field. No text sent. Check the search box visually and inspect focus.imeMode. Prefer menus if an IME may convert letters. Verify any ASCII key steps before submitting."
-        );
-        let packets = guarded_typing(text, delay, || command::excel_cell(target))?;
+        let packets = typing(text, delay);
         let mut checked = Instant::now();
         let mut after_enter = false;
         let mut sent = 0;
@@ -164,7 +156,7 @@ impl Desktop {
             let enter = matches!(keys, Keys::Chord([VK_RETURN]));
             if i > 0 && (enter || after_enter || checked.elapsed() >= Duration::from_millis(80)) {
                 let current = focus::read().map_err(|e| progress(e, sent))?;
-                if current.focus_id != target.focus_id || current.protected() {
+                if current.focus_id != target.focus_id || !current.accepts_text() {
                     return Err(progress(
                         anyhow::anyhow!("Focus changed or protected field."),
                         sent,
@@ -191,6 +183,23 @@ impl Desktop {
         validate(steps, &req.monitors, sequence, |c| {
             validate_chord(&c.windows)
         })?;
+        for step in steps {
+            if let Step::Key {
+                pin_title: Some(rule),
+                ..
+            }
+            | Step::Type {
+                pin_title: Some(rule),
+                ..
+            }
+            | Step::Paste {
+                pin_title: Some(rule),
+                ..
+            } = step
+            {
+                rule.validate()?;
+            }
+        }
         if !req.monitors.is_empty() {
             layout(&req.monitors)?;
         }
@@ -209,8 +218,7 @@ impl Desktop {
             req,
             guard: targets.default.cloned(),
             queued_input: false,
-            excel_commit: false,
-            handoff: None,
+            document: None,
             up: 0,
             mods: 0,
         };
@@ -220,26 +228,21 @@ impl Desktop {
             let mut transition = Transition::Initial;
             if !matches!(step, Step::Wait { .. }) {
                 let expected = targets.at(i);
-                input.guard = expected.cloned();
-                let committed = std::mem::take(&mut input.excel_commit);
-                if let Some(w) = expected
-                    && previous == Some(w)
-                {
-                    if matches!(
-                        step,
-                        Step::Key { .. } | Step::Type { .. } | Step::Paste { .. }
-                    ) {
-                        // Never relax initial activation. A continuation samples
-                        // against the original guard throughout focus settling.
-                        if !activate {
-                            transition = if committed {
-                                Transition::ExcelCommit
-                            } else {
-                                Transition::Continue
-                            };
-                        }
-                    } else if let Some(active) = super::describe(unsafe { GetForegroundWindow() })
-                        && w.edit_marker_changed(&active)
+                let keyboard = matches!(
+                    step,
+                    Step::Key { .. } | Step::Type { .. } | Step::Paste { .. }
+                );
+                let same = expected.is_some() && previous == expected;
+                if same && keyboard && !activate {
+                    // Retain only a frame verified during this keyboard chain.
+                    transition = Transition::Continue;
+                } else {
+                    input.document = None;
+                    input.guard = expected.cloned();
+                    if same
+                        && !keyboard
+                        && let Some(active) = super::describe(unsafe { GetForegroundWindow() })
+                        && expected.is_some_and(|w| w.edit_marker_changed(&active))
                     {
                         input.guard = Some(active);
                     }
@@ -260,11 +263,7 @@ impl Desktop {
             } else {
                 "replaceSelection"
             };
-            let mut result = json!({"sent":true,"typeMethod":method});
-            if let Some(f) = input.handoff {
-                result["handoff"] = json!({"window": f.window.id, "focusId": f.focus_id});
-            }
-            return Ok(result);
+            return Ok(json!({"sent":true,"typeMethod":method}));
         }
         if !sequence && matches!(steps[0], Step::Key { .. }) {
             return Ok(json!({"sent":true}));
@@ -300,8 +299,7 @@ struct Input<'a> {
     // A synchronous edit can overtake earlier queued input (e.g. Ctrl+A).
     // Keep the rest of such a sequence in the same input queue.
     queued_input: bool,
-    excel_commit: bool,
-    handoff: Option<focus::Focus>,
+    document: Option<DocumentPin>,
     up: u32,
     mods: u32,
 }
@@ -365,7 +363,7 @@ impl Input<'_> {
         send(&[motion((x, y), true)?])?;
         Ok((x, y))
     }
-    fn step(&mut self, step: &Step, auto_activate: bool, transition: Transition) -> Result<()> {
+    fn step(&mut self, step: &Step, auto_activate: bool, transition: Transition<'_>) -> Result<()> {
         self.desktop.live()?;
         let p = match step {
             Step::Wait { ms } => return self.desktop.wait(*ms),
@@ -373,16 +371,50 @@ impl Input<'_> {
                 self.desktop.wait(20)?;
                 return self.release();
             }
-            Step::Key { focus_id, .. }
-            | Step::Type { focus_id, .. }
-            | Step::Paste { focus_id, .. } => {
-                let target =
+            Step::Key {
+                focus_id,
+                pin_title,
+                ..
+            }
+            | Step::Type {
+                focus_id,
+                pin_title,
+                ..
+            }
+            | Step::Paste {
+                focus_id,
+                pin_title,
+                ..
+            } => {
+                let sequence = matches!(self.req.action, crate::protocol::Action::Sequence { .. });
+                let guard = self.guard.as_ref();
+                let target = if !sequence
+                    && focus_id.is_some()
+                    && let Some(w) = guard
+                {
+                    focus::prepared(w)?
+                } else {
+                    let transition = self
+                        .document
+                        .as_ref()
+                        .map_or(transition, |pin| Transition::Pinned(&pin.rule));
                     self.desktop
-                        .keyboard_target(self.guard.as_ref(), auto_activate, transition)?;
+                        .keyboard_target(guard, auto_activate, transition)?
+                };
                 ensure!(
                     focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
                     "Focus changed. The supplied focusId no longer matches. Check the latest focusWindow and focusId or run focus again."
                 );
+                if sequence && let Some(frame) = &mut self.guard {
+                    DocumentPin::advance(
+                        &mut self.document,
+                        frame,
+                        &target.window,
+                        &target.focus_id,
+                        pin_title.as_ref(),
+                        || uia::document_tab(self.desktop, &target),
+                    )?;
+                }
                 return match step {
                     Step::Paste { text, .. } => {
                         self.queued_input = true;
@@ -398,10 +430,10 @@ impl Input<'_> {
                     Step::Key { chord, .. } => {
                         self.queued_input = true;
                         let keys = &chord.windows;
-                        let commit = self.guard.is_some()
-                            && keys == &[VK_RETURN]
-                            && command::excel_editor(&target);
-                        let scans = blender_scans(&target, keys);
+                        let scans = chord
+                            .prefer_scan_codes
+                            .then(|| layout_scans(&target, keys))
+                            .flatten();
                         self.desktop.check_keyboard(&target)?;
                         let tag = self
                             .desktop
@@ -409,7 +441,6 @@ impl Input<'_> {
                             .as_ref()
                             .map_or(0, |lease| lease.escape_tag);
                         Keys::Chord(keys).send_with_options(scans.as_deref(), tag, dispatch)?;
-                        self.excel_commit = commit;
                         Ok(())
                     }
                     Step::Type {
@@ -418,8 +449,8 @@ impl Input<'_> {
                         ..
                     } => {
                         ensure!(
-                            !target.protected(),
-                            "Cannot type into a protected field or a field with unknown protection state"
+                            target.accepts_text(),
+                            "Cannot confirm a writable text field. No text sent."
                         );
                         let delay = type_delay_ms.unwrap_or(0);
                         if !self.req.keyboard_only
@@ -430,28 +461,7 @@ impl Input<'_> {
                             return Ok(());
                         }
                         self.queued_input = true;
-                        // A supplied focusId is always strict. Standalone requests
-                        // also carry a host-generated initial pin after preparation.
-                        let unpinned = match &self.req.action {
-                            crate::protocol::Action::Sequence { .. } => focus_id.is_none(),
-                            _ => self.req.command_handoff,
-                        };
-                        if unpinned
-                            && !text.contains('\n')
-                            && let Some(frame) = &self.guard
-                            && command::starts_on_canvas(&target, frame)
-                        {
-                            let canvas = target.handles.1;
-                            self.handoff = send_command(
-                                target,
-                                text,
-                                delay,
-                                |prior| command::observe(self.desktop, frame, canvas, prior),
-                                |current, keys| self.desktop.keyboard(current, keys),
-                                |ms| self.desktop.wait(ms),
-                            )?;
-                            return Ok(());
-                        }
+                        // A single literal edit never transfers an unsent suffix.
                         self.desktop.type_keys(&target, text, delay)
                     }
                     _ => unreachable!(),

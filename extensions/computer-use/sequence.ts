@@ -65,6 +65,21 @@ export function sequenceWindow(args: Args) {
   return ids.size === 1 ? ids.values().next().value : undefined;
 }
 
+// Plan adjacent keyboard steps, not application workflows. A wait preserves
+// the receiver; pointer input or a different window breaks the chain. Neither
+// the public tool nor a window title can supply arbitrary guard expressions.
+function titlePin(win: DesktopWindow, step: Step, next: Step | undefined) {
+  if (next?.action !== "key" && next?.action !== "type") return;
+  if (step.action !== "type" && chord(step.key).windows.join() !== chord("Ctrl+V").windows.join()) return;
+  // Some tabbed documents reflect the first line in the dirty title. Never
+  // read clipboard or editor contents to predict it. Require a stable suffix
+  // AND an independently verified native editor and selected tab on target.
+  const separator = win.title.lastIndexOf(" - ");
+  if (win.pid && !win.owner && separator > 0 && win.title.slice(separator + 3).trim()) {
+    return { prefix: "*", suffix: win.title.slice(separator) };
+  }
+}
+
 // Validate the complete gesture before dispatching anything. Never leave a
 // button held between tool calls, where the next call might not arrive.
 export function planSequence(args: Args, d: Desktop, animated: boolean) {
@@ -99,6 +114,11 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       { action: "mouseup" },
     ];
   });
+  const nextStep = (i: number, window: string) => {
+    do { i++; } while (expanded[i]?.action === "wait");
+    const step = expanded[i];
+    return (step?.window ?? defaultWindow) === window ? step : undefined;
+  };
   const result = expanded.map((step, index) => {
     try {
       const { action, x, y, mode, button, delta, ms, focusId } = step;
@@ -116,21 +136,23 @@ export function planSequence(args: Args, d: Desktop, animated: boolean) {
       stepGuards.push(window === defaultWindow ? null : context.win!);
       if (action === "key" || action === "type") {
         if (!d.keyboard || !d.focusAvailable) throw new Error("Keyboard or focus unavailable. " + d.notes.join(" "));
+        const pinTitle = d.windowsSessionId && context.win
+          ? titlePin(context.win, step, nextStep(index, context.win.id)) : undefined;
         if (action === "key") {
           duration += 80;
-          return { action, chord: chord(step.key), focusId };
+          return { action, chord: chord(step.key), focusId, pinTitle };
         }
         if (step.method !== undefined) {
           if (step.method !== "paste" || step.typeDelayMs !== undefined) throw new Error("Use method paste without typeDelayMs in a type step");
           // X11 may wait up to two seconds for the application to request data.
           duration += 2100;
-          return { action: "paste", text: literal(step.text), focusId };
+          return { action: "paste", text: literal(step.text), focusId, pinTitle };
         }
         const typed = typing(step.text, step.typeDelayMs);
         // Guarded Windows input samples the receiver twice after queued input.
         // Key and paste budgets already include this settling interval.
         duration += typed.duration + (window && d.windowsSessionId ? 70 : 0);
-        return { action, ...typed.input, focusId };
+        return { action, ...typed.input, focusId, pinTitle };
       }
       if (!d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));
       if (action === "mouseup") {

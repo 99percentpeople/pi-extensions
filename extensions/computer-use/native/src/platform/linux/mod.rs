@@ -89,36 +89,10 @@ pub fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<
         }
         Action::Clipboard { op } => clipboard::run(&desktop, op, serve)?,
         Action::Browser(input) => {
-            let w = req.guard.as_ref().context("Select a Chromium window")?;
+            let w = req.guard.as_ref().context("Select a window")?;
             crate::browser::act(input, w, cancelled, || {
                 desktop.live()?;
-                let class = x::get_property(
-                    &desktop.conn,
-                    false,
-                    window_id(w)?,
-                    AtomEnum::WM_CLASS,
-                    AtomEnum::STRING,
-                    0,
-                    256,
-                )?
-                .reply()?;
-                let name = class
-                    .value
-                    .split(|b| *b == 0)
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                ensure!(
-                    matches!(
-                        &name[..],
-                        b"chromium"
-                            | b"google-chrome"
-                            | b"microsoft-edge"
-                            | b"brave-browser"
-                            | b"chromium-browser"
-                    ) && desktop.focus()?.0 == *w,
-                    "Select a foreground Chromium window"
-                );
+                ensure!(desktop.focus()?.0 == *w, "Select the foreground window");
                 Ok(())
             })?
         }

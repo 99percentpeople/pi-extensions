@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
+pub const INSPECT_DEPTH: u8 = 15;
+pub const INSPECT_NODES: usize = 200;
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
@@ -43,6 +46,9 @@ pub struct Selector {
     enabled: Option<bool>,
     selected: Option<bool>,
     toggle: Option<Toggle>,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub check_collections: bool,
 }
 impl Selector {
     #[cfg(any(windows, test))]
@@ -206,6 +212,9 @@ pub trait Provider {
     -> Result<Option<Item>>;
     fn first_child(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
     fn next_sibling(&self, node: &Self::Node) -> Result<Option<Self::Node>>;
+    fn virtualization_possible(&self) -> bool {
+        false
+    }
     #[cfg(unix)]
     fn recheck(&self, node: &Self::Node, wanted: &str, op: Operation) -> Result<Rect> {
         self.live()?;
@@ -224,6 +233,11 @@ pub struct Tree<N> {
     scan_incomplete: bool,
     #[serde(rename = "resultsLimited")]
     results_limited: bool,
+    #[serde(
+        rename = "virtualizationPossible",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    virtualization_possible: bool,
     #[serde(skip)]
     find: bool,
     #[serde(skip)]
@@ -259,11 +273,15 @@ impl<N: Clone> Tree<N> {
             truncated: false,
             scan_incomplete: false,
             results_limited: false,
+            virtualization_possible: false,
             find,
             visited: 0,
             target: None,
         };
         tree.visit(provider, root, 0, filter, wanted)?;
+        // Report provider coverage independently. The host interprets an
+        // empty result; a local disappearance wait must fail closed below.
+        tree.virtualization_possible = filter.is_some() && provider.virtualization_possible();
         tree.scan_incomplete = tree.truncated;
         tree.truncated |= tree.results_limited;
         if tree.scan_incomplete {
@@ -326,7 +344,7 @@ impl<N: Clone> Tree<N> {
             let (max_depth, max_nodes) = if self.find || wanted.is_some() {
                 (24, 1024)
             } else {
-                (15, 200)
+                (INSPECT_DEPTH, INSPECT_NODES)
             };
             if depth >= max_depth || self.visited >= max_nodes {
                 self.truncated = true;
@@ -339,14 +357,18 @@ impl<N: Clone> Tree<N> {
     }
     #[cfg(windows)]
     pub fn needs_focus(&self) -> bool {
-        self.find && self.scan_incomplete && !self.elements.iter().any(|item| item.focused)
+        self.find
+            && (self.scan_incomplete || self.virtualization_possible && self.elements.is_empty())
+            && !self.elements.iter().any(|item| item.focused)
     }
     #[cfg(windows)]
     pub fn add_focus(&mut self, mut item: Item, filter: &Selector) {
         if !self.needs_focus() || !item.focused || !filter.state(&item) {
             return;
         }
-        // A focused match can help locate a cell but cannot prove uniqueness.
+        // A focused match outside the traversal cannot prove uniqueness.
+        self.scan_incomplete = true;
+        self.truncated = true;
         item.element = None;
         if self.elements.len() == 20 {
             self.elements.pop();
@@ -375,6 +397,10 @@ impl<N: Clone> Tree<N> {
         );
         let item = self.elements.pop();
         let matched = if gone {
+            ensure!(
+                item.is_some() || !self.virtualization_possible,
+                "UIA list may be virtualized; cannot confirm control disappearance"
+            );
             item.is_none()
         } else {
             item.as_ref().is_some_and(|v| filter.state(v))

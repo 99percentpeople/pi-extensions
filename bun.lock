@@ -47,7 +47,7 @@
     },
     "extensions/computer-use": {
       "name": "@99percentpeople/pi-computer-use",
-      "version": "0.1.4",
+      "version": "0.2.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.5",
         "@99percentpeople/pi-workspace-files": "0.1.1",

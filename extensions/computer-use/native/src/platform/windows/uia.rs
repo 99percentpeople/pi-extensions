@@ -7,6 +7,7 @@ use super::{Desktop, Window, check_window, describe, focus};
 use crate::controls::{Item, Operation, Provider, Selector, Toggle, Tree};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use windows::Win32::{
     Foundation::HWND as ComWindow,
     System::Variant::{VT_BOOL, VT_I4},
@@ -81,13 +82,16 @@ impl Root {
         filter: Option<&Selector>,
         wanted: Option<&str>,
     ) -> Result<Tree<Element>> {
-        let view = View {
+        Tree::read(&self.view(desktop)?, &self.element, filter, wanted)
+    }
+    fn view<'a>(&self, desktop: &'a Desktop) -> Result<View<'a>> {
+        Ok(View {
             desktop,
             window: (self.hwnd as isize).to_string(),
             walker: unsafe { self.api.ControlViewWalker() }
                 .context("Cannot read UIA control view")?,
-        };
-        Tree::read(&view, &self.element, filter, wanted)
+            virtualized: Cell::new(false),
+        })
     }
 }
 
@@ -95,6 +99,7 @@ struct View<'a> {
     desktop: &'a Desktop,
     window: String,
     walker: IUIAutomationTreeWalker,
+    virtualized: Cell<bool>,
 }
 impl View<'_> {
     fn navigate(&self, node: &Element, first: bool) -> Result<Option<Element>> {
@@ -128,8 +133,16 @@ impl Provider for View<'_> {
             .context("Unknown UIA protection state")
     }
     fn item(&self, node: &Element, depth: u8, filter: Option<&Selector>) -> Result<Option<Item>> {
-        read_item(node, &self.window, depth, filter)
-            .context("Cannot read UIA control. Inspect again.")
+        read_item(
+            node,
+            &self.window,
+            depth,
+            filter.map(|s| (s, &self.virtualized)),
+        )
+        .context("Cannot read UIA control. Inspect again.")
+    }
+    fn virtualization_possible(&self) -> bool {
+        self.virtualized.get()
     }
     fn first_child(&self, node: &Element) -> Result<Option<Element>> {
         // Properties can change during a slow provider call. Don't descend
@@ -145,7 +158,10 @@ impl Provider for View<'_> {
     }
 }
 
-fn boolean(node: &Element, property: UIA_PROPERTY_ID) -> windows_core::Result<Option<bool>> {
+pub(super) fn boolean(
+    node: &Element,
+    property: UIA_PROPERTY_ID,
+) -> windows_core::Result<Option<bool>> {
     let value = unsafe { node.GetCurrentPropertyValueEx(property, true)? };
     // Ignore unsupported properties, not their default (often false) state.
     (value.vt() == VT_BOOL)
@@ -153,11 +169,37 @@ fn boolean(node: &Element, property: UIA_PROPERTY_ID) -> windows_core::Result<Op
         .transpose()
 }
 
+// Check the container before filtering out its label. Never scroll, realize
+// items, or query a protected subtree to make a read-only search exhaustive.
+fn may_virtualize(node: &Element, role: &str) -> bool {
+    let collection = matches!(
+        role,
+        "ControlType.List" | "ControlType.Tree" | "ControlType.DataGrid" | "ControlType.Table"
+    );
+    if !collection && !matches!(role, "ControlType.Pane" | "ControlType.Custom") {
+        return false;
+    }
+    if boolean(node, UIA_IsItemContainerPatternAvailablePropertyId)
+        .map_or(true, |v| v == Some(true))
+    {
+        return true;
+    }
+    // Do not infer exhaustiveness from an absent ScrollPattern. Some
+    // containers expose children only while they are in the viewport.
+    collection
+        && [
+            UIA_ScrollVerticallyScrollablePropertyId,
+            UIA_ScrollHorizontallyScrollablePropertyId,
+        ]
+        .into_iter()
+        .any(|property| !matches!(boolean(node, property), Ok(Some(false))))
+}
+
 fn read_item(
     node: &Element,
     window: &str,
     depth: u8,
-    filter: Option<&Selector>,
+    filter: Option<(&Selector, &Cell<bool>)>,
 ) -> windows_core::Result<Option<Item>> {
     // Both the walker and the final pattern check require a confirmed
     // non-password node before any metadata (including its name) is read.
@@ -165,8 +207,13 @@ fn read_item(
         let role = focus::role(node.CurrentControlType()?.0);
         let automation_id = node.CurrentAutomationId()?.to_string();
         let name = node.CurrentName()?.to_string();
-        if filter.is_some_and(|s| !s.matches(&role, &automation_id, &name)) {
-            return Ok(None);
+        if let Some((selector, virtualized)) = filter {
+            if !virtualized.get() && selector.check_collections && may_virtualize(node, &role) {
+                virtualized.set(true);
+            }
+            if !selector.matches(&role, &automation_id, &name) {
+                return Ok(None);
+            }
         }
         let mut item = Item {
             depth,
@@ -231,8 +278,78 @@ fn read_item(
     }
 }
 
-// Excel's focused cell can follow a large ribbon. Check the complete
-// control-view ancestry before reading any metadata from a focused fallback.
+// A separate identity-only walk: no names, values or action patterns. Use
+// the inspection budget and stop at a protected or ambiguous subtree.
+fn selected_tab(view: &View<'_>, root: &Element, pid: u32) -> Result<Option<String>> {
+    use crate::controls::{INSPECT_DEPTH, INSPECT_NODES};
+    let mut pending = vec![(root.clone(), 0)];
+    let mut visited = 0;
+    let mut selected = None;
+    while let Some((node, depth)) = pending.pop() {
+        view.live()?;
+        visited += 1;
+        ensure!(
+            visited <= INSPECT_NODES && depth <= INSPECT_DEPTH && !view.password(&node)?,
+            "Incomplete tab identity scan"
+        );
+        if unsafe { node.CurrentControlType()? } == UIA_TabItemControlTypeId
+            && boolean(&node, UIA_SelectionItemIsSelectedPropertyId)?
+                .context("Unknown tab state")?
+        {
+            ensure!(
+                selected.is_none()
+                    && unsafe {
+                        node.CurrentProcessId()? as u32 == pid
+                            && node.CurrentIsEnabled()?.as_bool()
+                            && !node.CurrentIsOffscreen()?.as_bool()
+                    },
+                "Ambiguous or unavailable tab"
+            );
+            selected = Some(focus::runtime_id(&node)?);
+        }
+        if depth > 0
+            && let Some(next) = view.next_sibling(&node)?
+        {
+            pending.push((next, depth));
+        }
+        if let Some(child) = view.first_child(&node)? {
+            pending.push((child, depth + 1));
+        }
+    }
+    Ok(selected)
+}
+
+// Missing/ambiguous capabilities retain strict title checks. On a later
+// step they cannot satisfy an existing pin. Recheck even after a failed walk.
+pub(super) fn document_tab(d: &Desktop, target: &focus::Focus) -> Result<Option<String>> {
+    let (root, child) = target.handles;
+    let pid = target.window.pid;
+    if root == child
+        || target.window.owner.is_some()
+        || !target.has_runtime_id
+        || !target
+            .element
+            .as_ref()
+            .is_some_and(|e| e["role"] == "ControlType.Document" && e["pid"] == pid)
+        || !super::editor::available(target)
+        || !target.writable(true)
+        || super::process(child) != Some(pid)
+    {
+        return Ok(None);
+    }
+    let selected = Root::open(&target.window.id).and_then(|frame| {
+        ensure!(frame.process as u32 == pid, "Window process changed");
+        let selected = selected_tab(&frame.view(d)?, &frame.element, pid)?;
+        ensure!(frame.check()? == target.window, "Window changed");
+        Ok(selected)
+    });
+    d.live()?;
+    target.recheck_document()?;
+    Ok(selected.ok().flatten())
+}
+
+// Check the complete control-view ancestry before reading any metadata
+// from a focused fallback beyond the traversal budget.
 fn focused_match(root: &Root, view: &View<'_>, filter: &Selector) -> Result<Option<Item>> {
     let element = unsafe { root.api.GetFocusedElement()? };
     let mut current = element.clone();
@@ -255,11 +372,7 @@ fn focused_match(root: &Root, view: &View<'_>, filter: &Selector) -> Result<Opti
 pub(super) fn inspect(d: &Desktop, guard: &Window, filter: Option<&Selector>) -> Result<Value> {
     check_window(Some(guard))?;
     let root = Root::open(&guard.id)?;
-    let view = View {
-        desktop: d,
-        window: guard.id.clone(),
-        walker: unsafe { root.api.ControlViewWalker() }.context("Cannot read UIA control view")?,
-    };
+    let view = root.view(d)?;
     let mut tree = Tree::inspect(&view, &root.element, filter)?;
     if tree.needs_focus()
         && let Some(filter) = filter

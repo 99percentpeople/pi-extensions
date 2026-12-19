@@ -62,7 +62,7 @@ impl Editor {
         );
         let eol = match kind {
             // RichEdit 2+ addresses a paragraph break as one CR. Standard
-            // Edit defaults to CRLF; newer Notepad also supports LF/CR files.
+            // Edit defaults to CRLF but may report LF or CR instead.
             Kind::RichEdit => "\r",
             Kind::Edit if text.contains('\n') => {
                 match self.message(EM_GETENDOFLINE, 0, 0)? as i32 {
@@ -146,7 +146,7 @@ pub(in crate::platform) fn insert(
         let current = focus::read()?;
         ensure!(
             current.focus_id == target.focus_id
-                && !current.protected()
+                && current.accepts_text()
                 && editor.kind()? == Some(kind)
                 && editor.selection()? == selection,
             "Editor changed. Run focus again."

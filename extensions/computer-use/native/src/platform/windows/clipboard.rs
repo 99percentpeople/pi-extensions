@@ -275,8 +275,8 @@ pub(super) fn run(d: &Desktop, op: &ClipboardOp) -> Result<Value> {
             check_text(text, false)?;
             let target = focus::read()?;
             ensure!(
-                !target.protected() && target.focus_id == *focus_id,
-                "Focus changed or protected field"
+                target.accepts_text() && target.focus_id == *focus_id,
+                "Focus changed or no verified text field. No text sent."
             );
             paste::temporary(
                 || owner.open(),
@@ -287,8 +287,8 @@ pub(super) fn run(d: &Desktop, op: &ClipboardOp) -> Result<Value> {
                     d.live()?;
                     let current = focus::read()?;
                     ensure!(
-                        !current.protected() && current.focus_id == *focus_id,
-                        "Focus changed or protected field"
+                        current.accepts_text() && current.focus_id == *focus_id,
+                        "Focus changed or no verified text field. No text sent."
                     );
                     Ok(())
                 },

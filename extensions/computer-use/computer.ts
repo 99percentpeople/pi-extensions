@@ -1,12 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { checkBrowserTarget, isBrowserRead } from "./browser.ts";
+import { browserQuery, browserResult, checkBrowserTarget, contentRoles, isBrowserRead, pageSize } from "./browser.ts";
 import { geometry, isRect, type Desktop, type DesktopWindow } from "./coordinates.ts";
 import { chord, literal, textChunks } from "./keyboard.ts";
 import { planSequence, pointerCommand, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
-import { checkComparison, eventResult, frame, inputWait, verified, waitUntil, type Result } from "./observe.ts";
+import { checkComparison, eventResult, frame, inputWait, nativeWaitSpec, uiaQuery, uiaSelector, verified, waitUntil, type Result } from "./observe.ts";
 
 function choices<const T extends readonly string[]>(values: T, description: string) {
   return Type.Unsafe<T[number]>(StringEnum([...values], { description }));
@@ -55,16 +55,21 @@ const changeThresholds = {
   minChangedWidth: Type.Optional(Type.Integer({ minimum: 1, description: "Minimum width in pixels of the change bounds, not a continuity check." })),
   minChangedHeight: Type.Optional(Type.Integer({ minimum: 1, description: "Minimum height in pixels of the change bounds." })),
 };
-const control = Type.Optional(Type.Object({
+const pagination = {
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: pageSize.max, description: `Browser find/read page size (default ${pageSize.default}).` })),
+  offset: Type.Optional(Type.Integer({ minimum: 0, description: "Browser find/read: use nextOffset from the previous result." })),
+};
+const selector = {
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
   automationId: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
   role: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
   enabled: Type.Optional(Type.Boolean()), selected: Type.Optional(Type.Boolean()),
   toggle: Type.Optional(choices(["On", "Off", "Indeterminate"], "Expected TogglePattern state.")),
-}, { additionalProperties: false, description: "find: exact name, automationId or role (browser: searchbox, textbox, link, button, text or tag; max 20 results). State filters are native only. Windows waits require name or automationId." }));
+};
+const control = Type.Optional(Type.Object({ ...selector, ...pagination }, { additionalProperties: false, description: "Exact name, automationId or role. Browser: any HTML tag or ARIA role; text for snippets, link for href. Native find: max 20; Windows accepts Button or ControlType.Button. State filters are native only." }));
 export const parameters = Type.Object({
   action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "window", "clipboard", "find", "control", "browser"],
-    "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target. browser handles Chromium tabs, targeted queries and dom: elements; control is native only."),
+    "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target. browser optionally queries CDP tabs and operates dom: elements; control is for native elements."),
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
@@ -73,8 +78,9 @@ export const parameters = Type.Object({
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
   method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
   verifyText: Type.Optional(Type.Boolean({ description: "Require exact target-side verification where supported. Does not return field contents." })),
-  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find → control. dom: from browser find → browser with window, tab and a listed operation." })),
-  operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; find (tab, control filter); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
+  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: → control. dom: from browser find: use a read container for read or scoped find; input also needs a foreground window." })),
+  ...pagination,
+  operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; find (tab, control, optional container element); read (tab, container element → text and links); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
     description: "After input or wait, return a PNG. true uses the specified window or monitor; use an object for another area.",
   })),
@@ -87,7 +93,7 @@ export const parameters = Type.Object({
   }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange only. Absolute rectangles inside captureAfter. Each must meet its own thresholds for changed:true. No retries." })),
   tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 254, description: "Ignore RGB channel differences up to this value. Default 0." })),
   waitFor: Type.Optional(Type.Object({
-    control,
+    control: Type.Optional(Type.Object(selector, { additionalProperties: false, description: "Windows control waits require name or automationId; optional role and state." })),
     event: choices(["windowOpened", "windowClosed", "focusChanged", "foregroundChanged", "controlAppeared", "controlGone", "controlState"], "Windows only. Subscribe before input, check the new state after input. Does not retry."),
     window: Type.Optional(Type.String({ pattern: "^[0-9]{1,20}$", description: "Observed window ID. Control waits require this or the input window. Not for focusChanged." })),
     title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive title substring. Open/close need title or window. Not for focusChanged." })),
@@ -214,29 +220,23 @@ export async function perform(
     if (operation === "write" && result?.written === true) return { data: { written: true, sessionOnly: result.sessionOnly === true } };
     throw new Error("Clipboard result not confirmed. Check before retrying.");
   }
-  if (action === "find" || (action === "browser" && args.operation === "find")) {
-    const browser = action === "browser";
-    if (browser) only("operation", "tab", "control");
-    else only("window", "control");
-    const filter = args.control;
-    if ((!browser && !args.window) || !filter || !Object.keys(filter).length || Object.values(filter).some(v => v === undefined)) {
-      throw new Error(`${browser ? "browser find requires tab" : "find requires window"} and a nonempty control filter`);
-    }
-    if (browser) {
-      if (Object.entries(filter).some(([k, v]) => !["name", "automationId", "role"].includes(k) || typeof v !== "string" || !v.trim())) {
-        throw new Error("Browser find requires name, automationId or role; state filters are native only");
-      }
-      const data = decode(await target.invoke({ action: "browserFind", tab: args.tab, port, control: filter }, signal));
-      if (!Array.isArray(data?.elements) || data.elements.length > 20 || Buffer.byteLength(JSON.stringify(data.elements)) > 8192) {
-        throw new Error("Invalid browser find result");
-      }
-      return { data: { elements: data.elements, truncated: !!data.truncated, scanIncomplete: !!data.scanIncomplete, resultsLimited: !!data.resultsLimited } };
+  if (action === "find") {
+    only("window", "control");
+    if (!args.window || !args.control || !Object.keys(args.control).length || Object.values(args.control).some(v => v === undefined)) {
+      throw new Error("find requires window and a nonempty control filter");
     }
   }
   // Read-only PI1 queries stay separate from desktop-gated browser input.
-  if (action === "browser" && args.operation === "tabs") {
-    only("operation");
-    return { data: decode(await target.invoke({ action: "tabs", port }, signal)) };
+  if (isBrowserRead(args)) {
+    if (args.operation === "tabs") {
+      only("operation");
+      return { data: decode(await target.invoke({ action: "tabs", port }, signal)) };
+    }
+    const read = args.operation === "read";
+    only("operation", "tab", "element", "limit", "offset", ...(read ? [] : ["control"]));
+    const control = browserQuery(args);
+    const data = decode(await target.invoke({ action: "browserFind", tab: args.tab, port, control }, signal));
+    return { data: browserResult(data, control, read) };
   }
   const resultFields = ["waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
   if (clipboardKey) {
@@ -262,7 +262,7 @@ export async function perform(
   if (action === "waitUntil") {
     return waitUntil(args, signal, {
       nativeWait: target.windowsEvents ? async wait => {
-        const raw = await target.invoke({ action, eventWait: wait, lease: session.lease }, signal);
+        const raw = await target.invoke({ action, eventWait: nativeWaitSpec(wait), lease: session.lease }, signal);
         signal.throwIfAborted();
         return { data: eventResult(decode(raw), wait) };
       } : undefined,
@@ -313,7 +313,7 @@ export async function perform(
       baseline = frame(await perform(target, shot!, signal, undefined, session), args);
       signal.throwIfAborted();
     }
-    const raw = await target.invoke({ ...command, afterRegion, eventWait, lease: session.lease }, signal);
+    const raw = await target.invoke({ ...command, afterRegion, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
     signal.throwIfAborted();
     if (!afterRegion) return decode(raw);
     try {
@@ -403,6 +403,9 @@ export async function perform(
     if (action === "focus") return { data: f };
     if (!d.keyboard) throw new Error("Keyboard input unavailable. " + d.notes.join(" "));
     if ((action === "type" || clipboardKey) && f.element?.password) throw new Error("Cannot type into a protected field or copy from it");
+    if (action === "type" && f.textInput === false) {
+      throw new Error("No verified writable text field. No text sent. Focus the editor and check the selection before typing.");
+    }
     if (clipboardKey) {
       if (!guard) {
         checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
@@ -426,11 +429,14 @@ export async function perform(
       checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
       await beforeInput?.(d);
     }
-    const commandHandoff = guard && d.windowsSessionId && !args.focusId && parts.length === 1 && parts[0].action === "type" && !text?.includes("\n");
     let result;
     for (const [i, part] of parts.entries()) {
       signal.throwIfAborted();
-      const command = { ...part, focusId: f.focusId, ...(commandHandoff && { guard, commandHandoff: true }) };
+      // Preparation and dispatch are separate requests. Verify the original
+      // window again on the first Windows keyboard packet, without activating.
+      // Earlier chunks can legitimately change the title; keep the field pin.
+      const checkFrame = !i && d.windowsSessionId && guard && (part.action === "type" || part.action === "key");
+      const command = { ...part, focusId: f.focusId, ...(checkFrame && { guard }) };
       try {
         result = i + 1 === parts.length ? await sendInput(command) : decode(await target.invoke({ ...command, lease: session.lease }, signal));
         if (result?.sent !== true || (args.verifyText && !result.verified)) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
@@ -439,9 +445,8 @@ export async function perform(
         throw new Error(`Part ${i + 1} failed after partial input. Observe before retrying: ${error instanceof Error ? error.message : error}`);
       }
     }
-    const handedOff = commandHandoff && typeof result.handoff?.focusId === "string" && typeof result.handoff.window === "string";
-    return finish({ sent: true, window: handedOff ? result.handoff.window : f.window.id,
-      ...(action === "key" ? { inputFocusId: f.focusId } : { focusId: handedOff ? result.handoff.focusId : f.focusId }),
+    return finish({ sent: true, window: f.window.id,
+      ...(action === "key" ? { inputFocusId: f.focusId } : { focusId: f.focusId }),
       ...(parts.length > 1 && { parts: parts.length }), ...(args.verifyText && { verified: true }),
       ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
       ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result);
@@ -456,20 +461,25 @@ export async function perform(
   if (action === "inspect" || action === "find") {
     if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
     if (!win) throw new Error("Select a visible window ID from windows");
-    const data = decode(await target.invoke({ action: "inspect", ...guard, control: args.control, lease: session.lease }, signal));
+    const uia = d.controls === "uia" || d.uia;
+    const control = args.control && uia ? uiaSelector(args.control) : args.control;
+    const query = control && uia ? uiaQuery(control) : control;
+    const data = decode(await target.invoke({ action: "inspect", ...guard, control: query, lease: session.lease }, signal));
     if (action === "inspect") return { data };
     if (!Array.isArray(data?.elements)) throw new Error("Invalid control search result");
-    const entries = Object.entries(args.control!);
+    const entries = Object.entries(control!);
     const matches = data.elements.filter((item: Record<string, unknown>) => entries.every(([k, v]) => item[k] === v));
     const resultsLimited = !!data.resultsLimited || matches.length > 20;
-    const scanIncomplete = data.scanIncomplete ?? !!data.truncated;
-    return { data: { elements: matches.slice(0, 20), truncated: resultsLimited || scanIncomplete, resultsLimited, scanIncomplete } };
+    const virtualizationPossible = data.virtualizationPossible === true;
+    const scanIncomplete = (data.scanIncomplete ?? !!data.truncated) || (virtualizationPossible && !matches.length);
+    return { data: { elements: matches.slice(0, 20), truncated: resultsLimited || scanIncomplete, resultsLimited, scanIncomplete,
+      ...(virtualizationPossible && { virtualizationPossible }) } };
   }
   if (action === "window" || action === "browser") {
     if (!win) throw new Error("Select a window first");
     const { operation, tab, element } = args;
     let fields = {};
-    if (action === "browser") fields = { port, tab, element, ...(operation === "type" && { text: literal(args.text, 16384), verifyText: args.verifyText }) };
+    if (action === "browser") fields = { port, tab, element, contentRoles, ...(operation === "type" && { text: literal(args.text, 16384), verifyText: args.verifyText }) };
     if (operation === "move") fields = point();
     if (operation === "resize") {
       const width = dimension(args.width, "width"), height = dimension(args.height, "height");
