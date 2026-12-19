@@ -178,6 +178,20 @@ Fast/detail hooks 不修改普通 API-key 或第三方 provider 请求。正常�
 legacy 额度刷新，也不会将其响应头当成旧 Codex 额度。已配置 legacy 登录且开启监控时，
 会话生命周期和轮询仍可独立更新 legacy 状态。
 
+当前模型不能调用 Codex 工具时（不是订阅模型，且 Other providers 关闭），不再看到这些工具。
+若要让订阅模型用 Codex 工具取代其他工具（例如另一个联网搜索），在 `hideToolsForCodexModels`
+中列出这些工具。该设置没有 `/99settings` 入口：
+
+```json
+{
+  "codex-api": {
+    "hideToolsForCodexModels": ["mcp__exa__web_search_exa", "mcp__exa__web_fetch_exa"]
+  }
+}
+```
+
+订阅模型的请求会省略这些工具并拦截对它们的调用，其他模型照常保留；当前的工具选择不会被修改。
+
 ## 安全与验证范围
 
 - 新旧凭据按服务隔离，不写入设置或工具结果。

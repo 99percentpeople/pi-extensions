@@ -308,6 +308,22 @@ namespace. Search and Image default to enabled; Ask Codex defaults to disabled.
 Existing explicit tool settings are preserved; configurations without an
 `askEnabled` setting also default to disabled.
 
+A model that may not call the Codex tools (not a subscription model, with
+**Other providers** off) no longer sees them. To give a subscription model the
+Codex tools in place of others, such as another web search, list those tools in
+`hideToolsForCodexModels`. It has no `/99settings` entry:
+
+```json
+{
+  "codex-api": {
+    "hideToolsForCodexModels": ["mcp__exa__web_search_exa", "mcp__exa__web_fetch_exa"]
+  }
+}
+```
+
+A subscription model's requests leave those tools out, and calls to them are
+blocked; other models keep them. The active tool selection is not changed.
+
 ### Images 2.5 availability
 
 OpenAI [announced Images 2.5 on September 8, 2026](https://openai.com/index/introducing-chatgpt-images-2-5/).
